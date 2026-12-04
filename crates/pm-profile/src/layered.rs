@@ -373,6 +373,18 @@ impl LayeredProfile {
         self.first_layer(|layer| layer.perspective.get_bool(CFG_OPTION_USE_SPN_KEY))
     }
 
+    /// Returns the per-app `spn/xrayNodeId` override, or an empty string when using the global node.
+    pub fn xray_node_id(&self) -> String {
+        self.first_layer(|layer| {
+            layer
+                .perspective
+                .get_string(CFG_OPTION_XRAY_NODE_ID_KEY)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default()
+    }
+
     /// Returns the explicit per-app `splittun/use` override if set, or `None` when inheriting global.
     pub fn split_tun_override(&self) -> Option<bool> {
         self.first_layer(|layer| layer.perspective.get_bool(CFG_OPTION_SPLIT_TUN_USE_KEY))
@@ -411,6 +423,7 @@ impl LayeredProfile {
         }
 
         let global_policy = self.global.spn_usage_policy();
+        let has_custom_node = !self.xray_node_id().is_empty();
         match self.spn_override() {
             Some(false) => Ok((false, None)),
             Some(true) => {
@@ -434,7 +447,7 @@ impl LayeredProfile {
                         EpResult::NoMatch => {}
                     }
                 }
-                Ok(((self.global.use_spn)(), None))
+                Ok((has_custom_node || (self.global.use_spn)(), None))
             }
         }
     }

@@ -339,6 +339,23 @@ bool isDnsNoiseConn(const ConnRecord& c) {
     return false;
 }
 
+QString formatConnTime(qint64 startedTs) {
+    if (startedTs <= 0) return QStringLiteral("—");
+    const QDateTime dt = QDateTime::fromSecsSinceEpoch(startedTs);
+    if (!dt.isValid()) return QStringLiteral("—");
+    if (dt.date() == QDate::currentDate()) {
+        return dt.toString(QStringLiteral("HH:mm:ss"));
+    }
+    return dt.toString(QStringLiteral("dd.MM HH:mm"));
+}
+
+QString formatConnFullTime(qint64 startedTs) {
+    if (startedTs <= 0) return QStringLiteral("—");
+    const QDateTime dt = QDateTime::fromSecsSinceEpoch(startedTs);
+    if (!dt.isValid()) return QStringLiteral("—");
+    return dt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+}
+
 bool isLocalhostConn(const ConnRecord& c) {
     return c.scope.contains(QLatin1String("local"))
         || c.ip == QLatin1String("127.0.0.1")
@@ -582,6 +599,8 @@ QVariant ConnectionListModel::data(const QModelIndex& index, int role) const {
         case ActiveRole: return c.active;
         case InternalRole: return c.internal;
         case ConnTypeRole: return c.connType;
+        case TimeRole: return formatConnTime(c.startedTs);
+        case FullTimeRole: return formatConnFullTime(c.startedTs);
         default: return QVariant();
     }
 }
@@ -607,6 +626,8 @@ QHash<int, QByteArray> ConnectionListModel::roleNames() const {
         {ActiveRole, "active"},
         {InternalRole, "internal"},
         {ConnTypeRole, "connType"},
+        {TimeRole, "timeStr"},
+        {FullTimeRole, "fullTimeStr"},
     };
     return roles;
 }
@@ -1589,6 +1610,8 @@ void PortmasterBackend::refreshHttpData() {
             }
             m_xrayNodesList = std::move(out);
             rebuildMapPins();
+            rebuildAppsCache();
+            if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
             emit xrayChanged();
         }
     });
@@ -2011,6 +2034,18 @@ void PortmasterBackend::setUiWindowVisible(bool visible) {
     }
 }
 
+static QString resolveXrayNodeName(const QVariantList& nodes, const QString& nodeId) {
+    if (nodeId.isEmpty()) return QString();
+    for (const QVariant& nv : nodes) {
+        const QVariantMap m = nv.toMap();
+        if (m.value(QStringLiteral("id")).toString() == nodeId) {
+            const QString name = m.value(QStringLiteral("name")).toString();
+            return name.isEmpty() ? nodeId.left(8) : name;
+        }
+    }
+    return nodeId.left(8);
+}
+
 void PortmasterBackend::rebuildAppsCache() {
     if (!m_uiWindowVisible) {
         m_appsDirty = true;
@@ -2091,8 +2126,10 @@ void PortmasterBackend::rebuildAppsCache() {
         QJsonValue blkNetVal = readProfileCfg(cfg, QStringLiteral("filter/blockInternet"));
         bool appBlkNet = blkNetVal.isUndefined() || blkNetVal.isNull() ? blockInternet() : jsonToBool(blkNetVal);
         QJsonValue vpnVal = readProfileCfg(cfg, QStringLiteral("spn/use"));
+        QString xrayNodeId = readProfileCfg(cfg, QStringLiteral("spn/xrayNodeId")).toString().trimmed();
+        QString xrayNodeName = resolveXrayNodeName(m_xrayNodesList, xrayNodeId);
         QString vpnMode = vpnVal.isBool() ? (vpnVal.toBool() ? QStringLiteral("vpn") : QStringLiteral("direct")) : QStringLiteral("default");
-        bool effectiveVpn = vpnVal.isBool() ? vpnVal.toBool() : gVpn;
+        bool effectiveVpn = vpnVal.isBool() ? vpnVal.toBool() : (!xrayNodeId.isEmpty() || gVpn);
 
         QJsonValue stVal = readProfileCfg(cfg, QStringLiteral("splittun/use"));
         QString splitMode = stVal.isBool() ? (stVal.toBool() ? QStringLiteral("on") : QStringLiteral("off")) : QStringLiteral("default");
@@ -2143,6 +2180,8 @@ void PortmasterBackend::rebuildAppsCache() {
             {QStringLiteral("action"), defAct},
             {QStringLiteral("blockInternet"), appBlkNet},
             {QStringLiteral("vpnMode"), vpnMode},
+            {QStringLiteral("xrayNodeId"), xrayNodeId},
+            {QStringLiteral("xrayNodeName"), xrayNodeName},
             {QStringLiteral("effectiveVpn"), effectiveVpn},
             {QStringLiteral("splitMode"), splitMode},
             {QStringLiteral("effectiveSplit"), effectiveSplit},
@@ -2242,6 +2281,8 @@ void PortmasterBackend::rebuildSelectedAppCache() {
                     {QStringLiteral("tunneled"), c.tunneled},
                     {QStringLiteral("reason"), c.reason},
                     {QStringLiteral("bytes"), c.bytesStr},
+                    {QStringLiteral("timeStr"), formatConnTime(c.startedTs)},
+                    {QStringLiteral("fullTimeStr"), formatConnFullTime(c.startedTs)},
                 });
             }
         }
@@ -2290,6 +2331,8 @@ void PortmasterBackend::rebuildSelectedAppCache() {
         {QStringLiteral("action"), readProfileCfg(cfg, QStringLiteral("filter/defaultAction")).toString(effectiveValue(QStringLiteral("filter/defaultAction")).toString(QStringLiteral("permit")))},
         {QStringLiteral("actionOverridden"), !readProfileCfg(cfg, QStringLiteral("filter/defaultAction")).isUndefined()},
         {QStringLiteral("vpnMode"), vpnVal.isBool() ? (vpnVal.toBool() ? QStringLiteral("vpn") : QStringLiteral("direct")) : QStringLiteral("default")},
+        {QStringLiteral("xrayNodeId"), readProfileCfg(cfg, QStringLiteral("spn/xrayNodeId")).toString().trimmed()},
+        {QStringLiteral("xrayNodeName"), resolveXrayNodeName(m_xrayNodesList, readProfileCfg(cfg, QStringLiteral("spn/xrayNodeId")).toString().trimmed())},
         {QStringLiteral("splitMode"), stVal.isBool() ? (stVal.toBool() ? QStringLiteral("on") : QStringLiteral("off")) : QStringLiteral("default")},
         {QStringLiteral("blockInternet"), appBlkInternet},
         {QStringLiteral("blockLan"), appBlkLan},
@@ -2589,6 +2632,12 @@ void PortmasterBackend::setAppVpnMode(const QString& scopedKey, const QString& m
     if (mode == QLatin1String("vpn")) setAppSetting(scopedKey, QStringLiteral("spn/use"), true);
     else if (mode == QLatin1String("direct")) setAppSetting(scopedKey, QStringLiteral("spn/use"), false);
     else resetAppSetting(scopedKey, QStringLiteral("spn/use"));
+}
+
+void PortmasterBackend::setAppXrayNode(const QString& scopedKey, const QString& nodeId) {
+    const QString trimmed = nodeId.trimmed();
+    if (trimmed.isEmpty()) resetAppSetting(scopedKey, QStringLiteral("spn/xrayNodeId"));
+    else setAppSetting(scopedKey, QStringLiteral("spn/xrayNodeId"), trimmed);
 }
 
 void PortmasterBackend::setAppSplitMode(const QString& scopedKey, const QString& mode) {
@@ -3483,6 +3532,22 @@ void PortmasterBackend::openDemoNodeEditor(const QString& nodeId) {
         {QStringLiteral("wgDns"), QStringList{QStringLiteral("1.1.1.1")}},
         {QStringLiteral("wgMtu"), 1420},
         {QStringLiteral("wgKeepAlive"), 25},
+        {QStringLiteral("wgJc"), 0},
+        {QStringLiteral("wgJmin"), 0},
+        {QStringLiteral("wgJmax"), 0},
+        {QStringLiteral("wgS1"), 0},
+        {QStringLiteral("wgS2"), 0},
+        {QStringLiteral("wgS3"), 0},
+        {QStringLiteral("wgS4"), 0},
+        {QStringLiteral("wgH1"), QString()},
+        {QStringLiteral("wgH2"), QString()},
+        {QStringLiteral("wgH3"), QString()},
+        {QStringLiteral("wgH4"), QString()},
+        {QStringLiteral("wgI1"), QString()},
+        {QStringLiteral("wgI2"), QString()},
+        {QStringLiteral("wgI3"), QString()},
+        {QStringLiteral("wgI4"), QString()},
+        {QStringLiteral("wgI5"), QString()},
         {QStringLiteral("rulePreset"), QStringLiteral("split_ru")},
         {QStringLiteral("routingRules"), QStringList{
             QStringLiteral("direct:geosite:private"),

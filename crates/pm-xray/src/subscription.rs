@@ -44,6 +44,8 @@ const KNOWN_SCHEMES: &[&str] = &[
     "vmess://",
     "wireguard://",
     "wg://",
+    "awg://",
+    "amneziawg://",
     "socks5://",
     "socks://",
     "tuic://",
@@ -315,6 +317,25 @@ fn parse_json_value(val: &serde_json::Value, out: &mut Vec<String>, seen: &mut H
     }
 }
 
+fn append_wireguard_amnezia_params(obj: &serde_json::Value, params: &mut Vec<String>) {
+    let amnezia = obj.get("amnezia").unwrap_or(obj);
+    for k in [
+        "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3",
+        "i4", "i5",
+    ] {
+        if let Some(val) = amnezia.get(k) {
+            let s = match val {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !s.is_empty() && s != "0" {
+                params.push(format!("{k}={}", url_encode(&s)));
+            }
+        }
+    }
+}
+
 fn parse_outbound_object(
     ob: &serde_json::Value,
     parent_remarks: &str,
@@ -476,6 +497,7 @@ fn parse_outbound_object(
                             params.push(format!("address={s}"));
                         }
                     }
+                    append_wireguard_amnezia_params(ob, &mut params);
                     let query = params.join("&");
                     let link = format!("wireguard://{priv_key}@{server}:{port}?{query}#{}", url_encode(final_tag));
                     if !seen.contains(&link) {
@@ -615,7 +637,8 @@ fn parse_outbound_object(
                                     }
                                 }
 
-                                let query = params.join("&");
+                                append_wireguard_amnezia_params(ob, &mut params);
+                    let query = params.join("&");
                                 let link = format!("vless://{uuid}@{address}:{port}?{query}#{}", url_encode(final_tag));
                                 if !seen.contains(&link) {
                                     seen.insert(link.clone());
@@ -705,6 +728,9 @@ fn parse_outbound_object(
                                     params.push(format!("address={}", ips.join(",")));
                                 }
                             }
+                        }
+                        if let Some(s_obj) = settings {
+                            append_wireguard_amnezia_params(s_obj, &mut params);
                         }
                         let final_tag = if tag.is_empty() { endpoint } else { tag };
                         let link = format!("wireguard://{secret_key}@{endpoint}?{}#{}", params.join("&"), url_encode(final_tag));

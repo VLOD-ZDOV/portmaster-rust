@@ -196,10 +196,80 @@ impl AppProfile {
         };
     }
 
+    fn read_string_option(
+        &self,
+        flat_key: &str,
+        section: &str,
+        nested_key: &str,
+    ) -> Option<String> {
+        let cfg = self.config.as_ref()?;
+        if let Some(val) = cfg.get(flat_key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        cfg.get(section)
+            .and_then(|obj| obj.get(nested_key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+
+    fn write_string_option(
+        &mut self,
+        flat_key: &str,
+        section: &str,
+        nested_key: &str,
+        value: Option<&str>,
+    ) {
+        let mut map = match self.config.take() {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        let cleaned = value.map(str::trim).filter(|s| !s.is_empty());
+        match cleaned {
+            Some(val) => {
+                map.insert(flat_key.to_string(), Value::String(val.to_string()));
+                if let Some(obj) = map.get_mut(section).and_then(Value::as_object_mut) {
+                    obj.remove(nested_key);
+                }
+            }
+            None => {
+                map.remove(flat_key);
+                let remove_section = if let Some(obj) = map.get_mut(section).and_then(Value::as_object_mut) {
+                    obj.remove(nested_key);
+                    obj.is_empty()
+                } else {
+                    false
+                };
+                if remove_section {
+                    map.remove(section);
+                }
+            }
+        }
+        self.config = if map.is_empty() {
+            None
+        } else {
+            Some(Value::Object(map))
+        };
+    }
+
     /// Returns the per-profile VPN override, or `None` when the global
     /// `spn/use` default applies.
     pub fn vpn_route_override(&self) -> Option<bool> {
         self.read_bool_option("spn/use", "spn", "use")
+    }
+
+    /// Returns the per-app Xray/WireGuard node ID override (`spn/xrayNodeId`), if set.
+    pub fn xray_node_override(&self) -> Option<String> {
+        self.read_string_option("spn/xrayNodeId", "spn", "xrayNodeId")
+    }
+
+    /// Sets or clears the per-app Xray/WireGuard node override (`spn/xrayNodeId`).
+    pub fn set_xray_node_override(&mut self, node_id: Option<&str>) {
+        self.write_string_option("spn/xrayNodeId", "spn", "xrayNodeId", node_id);
     }
 
     /// Returns true if this profile is configured to route via VPN (Xray),
@@ -210,7 +280,8 @@ impl AppProfile {
 
     /// Returns the effective VPN state with the global `spn/use` default.
     pub fn route_via_vpn_with_default(&self, global_default: bool) -> bool {
-        self.vpn_route_override().unwrap_or(global_default)
+        self.vpn_route_override()
+            .unwrap_or_else(|| self.xray_node_override().is_some() || global_default)
     }
 
     /// Sets or clears the per-app VPN override (`None` inherits global `spn/use`).

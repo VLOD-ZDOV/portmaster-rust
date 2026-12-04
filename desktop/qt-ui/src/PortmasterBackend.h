@@ -83,6 +83,8 @@ public:
         ActiveRole,
         InternalRole,
         ConnTypeRole,
+        TimeRole,
+        FullTimeRole,
     };
 
     explicit ConnectionListModel(const std::deque<ConnRecord>* source, QObject* parent = nullptr);
@@ -334,6 +336,7 @@ public:
 
     Q_INVOKABLE void setAppAction(const QString& scopedKey, const QString& action);
     Q_INVOKABLE void setAppVpnMode(const QString& scopedKey, const QString& mode); // default, vpn, direct
+    Q_INVOKABLE void setAppXrayNode(const QString& scopedKey, const QString& nodeId);
     Q_INVOKABLE void setAppSplitMode(const QString& scopedKey, const QString& mode); // default, on, off
     Q_INVOKABLE void setAppBlockLan(const QString& scopedKey, bool blocked);
     Q_INVOKABLE void setAppSetting(const QString& scopedKey, const QString& cfgKey, const QVariant& val);

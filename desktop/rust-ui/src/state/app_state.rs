@@ -1135,6 +1135,11 @@ impl AppState {
         self.mutate_profile(&app_id, |p| p.set_vpn_route_override(override_val));
     }
 
+    /// Sets or clears an application's dedicated VPN node (`spn/xrayNodeId`).
+    pub fn set_app_xray_node(&self, app_id: String, node_id: Option<String>) {
+        self.mutate_profile(&app_id, |p| p.set_xray_node_override(node_id.as_deref()));
+    }
+
     /// Sets or clears an application's explicit Split Tunnel override (`None` = inherit global).
     pub fn set_app_split_tun_override(&self, app_id: String, override_val: Option<bool>) {
         self.mutate_profile(&app_id, |p| p.set_split_tun_override(override_val));

@@ -258,7 +258,7 @@ Item {
                 TextField {
                     id: linkField
                     Layout.fillWidth: true
-                    placeholderText: "vless://... or trojan://... or ss://..."
+                    placeholderText: "vless://... trojan://... ss://... wg://... awg://... amneziawg://... (.conf)"
                     placeholderTextColor: "#66666e"; color: "#ffffff"; font.pixelSize: 12; font.family: "monospace"
                     background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
                 }

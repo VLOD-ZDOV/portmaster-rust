@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.46";
+pub const PORTMASTER_VERSION: &str = "2.2.47";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -685,6 +685,7 @@ impl Service {
         ));
 
         let dns_ip_info = Arc::clone(&ip_info);
+        let xray_node_ports = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
         let firewall = Arc::new(crate::firewall::Firewall::new(
             crate::firewall::FirewallDeps {
                 config: Arc::clone(&config),
@@ -706,6 +707,7 @@ impl Service {
                 verdict_enabled: Arc::clone(&verdict_enabled),
                 notifications: Arc::clone(&notifications),
                 packet_metrics_file: options.packet_metrics_file.clone(),
+                xray_node_ports: Arc::clone(&xray_node_ports),
             },
         )?);
 
@@ -828,16 +830,20 @@ impl Service {
 
         // Xray: subscriptions, node discovery and the child process.
         // In strictly ordered startup: databases -> config -> notifications -> status -> dns -> api -> firewall -> xray.
-        let xray = pm_xray::Xray::new_with_pid(
+        let xray = pm_xray::Xray::new_with_pid_and_ports(
             &config,
             &databases,
             Arc::clone(&geoip),
             data_dir.clone(),
             options.bin_dir.clone(),
             xray_pid,
+            xray_node_ports,
         );
         xray.register_api(&api)
             .map_err(|error| anyhow::anyhow!("register xray api: {error}"))?;
+        if let Err(error) = xray.set_app_node_ids(firewall.profiles.collect_xray_node_ids()) {
+            tracing::warn!(%error, "xray: failed to apply initial per-app node overrides");
+        }
         xray.start();
         let _ = xray_for_updates.set(Arc::clone(&xray));
         crate::account_api::register_spn_and_user_profile(&runtime, &databases, Arc::clone(&xray));
@@ -1544,8 +1550,10 @@ impl Service {
         });
 
         // Watch per-app profile writes (`core:profiles/local/*`) so UI toggles
-        // immediately refresh LayeredProfile caches and re-evaluate connections.
+        // immediately refresh LayeredProfile caches, sync per-app Xray nodes,
+        // and re-evaluate connections.
         let firewall_db_watch = Arc::clone(&self.firewall);
+        let xray_db_watch = Arc::clone(&self.xray);
         let stop_token_profiles = self.stop_token.clone();
         let profile_sub_res = databases
             .internal_interface()
@@ -1569,6 +1577,21 @@ impl Service {
                         if let Err(error) = firewall_db_watch.profiles.refresh() {
                             tracing::warn!(%error, %id, "profile: failed to refresh profiles after DB write");
                         } else {
+                            let app_node_ids = firewall_db_watch.profiles.collect_xray_node_ids();
+                            let xray_sync = Arc::clone(&xray_db_watch);
+                            match tokio::task::spawn_blocking(move || {
+                                xray_sync.set_app_node_ids(app_node_ids)
+                            })
+                            .await
+                            {
+                                Ok(Err(error)) => {
+                                    tracing::warn!(%error, %id, "xray: failed to sync per-app node overrides");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, %id, "xray: per-app node sync task failed");
+                                }
+                                Ok(Ok(())) => {}
+                            }
                             firewall_db_watch.reset_profile_verdicts(pm_profile::SOURCE_LOCAL, id);
                         }
                     }

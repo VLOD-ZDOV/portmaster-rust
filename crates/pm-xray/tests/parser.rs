@@ -112,3 +112,74 @@ ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp4bnQ5empkYXB0Tkc3QlJ3Z1JocnhFY05ya01SVTU3dg=
     // Real nodes have country detected from flag emoji and coordinates populated
     assert!(valid_nodes[0].latitude.is_some() || !valid_nodes[0].country_code.is_empty());
 }
+
+#[test]
+fn parses_amneziawg_ini_links_and_roundtrips() {
+    use pm_xray::parser::{encode_share_link, parse_link};
+
+    let ini = "\
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.8.0.2/32
+DNS = 1.1.1.1
+MTU = 1380
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 15
+S2 = 25
+S3 = 12
+S4 = 8
+H1 = 1000-2000
+H2 = 3000-4000
+H3 = 5000
+H4 = 6000
+I1 = <b 0xc0ffee><r 16>
+I2 = <c><t>
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+Endpoint = 198.51.100.10:51820
+AllowedIPs = 0.0.0.0/0
+";
+    let parsed_ini = parse_link(ini).unwrap();
+    assert_eq!(parsed_ini.protocol, Protocol::Wireguard);
+    let wg = parsed_ini.wireguard.as_ref().unwrap();
+    assert_eq!(wg.jc, 4);
+    assert_eq!(wg.jmin, 40);
+    assert_eq!(wg.jmax, 70);
+    assert_eq!(wg.s1, 15);
+    assert_eq!(wg.s2, 25);
+    assert_eq!(wg.s3, 12);
+    assert_eq!(wg.s4, 8);
+    assert_eq!(wg.h1, "1000-2000");
+    assert_eq!(wg.h2, "3000-4000");
+    assert_eq!(wg.h3, "5000");
+    assert_eq!(wg.h4, "6000");
+    assert_eq!(wg.i1, "<b 0xc0ffee><r 16>");
+    assert_eq!(wg.i2, "<c><t>");
+    assert!(wg.has_amnezia_obfuscation());
+
+    let encoded = encode_share_link(&parsed_ini);
+    assert!(encoded.starts_with("wireguard://"));
+    let reparsed = parse_link(&encoded).unwrap();
+    assert_eq!(reparsed.wireguard.as_ref().unwrap(), wg);
+
+    let amneziawg_uri = "amneziawg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D@198.51.100.11:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%3D&address=10.8.0.2/32&jc=3&jmin=20&jmax=50&s1=10&h1=9001#AWG-Node";
+    let parsed_uri = parse_link(amneziawg_uri).unwrap();
+    assert_eq!(parsed_uri.protocol, Protocol::Wireguard);
+    assert_eq!(parsed_uri.name, "AWG-Node");
+    assert_eq!(parsed_uri.wireguard.as_ref().unwrap().h1, "9001");
+    assert_eq!(parsed_uri.wireguard.as_ref().unwrap().s1, 10);
+
+    // Plain WireGuard with junk-only settings preserves junk fields without header obfuscation.
+    let plain_junk = "wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D@198.51.100.12:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%3D&address=10.8.0.2/32&jc=4&jmin=40&jmax=70#WG-Junk";
+    let parsed_junk = parse_link(plain_junk).unwrap();
+    let junk_wg = parsed_junk.wireguard.as_ref().unwrap();
+    assert_eq!(junk_wg.jc, 4);
+    assert!(!junk_wg.has_amnezia_obfuscation());
+    assert!(junk_wg.has_junk());
+    let encoded_junk = encode_share_link(&parsed_junk);
+    assert!(encoded_junk.starts_with("wireguard://"));
+    assert_eq!(parse_link(&encoded_junk).unwrap().wireguard.as_ref().unwrap(), junk_wg);
+}

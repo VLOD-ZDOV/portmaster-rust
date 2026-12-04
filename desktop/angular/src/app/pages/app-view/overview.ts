@@ -34,7 +34,7 @@ import {
   ImportConfig,
   ImportDialogComponent,
 } from 'src/app/shared/config/import-dialog/import-dialog.component';
-import { XrayService } from 'src/app/shared/xray/xray.service';
+import { XrayNode, XrayService } from 'src/app/shared/xray';
 
 type AppVpnOverride = 'default' | 'vpn' | 'direct';
 type RouteFilter = 'all' | 'vpn' | 'direct' | 'custom' | 'splittun';
@@ -43,6 +43,7 @@ interface LocalAppProfile extends AppProfile {
   hasConfigChanges: boolean;
   selected: boolean;
   spnOverride: AppVpnOverride;
+  xrayNodeId: string;
   effectiveVpn: boolean;
   splitOverride: boolean | null;
   effectiveSplitTun: boolean;
@@ -77,6 +78,7 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
 
   globalRouteByDefault = false;
   xrayActive = false;
+  xrayNodes: XrayNode[] = [];
   splitTunEnabled = false;
   globalSplitTunUse = false;
   routingFilter: RouteFilter = 'all';
@@ -261,11 +263,16 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
         catchError(() => of(false)),
         startWith(false)
       ),
+      this.xrayService.nodes$.pipe(
+        catchError(() => of([] as XrayNode[])),
+        startWith([] as XrayNode[])
+      ),
       this.onFilterChange,
-    ]).subscribe(([profiles, searchTerm, activeProfiles, globalSpnUse, spnEnable, splitTunEnable, globalSplitTunUse, routingFilter]) => {
+    ]).subscribe(([profiles, searchTerm, activeProfiles, globalSpnUse, spnEnable, splitTunEnable, globalSplitTunUse, xrayNodes, routingFilter]) => {
       this.loading = false;
       this.globalRouteByDefault = !!globalSpnUse;
       this.xrayActive = !!spnEnable;
+      this.xrayNodes = Array.isArray(xrayNodes) ? xrayNodes : [];
       this.splitTunEnabled = !!splitTunEnable;
       this.globalSplitTunUse = !!globalSplitTunUse;
       this.routingFilter = routingFilter;
@@ -325,10 +332,11 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
         })
         .map((profile) => {
           const spnRaw = getAppSetting<boolean>(profile.Config, 'spn/use');
+          const xrayNodeId = (getAppSetting<string>(profile.Config, 'spn/xrayNodeId') || '').trim();
           const spnOverride: AppVpnOverride =
             typeof spnRaw === 'boolean' ? (spnRaw ? 'vpn' : 'direct') : 'default';
           const effectiveVpn =
-            typeof spnRaw === 'boolean' ? spnRaw : this.globalRouteByDefault;
+            typeof spnRaw === 'boolean' ? spnRaw : (!!xrayNodeId || this.globalRouteByDefault);
 
           const splitRaw = getAppSetting<boolean>(profile.Config, 'splittun/use');
           const splitOverride = typeof splitRaw === 'boolean' ? splitRaw : null;
@@ -344,6 +352,7 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
               oldProfiles.get(`${profile.Source}/${profile.ID}`)?.selected ||
               false,
             spnOverride,
+            xrayNodeId,
             effectiveVpn,
             splitOverride,
             effectiveSplitTun,
@@ -431,7 +440,7 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
 
     profile.spnOverride = mode;
     profile.effectiveVpn =
-      mode === 'default' ? this.globalRouteByDefault : mode === 'vpn';
+      mode === 'default' ? (!!profile.xrayNodeId || this.globalRouteByDefault) : mode === 'vpn';
     this.changeDetector.markForCheck();
 
     this.profileService
@@ -453,6 +462,55 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
           );
           if (
             mode === 'default' &&
+            nextConfig['spn'] &&
+            typeof nextConfig['spn'] === 'object' &&
+            Object.keys(nextConfig['spn']).length === 0
+          ) {
+            delete nextConfig['spn'];
+          }
+          return this.profileService.saveProfile(updated);
+        })
+      )
+      .subscribe({
+        error: (err) => {
+          this.actionIndicator.error(
+            this.i18n.t('common.error'),
+            this.actionIndicator.getErrorMessgae(err)
+          );
+        },
+      });
+  }
+
+  setAppXrayNode(profile: LocalAppProfile, nodeId: string, event: Event) {
+    event.preventDefault();
+    event.stopPropagation();
+
+    const trimmed = (nodeId || '').trim();
+    profile.xrayNodeId = trimmed;
+    if (profile.spnOverride === 'default') {
+      profile.effectiveVpn = !!trimmed || this.globalRouteByDefault;
+    }
+    this.changeDetector.markForCheck();
+
+    this.profileService
+      .getAppProfile(profile.Source, profile.ID)
+      .pipe(
+        switchMap((fresh) => {
+          const nextConfig: Record<string, any> = { ...(fresh.Config || {}) };
+          if (nextConfig['spn'] && typeof nextConfig['spn'] === 'object' && !Array.isArray(nextConfig['spn'])) {
+            nextConfig['spn'] = { ...nextConfig['spn'] };
+          }
+          const updated: AppProfile = {
+            ...fresh,
+            Config: nextConfig,
+          };
+          setAppSetting(
+            nextConfig,
+            'spn/xrayNodeId',
+            trimmed ? trimmed : undefined
+          );
+          if (
+            !trimmed &&
             nextConfig['spn'] &&
             typeof nextConfig['spn'] === 'object' &&
             Object.keys(nextConfig['spn']).length === 0

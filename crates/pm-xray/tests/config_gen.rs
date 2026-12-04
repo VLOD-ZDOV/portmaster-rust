@@ -208,3 +208,101 @@ fn vmess_sni_cipher_and_hysteria2_roundtrip() {
     assert_eq!(reparsed_hy.hy_mport, "20000-20010");
     assert_eq!(reparsed_hy.hy_obfs, "salamander");
 }
+
+#[test]
+fn config_generates_amneziawg_and_plain_wg_junk_fields() {
+    let awg_link = "awg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D@198.51.100.10:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%3D&address=10.8.0.2/32&jc=4&jmin=40&jmax=70&s1=15&s2=25&h1=1000-2000&h2=3000&h3=4000&h4=5000&i1=%3Cb%200xc0ffee%3E#AWG";
+    let cfg = generate_config(&node(awg_link), 1080, InboundProtocol::Socks).unwrap();
+    let proxy_out = cfg["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "proxy")
+        .unwrap();
+    let settings = &proxy_out["settings"];
+    assert_eq!(proxy_out["protocol"], "wireguard");
+    assert_eq!(settings["jc"], 4);
+    assert_eq!(settings["jmin"], 40);
+    assert_eq!(settings["jmax"], 70);
+    assert_eq!(settings["s1"], 15);
+    assert_eq!(settings["s2"], 25);
+    assert!(settings.get("s3").is_none());
+    assert_eq!(settings["h1"], "1000-2000");
+    assert_eq!(settings["h2"], "3000");
+    assert_eq!(settings["i1"], "<b 0xc0ffee>");
+    assert!(settings.get("i2").is_none());
+
+    // Plain WG with junk omits S1..S4 and H1..H4 while keeping Jc/Jmin/Jmax.
+    let wg_junk_link = "wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D@198.51.100.12:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%3D&address=10.8.0.2/32&jc=4&jmin=40&jmax=70#WG-Junk";
+    let junk_cfg = generate_config(&node(wg_junk_link), 1080, InboundProtocol::Socks).unwrap();
+    let junk_proxy = junk_cfg["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "proxy")
+        .unwrap();
+    let junk_settings = &junk_proxy["settings"];
+    assert_eq!(junk_settings["jc"], 4);
+    assert_eq!(junk_settings["jmin"], 40);
+    assert_eq!(junk_settings["jmax"], 70);
+    assert!(junk_settings.get("s1").is_none());
+    assert!(junk_settings.get("h1").is_none());
+    assert!(junk_settings.get("i1").is_none());
+}
+
+#[test]
+fn config_generates_extra_app_nodes_with_rule_ordering_and_wg_dns() {
+    use pm_xray::config::generate_config_with_extras;
+
+    let mut primary = node("vless://00010203-0405-0607-0809-0a0b0c0d0e0f@vless.example.com:443#Main");
+    primary.id = "main_node".into();
+
+    let mut extra_trojan = node("trojan://secret@trojan.example.com:443#ExtraTrojan");
+    extra_trojan.id = "app_trojan".into();
+
+    let mut extra_wg = node("awg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D@198.51.100.10:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%3D&address=10.8.0.2/32&dns=9.9.9.9&jc=4&jmin=40&jmax=70#ExtraAWG");
+    extra_wg.id = "app_awg".into();
+
+    let custom_rules = vec![
+        "- LAN".to_string(),
+        "- geoip:ru".to_string(),
+        "+ geosite:youtube".to_string(),
+    ];
+
+    let cfg = generate_config_with_extras(
+        &primary,
+        1080,
+        InboundProtocol::Socks,
+        62789,
+        Some(&custom_rules),
+        &[(&extra_trojan, 18081), (&extra_wg, 18082), (&primary, 18083)],
+    )
+    .unwrap();
+
+    // Primary inbound + 2 extra inbounds + 1 stats api inbound (primary duplicate ignored)
+    let inbounds = cfg["inbounds"].as_array().unwrap();
+    assert_eq!(inbounds.len(), 4);
+    assert_eq!(inbounds[1]["tag"], "in-node-app_trojan");
+    assert_eq!(inbounds[1]["port"], 18081);
+    assert_eq!(inbounds[2]["tag"], "in-node-app_awg");
+    assert_eq!(inbounds[2]["port"], 18082);
+
+    let outbounds = cfg["outbounds"].as_array().unwrap();
+    assert!(outbounds.iter().any(|o| o["tag"] == "node-app_trojan" && o["protocol"] == "trojan"));
+    assert!(outbounds.iter().any(|o| o["tag"] == "node-app_awg" && o["protocol"] == "wireguard"));
+
+    // WireGuard in extras enables DNS and IPOnDemand.
+    assert_eq!(cfg["dns"]["servers"][0], "9.9.9.9");
+    assert_eq!(cfg["routing"]["domainStrategy"], "IPOnDemand");
+
+    // Rule order: direct/block rules -> in-node-* rules -> + proxy rules.
+    let rules = cfg["routing"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 5);
+    assert_eq!(rules[0]["outboundTag"], "direct");
+    assert_eq!(rules[1]["outboundTag"], "direct");
+    assert_eq!(rules[2]["inboundTag"][0], "in-node-app_trojan");
+    assert_eq!(rules[2]["outboundTag"], "node-app_trojan");
+    assert_eq!(rules[3]["inboundTag"][0], "in-node-app_awg");
+    assert_eq!(rules[3]["outboundTag"], "node-app_awg");
+    assert_eq!(rules[4]["outboundTag"], "proxy");
+}

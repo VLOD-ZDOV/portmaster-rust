@@ -1319,6 +1319,28 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
             .is_none()
     );
 
+    // Extra per-app node ports route through dedicated ports and get the same loopback protection.
+    service
+        .xray
+        .node_ports_map()
+        .write()
+        .unwrap()
+        .insert("node-app-1".to_string(), 19091);
+    assert_eq!(
+        service.firewall.env.xray_upstream_proxy_for_node("node-app-1"),
+        ("socks5://127.0.0.1:19091".to_string(), true)
+    );
+    assert_eq!(
+        service.firewall.env.xray_upstream_proxy_for_node("unknown-node"),
+        ("socks5://127.0.0.1:1080".to_string(), true)
+    );
+    let blocked_extra = service
+        .firewall
+        .env
+        .external_verdict(&make_loopback_conn(99999, 19091, None))
+        .expect("unidentified process targeting per-app xray node port must be blocked");
+    assert_eq!(blocked_extra.verdict, Verdict::Block);
+
     service.tunnel_proxies.stop();
     let _ = std::fs::remove_dir_all(&data_dir);
 }

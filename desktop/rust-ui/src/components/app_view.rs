@@ -10,7 +10,7 @@ use leptos::prelude::*;
 use pm_models::connection::ConnectionRecord;
 use pm_models::profile::{FingerprintOperation, FingerprintType};
 
-use crate::i18n::t;
+use crate::i18n::{t, Lang};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +117,7 @@ pub fn AppDetailView(app_id: String) -> impl IntoView {
                 let app_id = p.id.clone();
                 let global_vpn = state.route_by_default.get();
                 let vpn_override = p.vpn_route_override();
+                let xray_node_override = p.xray_node_override().unwrap_or_default();
                 let is_vpn = p.route_via_vpn_with_default(global_vpn);
                 let split_override = p.split_tun_override();
                 let global_split = state
@@ -316,6 +317,36 @@ pub fn AppDetailView(app_id: String) -> impl IntoView {
                                                 "Direct"
                                             </button>
                                         </div>
+
+                                        // Dedicated per-app VPN node selector
+                                        {
+                                            let s_node = state.clone();
+                                            let id_node = app_id.clone();
+                                            let nodes_list = state.xray_nodes.get();
+                                            let cur_node = xray_node_override.clone();
+                                            view! {
+                                                <select
+                                                    class="px-2 py-1 rounded bg-[#222222] border border-[#2c2c2c] text-[#d4d4dc] text-[11px] max-w-[190px]"
+                                                    on:change=move |ev| {
+                                                        let val = event_target_value(&ev);
+                                                        let next = if val.trim().is_empty() { None } else { Some(val) };
+                                                        s_node.set_app_xray_node(id_node.clone(), next);
+                                                    }
+                                                >
+                                                    <option value="" selected=cur_node.is_empty()>
+                                                        {if lang.get() == Lang::Ru { "Узел: Глобальный" } else { "Node: Global default" }}
+                                                    </option>
+                                                    {nodes_list.into_iter().map(|n| {
+                                                        let nid = n.id.clone();
+                                                        let is_sel = nid == cur_node;
+                                                        let label = format!("{} ({})", n.name, n.protocol.to_uppercase());
+                                                        view! {
+                                                            <option value=nid selected=is_sel>{label}</option>
+                                                        }
+                                                    }).collect::<Vec<_>>()}
+                                                </select>
+                                            }
+                                        }
 
                                         // 3-State Split Tunnel Selector (Default / On / Off)
                                         <div class="inline-flex rounded bg-[#222222] border border-[#2c2c2c] p-0.5">

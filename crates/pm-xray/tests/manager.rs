@@ -171,3 +171,47 @@ fn missing_binary_is_reported_without_panicking() {
         .connect(&node("one"), 1080, InboundProtocol::Socks)
         .is_err());
 }
+
+#[test]
+fn extra_app_node_ports_are_allocated_and_cleared_on_disconnect() {
+    let Harness { manager, .. } = manager(false);
+    let primary = node("primary");
+    let extra_a = node("extra_a");
+    let extra_b = node("extra_b");
+
+    manager
+        .connect_with_rules_and_extras(
+            &primary,
+            1080,
+            InboundProtocol::Socks,
+            None,
+            &[extra_a.clone(), extra_b.clone()],
+        )
+        .unwrap();
+
+    let status = manager.status();
+    let port_a = *status.app_node_ports.get("extra_a").unwrap();
+    let port_b = *status.app_node_ports.get("extra_b").unwrap();
+    assert_ne!(port_a, 0);
+    assert_ne!(port_b, 0);
+    assert_ne!(port_a, port_b);
+    assert_ne!(port_a, 1080);
+    assert!(!status.app_node_ports.contains_key("primary"));
+
+    // Existing port is preserved across reconnect for still-present extra nodes.
+    manager
+        .connect_with_rules_and_extras(
+            &primary,
+            1080,
+            InboundProtocol::Socks,
+            None,
+            &[extra_a],
+        )
+        .unwrap();
+    let status2 = manager.status();
+    assert_eq!(status2.app_node_ports.get("extra_a"), Some(&port_a));
+    assert!(!status2.app_node_ports.contains_key("extra_b"));
+
+    manager.disconnect().unwrap();
+    assert!(manager.status().app_node_ports.is_empty());
+}

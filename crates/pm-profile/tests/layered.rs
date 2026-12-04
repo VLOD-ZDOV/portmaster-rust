@@ -456,4 +456,17 @@ fn spn_usage_policy_and_tunnel_precedence() {
         json!({"spn": {"use": false, "usagePolicy": ["+ bypass.com"]}}),
     );
     assert!(app_rules.should_tunnel_entity(&mut domain_entity(&env, "bypass.com.")).unwrap().0);
+
+    // Custom per-app node ID tunnels when inheriting (spn/use = None), respects global deny and explicit Always Direct.
+    let custom_node = layered(&env, json!({"spn": {"xrayNodeId": "  node-de-1  "}}));
+    assert_eq!(custom_node.xray_node_id(), "node-de-1");
+    assert!(custom_node.should_tunnel_entity(&mut domain_entity(&env, "other.com.")).unwrap().0);
+    assert!(!custom_node.should_tunnel_entity(&mut domain_entity(&env, "bypass.com.")).unwrap().0);
+
+    let custom_node_direct = layered(
+        &env,
+        json!({"spn": {"use": false, "xrayNodeId": "node-de-1"}}),
+    );
+    assert_eq!(custom_node_direct.xray_node_id(), "node-de-1");
+    assert!(!custom_node_direct.should_tunnel_entity(&mut domain_entity(&env, "other.com.")).unwrap().0);
 }

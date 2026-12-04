@@ -4,14 +4,16 @@
 //! output is forwarded to `tracing`; the child is killed on disconnect, on
 //! shutdown and when a different node is selected.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
-use crate::config::{write_config_full, InboundProtocol};
+use crate::config::{write_config_with_extras, InboundProtocol};
 use crate::model::{ProcessState, XrayNode, XrayStatus};
 use crate::{Error, Result};
 
@@ -180,6 +182,8 @@ pub struct XrayManager {
     /// Port of the gRPC API inbound added to generated configs; 0 disables it.
     stats_port: u16,
     active_pid: Arc<AtomicU32>,
+    /// Shared per-app node inbound port allocation map (`node_id -> port`).
+    extra_node_ports: Arc<RwLock<HashMap<String, u16>>>,
     inner: Mutex<ManagerState>,
     /// Serializes process replacement; connect fields and the child must not
     /// be written by two callers at once.
@@ -214,11 +218,30 @@ impl XrayManager {
         stats_port: u16,
         active_pid: Arc<AtomicU32>,
     ) -> XrayManager {
+        Self::with_stats_port_pid_and_ports(
+            binary,
+            data_dir,
+            adapter,
+            stats_port,
+            active_pid,
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+    }
+
+    pub fn with_stats_port_pid_and_ports(
+        binary: String,
+        data_dir: PathBuf,
+        adapter: Box<dyn ProcessAdapter>,
+        stats_port: u16,
+        active_pid: Arc<AtomicU32>,
+        extra_node_ports: Arc<RwLock<HashMap<String, u16>>>,
+    ) -> XrayManager {
         XrayManager {
             binary: RwLock::new(binary),
             data_dir,
             stats_port,
             active_pid: Arc::clone(&active_pid),
+            extra_node_ports,
             inner: Mutex::new(ManagerState {
                 state: ProcessState::Stopped,
                 node: None,
@@ -265,18 +288,50 @@ impl XrayManager {
         stats_port: u16,
         active_pid: Arc<AtomicU32>,
     ) -> XrayManager {
-        Self::with_stats_port_and_pid(
+        Self::system_in_bin_dir_with_ports(
+            binary,
+            data_dir,
+            bin_dir,
+            stats_port,
+            active_pid,
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+    }
+
+    pub fn system_in_bin_dir_with_ports(
+        binary: String,
+        data_dir: PathBuf,
+        bin_dir: PathBuf,
+        stats_port: u16,
+        active_pid: Arc<AtomicU32>,
+        extra_node_ports: Arc<RwLock<HashMap<String, u16>>>,
+    ) -> XrayManager {
+        Self::with_stats_port_pid_and_ports(
             binary,
             data_dir,
             Box::new(SystemProcessAdapter::new(bin_dir)),
             stats_port,
             active_pid,
+            extra_node_ports,
         )
     }
 
     /// Shared lock-free atomic holding the active Xray child PID (`0` when stopped).
     pub fn active_pid_atomic(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.active_pid)
+    }
+
+    /// Returns the shared extra-node port map (`node_id -> local inbound port`).
+    pub fn node_ports_map(&self) -> Arc<RwLock<HashMap<String, u16>>> {
+        Arc::clone(&self.extra_node_ports)
+    }
+
+    /// Returns a snapshot of extra per-app node inbound ports.
+    pub fn node_ports(&self) -> HashMap<String, u16> {
+        self.extra_node_ports
+            .read()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     pub fn binary(&self) -> String {
@@ -305,6 +360,17 @@ impl XrayManager {
         inbound: InboundProtocol,
         rules: Option<&[String]>,
     ) -> Result<()> {
+        self.connect_with_rules_and_extras(node, inbound_port, inbound, rules, &[])
+    }
+
+    pub fn connect_with_rules_and_extras(
+        &self,
+        node: &XrayNode,
+        inbound_port: u16,
+        inbound: InboundProtocol,
+        rules: Option<&[String]>,
+        extra_nodes: &[XrayNode],
+    ) -> Result<()> {
         let _connect_guard = self.connect_lock.lock().unwrap_or_else(|error| error.into_inner());
         let binary_path = self.binary();
         if binary_path.is_empty() {
@@ -312,15 +378,35 @@ impl XrayManager {
                 "xray binary is not configured or was not found".into(),
             ));
         }
-        let config = write_config_full(
-            &self.data_dir,
-            node,
-            inbound_port,
-            inbound,
-            self.stats_port,
-            rules,
-        )?;
 
+        let existing_ports = self.node_ports();
+        let mut used_ports = HashSet::from([inbound_port]);
+        if self.stats_port != 0 {
+            used_ports.insert(self.stats_port);
+        }
+        let mut seen_ids = HashSet::new();
+        if !node.id.is_empty() {
+            seen_ids.insert(node.id.clone());
+        }
+        let mut resolved_extras: Vec<(&XrayNode, u16)> = Vec::new();
+        let mut resolved_map: HashMap<String, u16> = HashMap::new();
+        for extra in extra_nodes {
+            if extra.id.is_empty() || !seen_ids.insert(extra.id.clone()) {
+                continue;
+            }
+            let port = match existing_ports.get(&extra.id).copied() {
+                Some(p) if p != 0 && used_ports.insert(p) => p,
+                _ => {
+                    let allocated = allocate_local_port(&used_ports)?;
+                    used_ports.insert(allocated);
+                    allocated
+                }
+            };
+            resolved_map.insert(extra.id.clone(), port);
+            resolved_extras.push((extra, port));
+        }
+
+        // Stop any existing child BEFORE re-binding/spawning so previously held extra ports are freed.
         {
             let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             state.stop_child();
@@ -335,6 +421,19 @@ impl XrayManager {
             state.exit_latitude = None;
             state.exit_longitude = None;
         }
+        if let Ok(mut ports) = self.extra_node_ports.write() {
+            ports.clear();
+        }
+
+        let config = write_config_with_extras(
+            &self.data_dir,
+            node,
+            inbound_port,
+            inbound,
+            self.stats_port,
+            rules,
+            &resolved_extras,
+        )?;
 
         match self.adapter.spawn(&binary_path, &config) {
             Ok(mut child) => {
@@ -345,12 +444,18 @@ impl XrayManager {
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 if let Ok(Some(exit_status)) = child.try_wait() {
                     self.active_pid.store(0, Ordering::Release);
+                    if let Ok(mut ports) = self.extra_node_ports.write() {
+                        ports.clear();
+                    }
                     let err = format!("xray process exited immediately with status {exit_status}");
                     tracing::error!(%err, "xray: startup failed");
                     let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
                     state.state = ProcessState::Failed;
                     state.error = Some(err.clone());
                     return Err(Error::Process(err));
+                }
+                if let Ok(mut ports) = self.extra_node_ports.write() {
+                    *ports = resolved_map;
                 }
                 tracing::info!(pid = child.id(), config = %config.display(), "xray: process started");
                 let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -363,6 +468,9 @@ impl XrayManager {
                 Ok(())
             }
             Err(error) => {
+                if let Ok(mut ports) = self.extra_node_ports.write() {
+                    ports.clear();
+                }
                 let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
                 state.state = ProcessState::Failed;
                 state.error = Some(error.clone());
@@ -384,6 +492,9 @@ impl XrayManager {
         state.exit_country = None;
         state.exit_latitude = None;
         state.exit_longitude = None;
+        if let Ok(mut ports) = self.extra_node_ports.write() {
+            ports.clear();
+        }
         self.cleanup_temp_configs();
         Ok(())
     }
@@ -424,6 +535,9 @@ impl XrayManager {
             }
             if let Some(error) = exited {
                 self.active_pid.store(0, Ordering::Release);
+                if let Ok(mut ports) = self.extra_node_ports.write() {
+                    ports.clear();
+                }
                 state.state = ProcessState::Failed;
                 state.error = Some(error);
                 state.child = None;
@@ -458,6 +572,7 @@ impl XrayManager {
             exit_country: state.exit_country.clone(),
             exit_latitude: state.exit_latitude,
             exit_longitude: state.exit_longitude,
+            app_node_ports: self.node_ports(),
         }
     }
 
@@ -543,6 +658,25 @@ impl XrayManager {
         }
         self.cleanup_temp_configs();
     }
+}
+
+fn allocate_local_port(used: &HashSet<u16>) -> Result<u16> {
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| Error::Process(format!("failed to allocate local node port: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| Error::Process(format!("failed to inspect local node port: {e}")))?
+            .port();
+        if port != 0 && !used.contains(&port) {
+            return Ok(port);
+        }
+        held.push(listener);
+    }
+    Err(Error::Process(
+        "exhausted attempts to allocate non-colliding local node port".into(),
+    ))
 }
 
 fn probe_ip_via_socks5(inbound_port: u16) -> Option<String> {

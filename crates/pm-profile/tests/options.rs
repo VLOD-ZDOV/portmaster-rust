@@ -24,13 +24,16 @@ fn options_match_go_export() {
 
     let config = registered();
     let ours = config.export_options();
-    // The config registers its own level options; only profile keys are compared.
+    // The config registers its own level options; compare upstream keys against
+    // the Go export while verifying fork-added `spn/xrayNodeId` is registered.
+    assert!(ours.iter().any(|o| o.key == CFG_OPTION_XRAY_NODE_ID_KEY));
     let ours: Vec<_> = ours
         .iter()
         .filter(|o| {
-            ["filter/", "history/", "spn/", "splittun/"]
-                .iter()
-                .any(|p| o.key.starts_with(p))
+            o.key != CFG_OPTION_XRAY_NODE_ID_KEY
+                && ["filter/", "history/", "spn/", "splittun/"]
+                    .iter()
+                    .any(|p| o.key.starts_with(p))
         })
         .collect();
     assert_eq!(ours.len(), expected.len());

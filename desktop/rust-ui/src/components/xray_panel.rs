@@ -520,7 +520,7 @@ pub fn XrayPanel() -> impl IntoView {
                 <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                     <input
                         type="text"
-                        placeholder="vless://... | trojan://... | wireguard://..."
+                        placeholder="vless://... | trojan://... | wg://... | awg://... | .conf"
                         prop:value=move || manual_links.get()
                         on:input=move |ev| set_manual_links.set(event_target_value(&ev))
                         class="input-pm text-xs flex-1"

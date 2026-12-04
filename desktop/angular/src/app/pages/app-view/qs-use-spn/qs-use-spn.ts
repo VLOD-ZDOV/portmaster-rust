@@ -1,7 +1,10 @@
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, DestroyRef, EventEmitter, Input, OnChanges, OnInit, Output, SimpleChanges, inject } from "@angular/core";
 import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { BoolSetting, ConfigService, Setting, getActualValue } from "@safing/portmaster-api";
+import { of } from "rxjs";
+import { catchError } from "rxjs/operators";
 import { SaveSettingEvent } from "src/app/shared/config/generic-setting/generic-setting";
+import { XrayNode, XrayService } from "src/app/shared/xray";
 
 const interferingSettingsWhenOn: string[] = []
 
@@ -27,6 +30,8 @@ export class QuickSettingUseSPNButtonComponent implements OnInit, OnChanges {
   currentValue = false;
   defaultValue = false;
   mode: RoutingMode = 'default';
+  selectedNodeId = '';
+  xrayNodes: XrayNode[] = [];
 
   interferingSettings: Setting[] = [];
 
@@ -35,6 +40,7 @@ export class QuickSettingUseSPNButtonComponent implements OnInit, OnChanges {
 
   constructor(
     private configService: ConfigService,
+    private xrayService: XrayService,
     private cdr: ChangeDetectorRef
   ) { }
 
@@ -43,6 +49,7 @@ export class QuickSettingUseSPNButtonComponent implements OnInit, OnChanges {
       this.currentValue = false;
       this.defaultValue = false;
       this.mode = 'default';
+      this.selectedNodeId = '';
 
       const useSpnSetting = this.settings.find(s => s.Key === 'spn/use') as (BoolSetting | undefined);
       if (useSpnSetting) {
@@ -54,6 +61,10 @@ export class QuickSettingUseSPNButtonComponent implements OnInit, OnChanges {
           this.mode = 'default';
         }
         this.updateInterfering();
+      }
+      const nodeSetting = this.settings.find(s => s.Key === 'spn/xrayNodeId');
+      if (nodeSetting && typeof nodeSetting.Value === 'string') {
+        this.selectedNodeId = nodeSetting.Value.trim();
       }
     }
   }
@@ -74,6 +85,16 @@ export class QuickSettingUseSPNButtonComponent implements OnInit, OnChanges {
     }
   }
 
+  setNode(nodeId: string) {
+    const trimmed = (nodeId || '').trim();
+    this.selectedNodeId = trimmed;
+    this.save.next({
+      isDefault: !trimmed,
+      key: 'spn/xrayNodeId',
+      value: trimmed,
+    });
+  }
+
   ngOnInit() {
     this.configService.watch<BoolSetting>('spn/enable')
       .pipe(takeUntilDestroyed(this.destroyRef))
@@ -82,6 +103,12 @@ export class QuickSettingUseSPNButtonComponent implements OnInit, OnChanges {
         this.cdr.markForCheck();
         this.updateInterfering();
       })
+    this.xrayService.nodes$
+      .pipe(catchError(() => of([] as XrayNode[])), takeUntilDestroyed(this.destroyRef))
+      .subscribe(nodes => {
+        this.xrayNodes = Array.isArray(nodes) ? nodes : [];
+        this.cdr.markForCheck();
+      });
   }
 
   private updateInterfering() {

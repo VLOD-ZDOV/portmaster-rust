@@ -33,6 +33,7 @@ Current Features:
 
 Please note that DNS bypass attempts might be additionally blocked in the System DNS Client App."####;
 pub(crate) const DESC_USE_SPN: &str = "Route network traffic through the Xray VPN. If an established Xray connection is interrupted, traffic is blocked. If Xray cannot start at all, the VPN stays disabled and traffic is not routed.";
+pub(crate) const DESC_XRAY_NODE_ID: &str = "Optional per-app Xray/WireGuard node ID overriding the globally active VPN node for this application.";
 pub(crate) const DESC_SPN_USAGE_POLICY: &str = r####"Global rules which connections should or should not be routed through the Xray VPN. Only active if "Use VPN (Xray)" is enabled and no custom Xray routing rules are configured. Per-app routing is controlled by the app VPN toggle."####;
 pub(crate) const DESC_TRANSIT_HUB_POLICY: &str = r####"Legacy SPN option: customize which countries should or should not be used as Transit Nodes. The current Xray integration does not use this value."####;
 pub(crate) const DESC_EXIT_HUB_POLICY: &str = r####"Legacy SPN option: customize preferred Exit Node countries. The current Xray integration selects nodes from your subscription and does not use this value."####;

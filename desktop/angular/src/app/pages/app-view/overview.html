@@ -210,6 +210,17 @@
               {{ 'app.routingDirect' | t: undefined : ('' | i18nVersion) }}
             </button>
           </div>
+          <select *ngIf="xrayNodes.length > 0"
+            [ngModel]="profile.xrayNodeId"
+            (change)="setAppXrayNode(profile, $any($event.target).value, $event)"
+            (click)="$event.stopPropagation()"
+            [title]="'app.xrayNodeLabel' | t: undefined : ('' | i18nVersion)"
+            class="max-w-28 px-1.5 py-0.5 text-xxs border border-gray-500 rounded bg-gray-200 text-primary cursor-pointer">
+            <option value="">{{ 'app.xrayNodeDefault' | t: undefined : ('' | i18nVersion) }}</option>
+            <option *ngFor="let n of xrayNodes" [value]="n.id">
+              {{ n.name }} ({{ n.protocol | uppercase }})
+            </option>
+          </select>
         </div>
 
         <input

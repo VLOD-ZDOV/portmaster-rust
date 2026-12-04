@@ -35,6 +35,7 @@ pub const CFG_OPTION_DISABLE_AUTO_PERMIT_KEY: &str = "filter/disableAutoPermit";
 pub const CFG_OPTION_ENABLE_HISTORY_KEY: &str = "history/enable";
 pub const CFG_OPTION_KEEP_HISTORY_KEY: &str = "history/keep";
 pub const CFG_OPTION_USE_SPN_KEY: &str = "spn/use";
+pub const CFG_OPTION_XRAY_NODE_ID_KEY: &str = "spn/xrayNodeId";
 pub const CFG_OPTION_SPN_USAGE_POLICY_KEY: &str = "spn/usagePolicy";
 pub const CFG_OPTION_ROUTING_ALGORITHM_KEY: &str = "spn/routingAlgorithm";
 pub const CFG_OPTION_TRANSIT_HUB_POLICY_KEY: &str = "spn/transitHubPolicy";
@@ -377,6 +378,16 @@ pub fn register_options(config: &Config) -> Result<(), pm_config::Error> {
         OPT_TYPE_BOOL,
         json!(false),
         129,
+        "General",
+    ))?;
+
+    config.register(base(
+        "App VPN Node",
+        CFG_OPTION_XRAY_NODE_ID_KEY,
+        DESC_XRAY_NODE_ID,
+        OPT_TYPE_STRING,
+        json!(""),
+        131,
         "General",
     ))?;
 

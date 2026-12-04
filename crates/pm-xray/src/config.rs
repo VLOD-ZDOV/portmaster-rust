@@ -5,6 +5,7 @@
 //! shadowsocks fixtures): a localhost SOCKS or HTTP inbound named
 //! `socks-in`, a single `proxy` outbound and an empty `routing` section.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -344,6 +345,34 @@ fn outbound_settings(profile: &ParsedProfile) -> Result<Value> {
             }
             peers.push(Value::Object(peer));
             settings.insert("peers".into(), json!(peers));
+            for (k, v) in [
+                ("jc", wg.jc),
+                ("jmin", wg.jmin),
+                ("jmax", wg.jmax),
+                ("s1", wg.s1),
+                ("s2", wg.s2),
+                ("s3", wg.s3),
+                ("s4", wg.s4),
+            ] {
+                if v > 0 {
+                    settings.insert(k.into(), json!(v));
+                }
+            }
+            for (k, v) in [
+                ("h1", &wg.h1),
+                ("h2", &wg.h2),
+                ("h3", &wg.h3),
+                ("h4", &wg.h4),
+                ("i1", &wg.i1),
+                ("i2", &wg.i2),
+                ("i3", &wg.i3),
+                ("i4", &wg.i4),
+                ("i5", &wg.i5),
+            ] {
+                if !v.is_empty() {
+                    settings.insert(k.into(), json!(v));
+                }
+            }
             Value::Object(settings)
         }
         Protocol::Socks | Protocol::Http => {
@@ -461,6 +490,83 @@ pub fn generate_config_with_stats(
     generate_config_full(node, inbound_port, inbound, stats_port, None)
 }
 
+fn build_outbound_for_profile(profile: &ParsedProfile, tag: &str) -> Result<(Value, bool)> {
+    if profile.address.is_empty() || profile.port == 0 {
+        return Err(Error::Config("node has no usable server address".into()));
+    }
+    if profile.security == "reality" && profile.reality_public_key.is_empty() {
+        return Err(Error::Config(
+            "reality profile is missing required reality publicKey (pbk)".into(),
+        ));
+    }
+    let is_wireguard = profile.protocol == Protocol::Wireguard;
+    let mut outbound = Map::new();
+    outbound.insert("tag".into(), json!(tag));
+    outbound.insert("protocol".into(), json!(profile.protocol.as_str()));
+    outbound.insert("settings".into(), outbound_settings(profile)?);
+    // WireGuard takes no stream settings (xray-rs accepts only sockopt and
+    // finalmask there, and this generator needs neither).
+    if !is_wireguard {
+        outbound.insert("streamSettings".into(), stream_settings(profile));
+        if profile.mux_enabled {
+            let conc = if profile.mux_concurrency > 0 {
+                profile.mux_concurrency
+            } else {
+                8
+            };
+            outbound.insert(
+                "mux".into(),
+                json!({
+                    "enabled": true,
+                    "concurrency": conc,
+                    "xudpConcurrency": 16,
+                    "xudpProxyUDP443": "reject",
+                }),
+            );
+        }
+    }
+    Ok((
+        Value::Object(outbound),
+        !is_wireguard && profile.fragment_enabled,
+    ))
+}
+
+fn build_inbound(tag: &str, inbound: InboundProtocol, port: u16) -> Value {
+    let inbound_settings = match inbound {
+        InboundProtocol::Socks => json!({ "auth": "noauth", "udp": true }),
+        InboundProtocol::Http => json!({ "auth": "noauth" }),
+    };
+    json!({
+        "tag": tag,
+        "protocol": inbound.as_str(),
+        "listen": "127.0.0.1",
+        "port": port,
+        "settings": inbound_settings,
+        "sniffing": {
+            "enabled": true,
+            "destOverride": ["http", "tls", "quic"],
+            "routeOnly": true
+        }
+    })
+}
+
+fn wg_dns_servers(profile: &ParsedProfile) -> Vec<String> {
+    let wg = profile.wireguard.as_ref().expect("wireguard profile");
+    if wg.dns.is_empty() {
+        [
+            "1.1.1.1",
+            "1.0.0.1",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001",
+        ]
+        .iter()
+        .map(|ip| (*ip).to_string())
+        .collect()
+    } else {
+        wg.dns.clone()
+    }
+}
+
 /// Builds the full Xray JSON configuration for a node including optional custom routing rules.
 pub fn generate_config_full(
     node: &XrayNode,
@@ -469,42 +575,96 @@ pub fn generate_config_full(
     stats_port: u16,
     rules: Option<&[String]>,
 ) -> Result<Value> {
+    generate_config_with_extras(node, inbound_port, inbound, stats_port, rules, &[])
+}
+
+/// Builds the full Xray JSON configuration for a primary node plus additional per-app nodes.
+pub fn generate_config_with_extras(
+    node: &XrayNode,
+    inbound_port: u16,
+    inbound: InboundProtocol,
+    stats_port: u16,
+    rules: Option<&[String]>,
+    extra_nodes: &[(&XrayNode, u16)],
+) -> Result<Value> {
     if inbound_port == 0 {
         return Err(Error::Config("inbound port must not be zero".into()));
     }
     let profile = parse_link(&node.raw_config)?;
-    if profile.address.is_empty() || profile.port == 0 {
-        return Err(Error::Config("node has no usable server address".into()));
-    }
-    if profile.security == "reality" && profile.reality_public_key.is_empty() {
-        return Err(Error::Config("reality profile is missing required reality publicKey (pbk)".into()));
-    }
+    let (primary_outbound, primary_fragment) = build_outbound_for_profile(&profile, "proxy")?;
     let is_wireguard = profile.protocol == Protocol::Wireguard;
-    let mut outbounds = Vec::new();
-    let mut outbound = Map::new();
-    outbound.insert("tag".into(), json!("proxy"));
-    outbound.insert("protocol".into(), json!(profile.protocol.as_str()));
-    outbound.insert("settings".into(), outbound_settings(&profile)?);
-    // WireGuard takes no stream settings (xray-rs accepts only sockopt and
-    // finalmask there, and this generator needs neither).
-    if !is_wireguard {
-        outbound.insert("streamSettings".into(), stream_settings(&profile));
-        if profile.mux_enabled {
-            let conc = if profile.mux_concurrency > 0 { profile.mux_concurrency } else { 8 };
-            outbound.insert("mux".into(), json!({
-                "enabled": true,
-                "concurrency": conc,
-                "xudpConcurrency": 16,
-                "xudpProxyUDP443": "reject",
-            }));
-        }
+    let mut any_wireguard = is_wireguard;
+    let mut any_fragment = primary_fragment;
+    let mut dns_servers = if is_wireguard {
+        Some(wg_dns_servers(&profile))
+    } else {
+        None
+    };
+
+    let mut inbounds = vec![build_inbound("socks-in", inbound, inbound_port)];
+    let mut extra_outbounds = Vec::new();
+    let mut extra_rules = Vec::new();
+    let mut seen_ids = HashSet::new();
+    if !node.id.is_empty() {
+        seen_ids.insert(node.id.as_str());
     }
+    let mut used_ports = HashSet::from([inbound_port]);
+    if stats_port != 0 {
+        used_ports.insert(stats_port);
+    }
+
+    for &(extra_node, port) in extra_nodes {
+        if extra_node.id.is_empty()
+            || !is_safe_node_id(&extra_node.id)
+            || port == 0
+            || !used_ports.insert(port)
+            || !seen_ids.insert(extra_node.id.as_str())
+        {
+            continue;
+        }
+        let extra_profile = parse_link(&extra_node.raw_config)?;
+        let out_tag = format!("node-{}", extra_node.id);
+        let in_tag = format!("in-node-{}", extra_node.id);
+        let (extra_outbound, extra_fragment) =
+            build_outbound_for_profile(&extra_profile, &out_tag)?;
+        any_fragment |= extra_fragment;
+        if extra_profile.protocol == Protocol::Wireguard {
+            any_wireguard = true;
+            if dns_servers.is_none() {
+                dns_servers = Some(wg_dns_servers(&extra_profile));
+            }
+        }
+        inbounds.push(build_inbound(&in_tag, inbound, port));
+        extra_outbounds.push(extra_outbound);
+        extra_rules.push(json!({
+            "type": "field",
+            "inboundTag": [in_tag],
+            "outboundTag": out_tag,
+        }));
+    }
+
+    let mut outbounds = Vec::new();
     if is_wireguard {
         outbounds.push(json!({ "tag": "direct", "protocol": "freedom", "settings": {} }));
-        outbounds.push(Value::Object(outbound));
+        outbounds.push(primary_outbound);
+        outbounds.extend(extra_outbounds);
+        if any_fragment {
+            outbounds.push(json!({
+                "tag": "frag",
+                "protocol": "freedom",
+                "settings": {
+                    "fragment": {
+                        "packets": "tlshello",
+                        "length": "100-200",
+                        "interval": "10-20",
+                    }
+                }
+            }));
+        }
     } else {
-        outbounds.push(Value::Object(outbound));
-        if profile.fragment_enabled {
+        outbounds.push(primary_outbound);
+        outbounds.extend(extra_outbounds);
+        if any_fragment {
             outbounds.push(json!({
                 "tag": "frag",
                 "protocol": "freedom",
@@ -521,23 +681,8 @@ pub fn generate_config_full(
     }
     outbounds.push(json!({ "tag": "block", "protocol": "blackhole", "settings": {} }));
 
-    let inbound_settings = match inbound {
-        InboundProtocol::Socks => json!({ "auth": "noauth", "udp": true }),
-        InboundProtocol::Http => json!({ "auth": "noauth" }),
-    };
     let mut config = json!({
-        "inbounds": [{
-            "tag": "socks-in",
-            "protocol": inbound.as_str(),
-            "listen": "127.0.0.1",
-            "port": inbound_port,
-            "settings": inbound_settings,
-            "sniffing": {
-                "enabled": true,
-                "destOverride": ["http", "tls", "quic"],
-                "routeOnly": true
-            }
-        }],
+        "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {
             "domainStrategy": "AsIs",
@@ -545,30 +690,43 @@ pub fn generate_config_full(
         },
     });
 
-    let mut routing_rules = Vec::new();
+    let mut direct_or_block_rules = Vec::new();
+    let mut proxy_rules = Vec::new();
     if let Some(custom) = rules {
-        routing_rules.extend(parse_routing_rules(custom));
+        for rule in parse_routing_rules(custom) {
+            let tag = rule
+                .get("outboundTag")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if tag == "direct" || tag == "block" {
+                direct_or_block_rules.push(rule);
+            } else {
+                proxy_rules.push(rule);
+            }
+        }
     }
+
+    let mut routing_rules = Vec::new();
+    routing_rules.extend(direct_or_block_rules);
+    routing_rules.extend(extra_rules);
+    routing_rules.extend(proxy_rules);
 
     if is_wireguard {
         let wg = profile.wireguard.as_ref().expect("checked above");
-        let dns_servers: Vec<String> = if wg.dns.is_empty() {
-            ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
-                .iter()
-                .map(|ip| (*ip).to_string())
-                .collect()
-        } else {
-            wg.dns.clone()
-        };
+        let servers = dns_servers.clone().unwrap_or_else(|| wg_dns_servers(&profile));
         let mut routed = wg.allowed_ips.clone();
-        routed.extend(dns_servers.iter().cloned());
+        routed.extend(servers.iter().cloned());
         routing_rules.push(json!({ "type": "field", "ip": routed, "outboundTag": "proxy" }));
-        config["dns"] = json!({ "servers": dns_servers });
+    }
+    if any_wireguard {
+        if let Some(servers) = dns_servers {
+            config["dns"] = json!({ "servers": servers });
+        }
     }
 
     let domain_strategy = if routing_rules.is_empty() {
         "AsIs"
-    } else if is_wireguard {
+    } else if any_wireguard {
         "IPOnDemand"
     } else {
         "IPIfNonMatch"
@@ -630,6 +788,20 @@ pub fn write_config_full(
     stats_port: u16,
     rules: Option<&[String]>,
 ) -> Result<PathBuf> {
+    write_config_with_extras(data_dir, node, inbound_port, inbound, stats_port, rules, &[])
+}
+
+/// Writes a generated config with custom routing rules and extra per-app nodes into
+/// `data_dir/xray/xray-<node id>.json`.
+pub fn write_config_with_extras(
+    data_dir: &Path,
+    node: &XrayNode,
+    inbound_port: u16,
+    inbound: InboundProtocol,
+    stats_port: u16,
+    rules: Option<&[String]>,
+    extra_nodes: &[(&XrayNode, u16)],
+) -> Result<PathBuf> {
     if !is_safe_node_id(&node.id) {
         return Err(Error::Config(format!("invalid node id: {}", node.id)));
     }
@@ -644,7 +816,14 @@ pub fn write_config_full(
     let has_geoip = directory.join("geoip.dat").is_file();
     let has_geosite = directory.join("geosite.dat").is_file();
     let path = directory.join(format!("xray-{}.json", node.id));
-    let mut config = generate_config_full(node, inbound_port, inbound, stats_port, rules)?;
+    let mut config = generate_config_with_extras(
+        node,
+        inbound_port,
+        inbound,
+        stats_port,
+        rules,
+        extra_nodes,
+    )?;
     if !has_geoip || !has_geosite {
         if let Some(rule_arr) = config
             .get_mut("routing")

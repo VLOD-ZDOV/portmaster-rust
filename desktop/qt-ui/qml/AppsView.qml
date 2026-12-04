@@ -114,6 +114,18 @@ Item {
                         Layout.fillWidth: true
                     }
                     Rectangle {
+                        visible: (app.xrayNodeName || "") !== ""
+                        height: 15; radius: 2; color: "#142942"; border.color: "#4e97fa"
+                        implicitWidth: Math.min(nodePillLbl.implicitWidth + 8, 120)
+                        Label {
+                            id: nodePillLbl; anchors.centerIn: parent
+                            width: Math.min(implicitWidth, 112)
+                            text: app.xrayNodeName || ""
+                            color: "#89b7ff"; font.pixelSize: 8; font.bold: true
+                            elide: Text.ElideRight
+                        }
+                    }
+                    Rectangle {
                         visible: !!app.effectiveSplit
                         height: 15; radius: 2; color: "#3d3a14"; border.color: "#e9d81d"
                         implicitWidth: stLbl.implicitWidth + 8

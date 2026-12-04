@@ -23,9 +23,10 @@ pub mod speedtest;
 pub mod stats;
 pub mod subscription;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pm_config::{Config, ConfigOption, PossibleValue};
@@ -767,6 +768,8 @@ pub struct Xray {
     pub stats: Arc<dyn StatsService>,
     pub data_dir: PathBuf,
     pub bin_dir: PathBuf,
+    /// Additional node IDs requested by per-app `spn/xrayNodeId` overrides.
+    extra_node_ids: RwLock<Vec<String>>,
     /// Cached result of the last `check_updates` call (timestamp, value).
     update_cache: std::sync::Mutex<Option<(i64, Value)>>,
 }
@@ -800,6 +803,27 @@ impl Xray {
         bin_dir: PathBuf,
         active_pid: Arc<AtomicU32>,
     ) -> Arc<Xray> {
+        Self::new_with_pid_and_ports(
+            config,
+            databases,
+            geoip,
+            data_dir,
+            bin_dir,
+            active_pid,
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+    }
+
+    /// Creates the Xray service sharing caller-owned `active_pid` and per-app `node_ports` state.
+    pub fn new_with_pid_and_ports(
+        config: &Arc<Config>,
+        databases: &Arc<Databases>,
+        geoip: Arc<GeoIp>,
+        data_dir: PathBuf,
+        bin_dir: PathBuf,
+        active_pid: Arc<AtomicU32>,
+        node_ports: Arc<RwLock<HashMap<String, u16>>>,
+    ) -> Arc<Xray> {
         let configured_binary = {
             let b = config.get_as_string(CFG_XRAY_BINARY_NAMESPACED, "")();
             if b.is_empty() {
@@ -822,17 +846,19 @@ impl Xray {
             config: Arc::clone(config),
             store: SubscriptionStore::new(databases)
                 .expect("register xray database"),
-            manager: XrayManager::system_in_bin_dir(
+            manager: XrayManager::system_in_bin_dir_with_ports(
                 binary,
                 data_dir.clone(),
                 bin_dir.clone(),
                 stats_port,
                 active_pid,
+                node_ports,
             ),
             geoip,
             stats,
             data_dir,
             bin_dir,
+            extra_node_ids: RwLock::new(Vec::new()),
             update_cache: std::sync::Mutex::new(None),
         })
     }
@@ -840,6 +866,11 @@ impl Xray {
     /// Shared lock-free atomic holding the active Xray child PID (`0` when stopped).
     pub fn active_pid_atomic(&self) -> Arc<AtomicU32> {
         self.manager.active_pid_atomic()
+    }
+
+    /// Returns the shared extra-node port map (`node_id -> local inbound port`).
+    pub fn node_ports_map(&self) -> Arc<RwLock<HashMap<String, u16>>> {
+        self.manager.node_ports_map()
     }
 
     /// Creates a service with an injectable process adapter, for tests.
@@ -883,6 +914,7 @@ impl Xray {
             stats,
             data_dir,
             bin_dir,
+            extra_node_ids: RwLock::new(Vec::new()),
             update_cache: std::sync::Mutex::new(None),
         })
     }
@@ -1739,6 +1771,22 @@ impl Xray {
             wg_dns: wg.map(|w| w.dns.clone()).unwrap_or_default(),
             wg_mtu: wg.map(|w| w.mtu).unwrap_or(0),
             wg_keep_alive: wg.map(|w| w.keep_alive).unwrap_or(0),
+            wg_jc: wg.map(|w| w.jc).unwrap_or(0),
+            wg_jmin: wg.map(|w| w.jmin).unwrap_or(0),
+            wg_jmax: wg.map(|w| w.jmax).unwrap_or(0),
+            wg_s1: wg.map(|w| w.s1).unwrap_or(0),
+            wg_s2: wg.map(|w| w.s2).unwrap_or(0),
+            wg_s3: wg.map(|w| w.s3).unwrap_or(0),
+            wg_s4: wg.map(|w| w.s4).unwrap_or(0),
+            wg_h1: wg.map(|w| w.h1.clone()).unwrap_or_default(),
+            wg_h2: wg.map(|w| w.h2.clone()).unwrap_or_default(),
+            wg_h3: wg.map(|w| w.h3.clone()).unwrap_or_default(),
+            wg_h4: wg.map(|w| w.h4.clone()).unwrap_or_default(),
+            wg_i1: wg.map(|w| w.i1.clone()).unwrap_or_default(),
+            wg_i2: wg.map(|w| w.i2.clone()).unwrap_or_default(),
+            wg_i3: wg.map(|w| w.i3.clone()).unwrap_or_default(),
+            wg_i4: wg.map(|w| w.i4.clone()).unwrap_or_default(),
+            wg_i5: wg.map(|w| w.i5.clone()).unwrap_or_default(),
             reality_public_key: parsed.reality_public_key,
             reality_short_id: parsed.reality_short_id,
             reality_spider_x: parsed.reality_spider_x,
@@ -1915,6 +1963,22 @@ impl Xray {
             if let Some(ka) = req.wg_keep_alive {
                 wg.keep_alive = ka;
             }
+            if let Some(v) = req.wg_jc { wg.jc = v; }
+            if let Some(v) = req.wg_jmin { wg.jmin = v; }
+            if let Some(v) = req.wg_jmax { wg.jmax = v; }
+            if let Some(v) = req.wg_s1 { wg.s1 = v; }
+            if let Some(v) = req.wg_s2 { wg.s2 = v; }
+            if let Some(v) = req.wg_s3 { wg.s3 = v; }
+            if let Some(v) = req.wg_s4 { wg.s4 = v; }
+            if let Some(v) = req.wg_h1 { wg.h1 = v.trim().to_string(); }
+            if let Some(v) = req.wg_h2 { wg.h2 = v.trim().to_string(); }
+            if let Some(v) = req.wg_h3 { wg.h3 = v.trim().to_string(); }
+            if let Some(v) = req.wg_h4 { wg.h4 = v.trim().to_string(); }
+            if let Some(v) = req.wg_i1 { wg.i1 = v.trim().to_string(); }
+            if let Some(v) = req.wg_i2 { wg.i2 = v.trim().to_string(); }
+            if let Some(v) = req.wg_i3 { wg.i3 = v.trim().to_string(); }
+            if let Some(v) = req.wg_i4 { wg.i4 = v.trim().to_string(); }
+            if let Some(v) = req.wg_i5 { wg.i5 = v.trim().to_string(); }
             if wg.allowed_ips.is_empty() {
                 wg.allowed_ips = vec!["0.0.0.0/0".into(), "::/0".into()];
             }
@@ -1937,18 +2001,38 @@ impl Xray {
         updated.rule_preset = req.rule_preset.unwrap_or(existing.rule_preset);
 
         self.store.save_node(&updated)?;
-        if self.store.active_node_id().as_deref() == Some(id) && self.is_connected() {
-            let _ = self.connect_node(id, None);
+        let is_active = self.store.active_node_id().as_deref() == Some(id);
+        let is_extra = self
+            .extra_node_ids
+            .read()
+            .map(|ids| ids.iter().any(|x| x == id))
+            .unwrap_or(false);
+        if (is_active || is_extra) && self.is_connected() {
+            if let Some(active_id) = self.store.active_node_id() {
+                let _ = self.connect_node(&active_id, None);
+            }
         }
         Ok(updated)
     }
 
-    /// Removes a single node by ID, disconnecting first if it is currently active.
-    pub fn delete_node(&self, id: &str) -> Result<()> {
-        if self.store.active_node_id().as_deref() == Some(id) && self.is_connected() {
+    /// Removes a single node by ID, disconnecting or reloading active nodes when needed.
+    pub fn delete_node(self: &Arc<Self>, id: &str) -> Result<()> {
+        let is_active = self.store.active_node_id().as_deref() == Some(id);
+        let is_extra = self
+            .extra_node_ids
+            .read()
+            .map(|ids| ids.iter().any(|x| x == id))
+            .unwrap_or(false);
+        if is_active && self.is_connected() {
             let _ = self.disconnect();
         }
-        self.store.remove_node(id)
+        let res = self.store.remove_node(id);
+        if res.is_ok() && !is_active && is_extra && self.is_connected() {
+            if let Some(active_id) = self.store.active_node_id() {
+                let _ = self.connect_node(&active_id, None);
+            }
+        }
+        res
     }
 
     /// Returns GeoIP country codes and GeoSite category hints from downloaded `.dat` files
@@ -2095,6 +2179,47 @@ impl Xray {
         }
     }
 
+    fn resolve_extra_nodes(&self, primary_id: &str) -> Vec<XrayNode> {
+        let ids = self
+            .extra_node_ids
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        ids.into_iter()
+            .filter(|id| id != primary_id)
+            .filter_map(|id| self.store.get_node(&id).ok())
+            .collect()
+    }
+
+    /// Updates the set of extra per-app VPN node IDs and hot-reloads Xray if connected.
+    pub fn set_app_node_ids(self: &Arc<Self>, ids: Vec<String>) -> Result<()> {
+        let mut normalized: Vec<String> = ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        let changed = {
+            let mut guard = self
+                .extra_node_ids
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == normalized {
+                false
+            } else {
+                *guard = normalized;
+                true
+            }
+        };
+        if changed && self.is_connected() {
+            if let Some(active_id) = self.store.active_node_id() {
+                self.connect_node(&active_id, None)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Connects to a specific node ID using stored routing rules and optional inbound port.
     pub fn connect_node(
         self: &Arc<Self>,
@@ -2128,11 +2253,13 @@ impl Xray {
         tracing::info!(node = %node.name, "xray: connecting to node");
         let rules = self.routing_rules_for_node(&node);
         let custom_rules = if rules.is_empty() { None } else { Some(rules.as_slice()) };
-        if let Err(error) = self.manager.connect_with_rules(
+        let extra_nodes = self.resolve_extra_nodes(&node.id);
+        if let Err(error) = self.manager.connect_with_rules_and_extras(
             &node,
             inbound_port,
             self.configured_inbound(),
             custom_rules,
+            &extra_nodes,
         ) {
             self.store.clear_active();
             self.reset_vpn_config();

@@ -24,6 +24,17 @@
     </button>
   </div>
 
+  <select *ngIf="xrayNodes.length > 0"
+    [value]="selectedNodeId"
+    (change)="setNode($any($event.target).value)"
+    [title]="'app.xrayNodeLabel' | t: undefined : ('' | i18nVersion)"
+    class="max-w-40 px-2 py-0.5 text-xxs border border-gray-500 rounded bg-gray-200 text-primary cursor-pointer">
+    <option value="">{{ 'app.xrayNodeDefault' | t: undefined : ('' | i18nVersion) }}</option>
+    <option *ngFor="let n of xrayNodes" [value]="n.id" [selected]="selectedNodeId === n.id">
+      {{ n.name }} ({{ n.protocol | uppercase }})
+    </option>
+  </select>
+
   <a routerLink="/xray" class="text-xs text-tertiary hover:underline cursor-pointer" *ngIf="spnDisabled"
     [sfng-tooltip]="'app.xrayOffHint' | t: undefined : ('' | i18nVersion)">
     ({{ 'common.offline' | t: undefined : ('' | i18nVersion) }})

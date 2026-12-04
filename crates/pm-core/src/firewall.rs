@@ -6,6 +6,7 @@
 //! starts the nfqueue readers. Root-dependent parts are guarded so the core
 //! still builds and tests unprivileged.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -165,6 +166,28 @@ impl CoreProfiles {
     /// Exposes the tracked active Xray child PID slot (for tests & firewall checks).
     pub fn xray_pid_slot(&self) -> &Arc<AtomicU32> {
         &self.xray_pid
+    }
+
+    /// Collects all unique non-empty per-app `spn/xrayNodeId` overrides from active local profiles.
+    pub fn collect_xray_node_ids(&self) -> Vec<String> {
+        let profiles = self
+            .profiles
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut ids: Vec<String> = profiles
+            .iter()
+            .filter_map(|p| {
+                let lp = LayeredProfile::new(Arc::new(p.clone()), &self.config, &self.global);
+                if lp.spn_override() == Some(false) {
+                    return None;
+                }
+                let id = lp.xray_node_id();
+                (!id.is_empty()).then_some(id)
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// Reloads the profiles and drops the layered views.
@@ -535,6 +558,8 @@ pub struct CoreFirewallEnv {
     /// Traffic inspectors run from the packet verdict handler (Go
     /// `service/firewall/inspection`).
     inspectors: Arc<InspectorRegistry>,
+    /// Shared map of per-app Xray/WireGuard node ID -> local inbound port.
+    xray_node_ports: Arc<RwLock<HashMap<String, u16>>>,
 }
 
 impl CoreFirewallEnv {
@@ -555,6 +580,7 @@ impl CoreFirewallEnv {
         interop: Arc<pm_interop::Interop>,
         verdict_enabled: Arc<AtomicBool>,
         prompt_env: Arc<CorePromptEnv>,
+        xray_node_ports: Arc<RwLock<HashMap<String, u16>>>,
     ) -> CoreFirewallEnv {
         let api_endpoint = local_addr.ip().is_loopback().then(|| (local_addr.ip(), local_addr.port()));
 
@@ -582,6 +608,7 @@ impl CoreFirewallEnv {
             verdict_enabled,
             prompt_env,
             inspectors: Arc::new(InspectorRegistry::new()),
+            xray_node_ports,
         }
     }
 
@@ -619,12 +646,23 @@ impl CoreFirewallEnv {
         &self.inspectors
     }
 
-    /// Returns `(upstream_proxy_url, supports_udp)` for the local Xray inbound.
-    fn xray_upstream_proxy(&self) -> (String, bool) {
-        let port = self
+    /// Returns `(upstream_proxy_url, supports_udp)` for the local Xray inbound,
+    /// using the per-app node's dedicated local inbound port when available.
+    pub fn xray_upstream_proxy_for_node(&self, node_id: &str) -> (String, bool) {
+        let default_port = self
             .config
             .get_as_int("xray/inboundPort", 1080)()
-            .clamp(1, i64::from(u16::MAX));
+            .clamp(1, i64::from(u16::MAX)) as u16;
+        let port = if !node_id.is_empty() {
+            self.xray_node_ports
+                .read()
+                .ok()
+                .and_then(|ports| ports.get(node_id).copied())
+                .filter(|&p| p > 0)
+                .unwrap_or(default_port)
+        } else {
+            default_port
+        };
         let is_http = self
             .config
             .get_as_string("xray/inboundProtocol", "socks")()
@@ -837,7 +875,7 @@ impl PacketEnv for CoreFirewallEnv {
             return;
         }
 
-        let (_, supports_udp) = self.xray_upstream_proxy();
+        let (_, supports_udp) = self.xray_upstream_proxy_for_node(&layered.xray_node_id());
         if conn.ip_protocol == pm_network::protocol::UDP && !supports_udp {
             conn.save_when_finished = true;
             conn.block(
@@ -853,10 +891,23 @@ impl PacketEnv for CoreFirewallEnv {
     }
 
     fn request_tunneling(&self, conn: &mut pm_network::Connection) -> Result<(), String> {
-        if conn.process.is_none() {
+        let Some(process) = conn.process.as_ref() else {
             return Err("no profile set".to_string());
-        }
-        let (upstream_proxy, _) = self.xray_upstream_proxy();
+        };
+        let node_id = self
+            .profiles
+            .layered_for(process)
+            .map(|layered| {
+                if layered.needs_update() {
+                    let id = layered.local_profile().id.clone();
+                    let _ = layered.update(|_| {
+                        self.profiles.store().get(&id).map_err(|e| e.to_string())
+                    });
+                }
+                layered.xray_node_id()
+            })
+            .unwrap_or_default();
+        let (upstream_proxy, _) = self.xray_upstream_proxy_for_node(&node_id);
         let _ = self.tunnel_adapter.await_request(conn, "", &upstream_proxy)?;
         Ok(())
     }
@@ -981,7 +1032,14 @@ impl PacketEnv for CoreFirewallEnv {
                                 skip_tunnel: true,
                             });
                         }
-                        if inbound_port > 0 && entity.port == inbound_port {
+                        let is_extra_node_port = self
+                            .xray_node_ports
+                            .read()
+                            .ok()
+                            .is_some_and(|ports| {
+                                ports.values().any(|&p| p > 0 && p == entity.port)
+                            });
+                        if (inbound_port > 0 && entity.port == inbound_port) || is_extra_node_port {
                             let internet_blocked = match conn
                                 .process
                                 .as_ref()
@@ -1119,6 +1177,8 @@ pub struct FirewallDeps<'a> {
     pub notifications: Arc<pm_notifications::Notifications>,
     /// Optional file for packet verdict metrics.
     pub packet_metrics_file: Option<std::path::PathBuf>,
+    /// Shared map of per-app Xray/WireGuard node ID -> local inbound port.
+    pub xray_node_ports: Arc<RwLock<HashMap<String, u16>>>,
 }
 
 /// Everything the live firewall needs at runtime.
@@ -1173,6 +1233,7 @@ impl Firewall {
             verdict_enabled,
             notifications,
             packet_metrics_file,
+            xray_node_ports,
         } = deps;
 
         let custom_lists = ServiceCustomLists::new(custom_lists);
@@ -1195,6 +1256,7 @@ impl Firewall {
             interop,
             verdict_enabled,
             prompt_env,
+            xray_node_ports,
         ));
 
         let process_cache =

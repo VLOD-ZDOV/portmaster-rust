@@ -46,6 +46,50 @@ pub struct WireGuardProfile {
     pub dns: Vec<String>,
     pub mtu: u16,
     pub keep_alive: u16,
+    /// AmneziaWG / WireGuard junk-packet count before handshake (`0` = disabled).
+    pub jc: u16,
+    pub jmin: u16,
+    pub jmax: u16,
+    /// AmneziaWG random prefix padding sizes (`S1..S4`).
+    pub s1: u16,
+    pub s2: u16,
+    pub s3: u16,
+    pub s4: u16,
+    /// AmneziaWG message magic headers or ranges (`H1..H4`, e.g. `"12345"` or `"1000-2000"`).
+    pub h1: String,
+    pub h2: String,
+    pub h3: String,
+    pub h4: String,
+    /// AmneziaWG 1.5 CPS signature templates (`I1..I5`).
+    pub i1: String,
+    pub i2: String,
+    pub i3: String,
+    pub i4: String,
+    pub i5: String,
+}
+
+impl WireGuardProfile {
+    /// True when AmneziaWG wire padding or custom headers are active.
+    pub fn has_amnezia_obfuscation(&self) -> bool {
+        self.s1 > 0
+            || self.s2 > 0
+            || self.s3 > 0
+            || self.s4 > 0
+            || (!self.h1.is_empty() && self.h1 != "1")
+            || (!self.h2.is_empty() && self.h2 != "2")
+            || (!self.h3.is_empty() && self.h3 != "3")
+            || (!self.h4.is_empty() && self.h4 != "4")
+    }
+
+    /// True when pre-handshake junk or CPS packets are configured.
+    pub fn has_junk(&self) -> bool {
+        self.jc > 0
+            || !self.i1.is_empty()
+            || !self.i2.is_empty()
+            || !self.i3.is_empty()
+            || !self.i4.is_empty()
+            || !self.i5.is_empty()
+    }
 }
 
 /// Fields needed both for the node model and for config generation.
@@ -896,6 +940,47 @@ fn wg_list(fields: &WgFields, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn wireguard_profile_from_ini(
+    interface: &WgFields,
+    peer: &WgFields,
+    secret_key: String,
+    public_key: String,
+    endpoint: String,
+) -> WireGuardProfile {
+    let mtu = wg_one(interface, "mtu").parse::<u16>().unwrap_or(1420);
+    let keep_alive = match wg_one(peer, "persistentkeepalive").to_ascii_lowercase().as_str() {
+        "off" => 0,
+        value => value.parse::<u16>().unwrap_or(0),
+    };
+    WireGuardProfile {
+        secret_key,
+        public_key,
+        pre_shared_key: wg_one(peer, "presharedkey"),
+        endpoint,
+        allowed_ips: wg_list(peer, "allowedips"),
+        addresses: wg_list(interface, "address"),
+        dns: wg_list(interface, "dns"),
+        mtu,
+        keep_alive,
+        jc: wg_one(interface, "jc").parse::<u16>().unwrap_or(0),
+        jmin: wg_one(interface, "jmin").parse::<u16>().unwrap_or(0),
+        jmax: wg_one(interface, "jmax").parse::<u16>().unwrap_or(0),
+        s1: wg_one(interface, "s1").parse::<u16>().unwrap_or(0),
+        s2: wg_one(interface, "s2").parse::<u16>().unwrap_or(0),
+        s3: wg_one(interface, "s3").parse::<u16>().unwrap_or(0),
+        s4: wg_one(interface, "s4").parse::<u16>().unwrap_or(0),
+        h1: wg_one(interface, "h1"),
+        h2: wg_one(interface, "h2"),
+        h3: wg_one(interface, "h3"),
+        h4: wg_one(interface, "h4"),
+        i1: wg_one(interface, "i1"),
+        i2: wg_one(interface, "i2"),
+        i3: wg_one(interface, "i3"),
+        i4: wg_one(interface, "i4"),
+        i5: wg_one(interface, "i5"),
+    }
+}
+
 fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, ParseError> {
     if body.contains('@') {
         let (authority, query) = body.split_once('?').unwrap_or((body, ""));
@@ -942,6 +1027,8 @@ fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, Pa
             .or_else(|| params.get("keep_alive"))
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(25);
+        let param_u16 = |k: &str| params.get(k).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+        let param_str = |k: &str| params.get(k).cloned().unwrap_or_default();
 
         let mut profile = default_profile(
             Protocol::Wireguard,
@@ -959,12 +1046,28 @@ fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, Pa
             dns,
             mtu,
             keep_alive,
+            jc: param_u16("jc"),
+            jmin: param_u16("jmin"),
+            jmax: param_u16("jmax"),
+            s1: param_u16("s1"),
+            s2: param_u16("s2"),
+            s3: param_u16("s3"),
+            s4: param_u16("s4"),
+            h1: param_str("h1"),
+            h2: param_str("h2"),
+            h3: param_str("h3"),
+            h4: param_str("h4"),
+            i1: param_str("i1"),
+            i2: param_str("i2"),
+            i3: param_str("i3"),
+            i4: param_str("i4"),
+            i5: param_str("i5"),
         });
         return Ok(profile);
     }
 
-    // Panels encode the whole wg-quick file as Base64 in the link body; accept
-    // a percent-encoded plain file as a fallback.
+    // Panels encode the whole wg-quick / AmneziaWG file as Base64 in the link body;
+    // accept a percent-encoded plain file as a fallback.
     let decoded = decode_base64(body).unwrap_or_else(|| percent_decode(body).into_bytes());
     let text = String::from_utf8_lossy(&decoded);
     let (interface, peers) = wg_fields(&text)?;
@@ -979,30 +1082,19 @@ fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, Pa
         return Err(ParseError::Syntax("WireGuard peer needs PublicKey and Endpoint".into()));
     }
     let (address, port) = split_endpoint(&endpoint, 0)?;
-    let mtu = wg_one(&interface, "mtu")
-        .parse::<u16>()
-        .unwrap_or(1420);
-    let keep_alive = match wg_one(peer, "persistentkeepalive").to_ascii_lowercase().as_str() {
-        "off" => 0,
-        value => value.parse::<u16>().unwrap_or(0),
-    };
     let mut profile = default_profile(
         Protocol::Wireguard,
         &name.unwrap_or_else(|| "WireGuard".into()),
     );
     profile.address = address;
     profile.port = port;
-    profile.wireguard = Some(WireGuardProfile {
+    profile.wireguard = Some(wireguard_profile_from_ini(
+        &interface,
+        peer,
         secret_key,
         public_key,
-        pre_shared_key: wg_one(peer, "presharedkey"),
         endpoint,
-        allowed_ips: wg_list(peer, "allowedips"),
-        addresses: wg_list(&interface, "address"),
-        dns: wg_list(&interface, "dns"),
-        mtu,
-        keep_alive,
-    });
+    ));
     Ok(profile)
 }
 
@@ -1025,27 +1117,16 @@ pub fn parse_link(raw: &str) -> Result<ParsedProfile, ParseError> {
             return Err(ParseError::Syntax("WireGuard peer needs PublicKey and Endpoint".into()));
         }
         let (address, port) = split_endpoint(&endpoint, 0)?;
-        let mtu = wg_one(&interface, "mtu")
-            .parse::<u16>()
-            .unwrap_or(1420);
-        let keep_alive = match wg_one(peer, "persistentkeepalive").to_ascii_lowercase().as_str() {
-            "off" => 0,
-            value => value.parse::<u16>().unwrap_or(0),
-        };
         let mut profile = default_profile(Protocol::Wireguard, "WireGuard");
         profile.address = address;
         profile.port = port;
-        profile.wireguard = Some(WireGuardProfile {
+        profile.wireguard = Some(wireguard_profile_from_ini(
+            &interface,
+            peer,
             secret_key,
             public_key,
-            pre_shared_key: wg_one(peer, "presharedkey"),
             endpoint,
-            allowed_ips: wg_list(peer, "allowedips"),
-            addresses: wg_list(&interface, "address"),
-            dns: wg_list(&interface, "dns"),
-            mtu,
-            keep_alive,
-        });
+        ));
         return Ok(profile);
     }
     let (scheme, body) = raw
@@ -1066,7 +1147,7 @@ pub fn parse_link(raw: &str) -> Result<ParsedProfile, ParseError> {
         "http" => parse_http(body, name, false),
         "https" => parse_http(body, name, true),
         "hysteria" | "hysteria2" | "hy2" => parse_hysteria(body, name),
-        "wireguard" | "wg" => parse_wireguard(body, name),
+        "wireguard" | "wg" | "awg" | "amneziawg" => parse_wireguard(body, name),
         other => Err(ParseError::Unsupported(other.to_string())),
     }
 }
@@ -1490,6 +1571,34 @@ pub fn encode_share_link(p: &ParsedProfile) -> String {
             }
             if wg.mtu > 0 {
                 conf.push_str(&format!("MTU = {}\n", wg.mtu));
+            }
+            for (k, v) in [
+                ("Jc", wg.jc),
+                ("Jmin", wg.jmin),
+                ("Jmax", wg.jmax),
+                ("S1", wg.s1),
+                ("S2", wg.s2),
+                ("S3", wg.s3),
+                ("S4", wg.s4),
+            ] {
+                if v > 0 {
+                    conf.push_str(&format!("{k} = {v}\n"));
+                }
+            }
+            for (k, v) in [
+                ("H1", &wg.h1),
+                ("H2", &wg.h2),
+                ("H3", &wg.h3),
+                ("H4", &wg.h4),
+                ("I1", &wg.i1),
+                ("I2", &wg.i2),
+                ("I3", &wg.i3),
+                ("I4", &wg.i4),
+                ("I5", &wg.i5),
+            ] {
+                if !v.is_empty() {
+                    conf.push_str(&format!("{k} = {v}\n"));
+                }
             }
             conf.push_str("[Peer]\n");
             if !wg.public_key.is_empty() {

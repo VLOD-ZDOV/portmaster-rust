@@ -61,6 +61,22 @@ Rectangle {
     property string wgDnsVal: ""
     property string wgMtuVal: "1420"
     property string wgKeepAliveVal: "25"
+    property string wgJcVal: ""
+    property string wgJminVal: ""
+    property string wgJmaxVal: ""
+    property string wgS1Val: ""
+    property string wgS2Val: ""
+    property string wgS3Val: ""
+    property string wgS4Val: ""
+    property string wgH1Val: ""
+    property string wgH2Val: ""
+    property string wgH3Val: ""
+    property string wgH4Val: ""
+    property string wgI1Val: ""
+    property string wgI2Val: ""
+    property string wgI3Val: ""
+    property string wgI4Val: ""
+    property string wgI5Val: ""
     property string presetVal: "default"
     property var rulesList: []
     property string newRuleInput: ""
@@ -121,6 +137,22 @@ Rectangle {
             modal.wgDnsVal = (n.wgDns && n.wgDns.length > 0) ? n.wgDns.join(",") : ""
             modal.wgMtuVal = String(n.wgMtu || 1420)
             modal.wgKeepAliveVal = String(n.wgKeepAlive || 25)
+            modal.wgJcVal = (n.wgJc && n.wgJc > 0) ? String(n.wgJc) : ""
+            modal.wgJminVal = (n.wgJmin && n.wgJmin > 0) ? String(n.wgJmin) : ""
+            modal.wgJmaxVal = (n.wgJmax && n.wgJmax > 0) ? String(n.wgJmax) : ""
+            modal.wgS1Val = (n.wgS1 && n.wgS1 > 0) ? String(n.wgS1) : ""
+            modal.wgS2Val = (n.wgS2 && n.wgS2 > 0) ? String(n.wgS2) : ""
+            modal.wgS3Val = (n.wgS3 && n.wgS3 > 0) ? String(n.wgS3) : ""
+            modal.wgS4Val = (n.wgS4 && n.wgS4 > 0) ? String(n.wgS4) : ""
+            modal.wgH1Val = n.wgH1 || ""
+            modal.wgH2Val = n.wgH2 || ""
+            modal.wgH3Val = n.wgH3 || ""
+            modal.wgH4Val = n.wgH4 || ""
+            modal.wgI1Val = n.wgI1 || ""
+            modal.wgI2Val = n.wgI2 || ""
+            modal.wgI3Val = n.wgI3 || ""
+            modal.wgI4Val = n.wgI4 || ""
+            modal.wgI5Val = n.wgI5 || ""
             modal.presetVal = (n.rulePreset && n.rulePreset !== "") ? n.rulePreset : "default"
             modal.rulesList = (n.routingRules || []).slice(0)
         }
@@ -435,6 +467,247 @@ Rectangle {
                                 Layout.fillWidth: true; text: modal.wgKeepAliveVal; onTextChanged: modal.wgKeepAliveVal = text
                                 color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
                                 background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        id: awgSectionBox
+                        visible: modal.protoVal === "wireguard"
+                        Layout.fillWidth: true
+                        implicitHeight: awgCol.implicitHeight + 16
+                        radius: 6
+                        color: "#15161b"
+                        border.color: "#2a2d3a"
+
+                        ColumnLayout {
+                            id: awgCol
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label {
+                                    text: pm.isRu ? "AmneziaWG / Мусорные пакеты WireGuard" : "AmneziaWG / WireGuard Junk Packets"
+                                    color: "#89b7ff"; font.pixelSize: 11; font.bold: true
+                                    Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    id: wgJunkPresetBtn
+                                    height: 22; radius: 4; color: "#19304d"; border.color: "#4e97fa"
+                                    implicitWidth: wgJunkPresetLbl.implicitWidth + 14
+                                    Label {
+                                        id: wgJunkPresetLbl; anchors.centerIn: parent
+                                        text: pm.isRu ? "Мусор для обычного WG" : "Junk for plain WG"
+                                        color: "#cfe4ff"; font.pixelSize: 10; font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            modal.wgJcVal = "4"
+                                            modal.wgJminVal = "40"
+                                            modal.wgJmaxVal = "70"
+                                            modal.wgS1Val = ""
+                                            modal.wgS2Val = ""
+                                            modal.wgS3Val = ""
+                                            modal.wgS4Val = ""
+                                            modal.wgH1Val = ""
+                                            modal.wgH2Val = ""
+                                            modal.wgH3Val = ""
+                                            modal.wgH4Val = ""
+                                            modal.wgI1Val = ""
+                                            modal.wgI2Val = ""
+                                            modal.wgI3Val = ""
+                                            modal.wgI4Val = ""
+                                            modal.wgI5Val = ""
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    id: awgResetBtn
+                                    height: 22; radius: 4; color: "#26262b"; border.color: "#383842"
+                                    implicitWidth: awgResetLbl.implicitWidth + 14
+                                    Label {
+                                        id: awgResetLbl; anchors.centerIn: parent
+                                        text: pm.isRu ? "Сбросить AWG" : "Reset AWG"
+                                        color: "#cacaca"; font.pixelSize: 10
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            modal.wgJcVal = ""; modal.wgJminVal = ""; modal.wgJmaxVal = ""
+                                            modal.wgS1Val = ""; modal.wgS2Val = ""; modal.wgS3Val = ""; modal.wgS4Val = ""
+                                            modal.wgH1Val = ""; modal.wgH2Val = ""; modal.wgH3Val = ""; modal.wgH4Val = ""
+                                            modal.wgI1Val = ""; modal.wgI2Val = ""; modal.wgI3Val = ""; modal.wgI4Val = ""; modal.wgI5Val = ""
+                                        }
+                                    }
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                text: pm.isRu
+                                      ? "Для обычного WG оставьте S1-S4 и H1-H4 пустыми и задайте только Jc/Jmin/Jmax или I1-I5."
+                                      : "For standard WG servers, leave S1-S4 and H1-H4 empty and set only Jc/Jmin/Jmax or I1-I5."
+                                color: "#7f8290"; font.pixelSize: 10
+                            }
+
+                            GridLayout {
+                                Layout.fillWidth: true; columns: 3; columnSpacing: 8; rowSpacing: 6
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "Jc (0-128)"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgJcVal; onTextChanged: modal.wgJcVal = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "Jmin (0-1280)"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgJminVal; onTextChanged: modal.wgJminVal = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "Jmax (0-1280)"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgJmaxVal; onTextChanged: modal.wgJmaxVal = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                            }
+
+                            GridLayout {
+                                Layout.fillWidth: true; columns: 4; columnSpacing: 8; rowSpacing: 6
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "S1"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgS1Val; onTextChanged: modal.wgS1Val = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "S2"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgS2Val; onTextChanged: modal.wgS2Val = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "S3"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgS3Val; onTextChanged: modal.wgS3Val = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "S4"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgS4Val; onTextChanged: modal.wgS4Val = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "H1 (num/range)"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgH1Val; onTextChanged: modal.wgH1Val = text
+                                        placeholderText: "100-200"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "H2"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgH2Val; onTextChanged: modal.wgH2Val = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "H3"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgH3Val; onTextChanged: modal.wgH3Val = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "H4"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgH4Val; onTextChanged: modal.wgH4Val = text
+                                        placeholderText: "0"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 4
+                                Label { text: "I1 - I5 (CPS templates, optional)"; color: "#9e9ea6"; font.pixelSize: 10 }
+                                TextField {
+                                    Layout.fillWidth: true; text: modal.wgI1Val; onTextChanged: modal.wgI1Val = text
+                                    placeholderText: "I1: e.g. <b 0xc0ffee><r 16>"; placeholderTextColor: "#545662"
+                                    color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                    background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                }
+                                GridLayout {
+                                    Layout.fillWidth: true; columns: 2; columnSpacing: 8; rowSpacing: 4
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgI2Val; onTextChanged: modal.wgI2Val = text
+                                        placeholderText: "I2"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgI3Val; onTextChanged: modal.wgI3Val = text
+                                        placeholderText: "I3"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgI4Val; onTextChanged: modal.wgI4Val = text
+                                        placeholderText: "I4"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                    TextField {
+                                        Layout.fillWidth: true; text: modal.wgI5Val; onTextChanged: modal.wgI5Val = text
+                                        placeholderText: "I5"; placeholderTextColor: "#545662"
+                                        color: "#ffffff"; font.pixelSize: 10; font.family: "monospace"
+                                        background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1025,6 +1298,22 @@ Rectangle {
                                 "wgDns": wgDnsList,
                                 "wgMtu": parseInt(modal.wgMtuVal) || 1420,
                                 "wgKeepAlive": parseInt(modal.wgKeepAliveVal) || 0,
+                                "wgJc": parseInt(modal.wgJcVal) || 0,
+                                "wgJmin": parseInt(modal.wgJminVal) || 0,
+                                "wgJmax": parseInt(modal.wgJmaxVal) || 0,
+                                "wgS1": parseInt(modal.wgS1Val) || 0,
+                                "wgS2": parseInt(modal.wgS2Val) || 0,
+                                "wgS3": parseInt(modal.wgS3Val) || 0,
+                                "wgS4": parseInt(modal.wgS4Val) || 0,
+                                "wgH1": modal.wgH1Val.trim(),
+                                "wgH2": modal.wgH2Val.trim(),
+                                "wgH3": modal.wgH3Val.trim(),
+                                "wgH4": modal.wgH4Val.trim(),
+                                "wgI1": modal.wgI1Val.trim(),
+                                "wgI2": modal.wgI2Val.trim(),
+                                "wgI3": modal.wgI3Val.trim(),
+                                "wgI4": modal.wgI4Val.trim(),
+                                "wgI5": modal.wgI5Val.trim(),
                                 "realityPublicKey": modal.pbkVal.trim(),
                                 "realityShortId": modal.sidVal.trim(),
                                 "realitySpiderX": modal.spxVal.trim(),

@@ -296,6 +296,7 @@ Item {
                         anchors.leftMargin: 14; anchors.rightMargin: 14
                         spacing: 10
                         Label { text: ""; Layout.preferredWidth: 26; Layout.minimumWidth: 26; Layout.maximumWidth: 26 }
+                        Label { text: pm.isRu ? "Время" : "Time"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 74; Layout.minimumWidth: 74; Layout.maximumWidth: 74 }
                         Label { text: pm.isRu ? "Адрес / Домен" : "Target / Domain"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true; Layout.minimumWidth: 140 }
                         Label { text: "IP"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 126; Layout.minimumWidth: 126; Layout.maximumWidth: 126 }
                         Label { text: pm.isRu ? "Страна" : "Country"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 68; Layout.minimumWidth: 68; Layout.maximumWidth: 68 }
@@ -359,7 +360,29 @@ Item {
                                     }
                                 }
 
-                                // Flex Col 2: Domain / Target
+                                // Fixed Col 2: Connection Time (74px)
+                                Item {
+                                    Layout.preferredWidth: 74; Layout.minimumWidth: 74; Layout.maximumWidth: 74
+                                    height: 20
+                                    Label {
+                                        anchors.fill: parent
+                                        verticalAlignment: Text.AlignVCenter
+                                        text: model.timeStr || "—"
+                                        color: "#80828c"; font.pixelSize: 11; font.family: "monospace"
+                                        elide: Text.ElideRight
+                                    }
+                                    MouseArea {
+                                        id: monTimeMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.NoButton
+                                    }
+                                    ToolTip.visible: monTimeMa.containsMouse && (model.fullTimeStr || "") !== "—"
+                                    ToolTip.text: model.fullTimeStr || ""
+                                    ToolTip.delay: 250
+                                }
+
+                                // Flex Col 3: Domain / Target
                                 Label {
                                     text: model.target || "-"
                                     color: "#ffffff"; font.pixelSize: 12
@@ -460,7 +483,8 @@ Item {
                                 spacing: 10
 
                                 Label {
-                                    text: (model.reason || (pm.isRu ? "По умолчанию" : "Default policy"))
+                                    text: (model.fullTimeStr && model.fullTimeStr !== "—" ? (model.fullTimeStr + " • ") : "")
+                                          + (model.reason || (pm.isRu ? "По умолчанию" : "Default policy"))
                                           + (model.scope ? (" • " + model.scope) : "")
                                           + (model.asOwner ? (" • " + model.asOwner) : "")
                                     color: "#8e8e98"; font.pixelSize: 11
