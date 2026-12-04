@@ -1237,8 +1237,9 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
         "real tracked Xray PID must be exempted"
     );
 
-    // 2. External PIDs must be blocked from directly connecting to Xray's internal loopback ports.
-    let make_loopback_conn = |pid: i32, port: u16| -> Connection {
+    // 2. Local Xray stats port is always isolated, while inbound proxy port blocks
+    // unidentified / internet-blocked apps and allows normal permitted apps (e.g. Firefox).
+    let make_loopback_conn = |pid: i32, port: u16, proc: Option<Arc<Process>>| -> Connection {
         let mut entity = Entity::new(
             Arc::new(FilterLists::new(pm_intel::cache_interface(&service.databases))),
             Arc::new(StaticLocations::new()),
@@ -1248,31 +1249,65 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
         Connection {
             inbound: false,
             pid,
+            process: proc,
             entity: Some(entity),
             ..Connection::default()
         }
     };
 
-    let blocked_inbound = service
+    // Unidentified external PID targeting inboundPort is blocked.
+    let blocked_unidentified = service
         .firewall
         .env
-        .external_verdict(&make_loopback_conn(99999, 1080))
-        .expect("external PID targeting xray inboundPort must be blocked");
-    assert_eq!(blocked_inbound.verdict, Verdict::Block);
+        .external_verdict(&make_loopback_conn(99999, 1080, None))
+        .expect("unidentified process targeting xray inboundPort must be blocked");
+    assert_eq!(blocked_unidentified.verdict, Verdict::Block);
 
+    // Permitted app (e.g. Firefox with default permit policy) can connect to local proxy port.
+    let mut firefox = Process::empty("firefox-key");
+    firefox.pid = 77777;
+    firefox.name = "firefox".to_string();
+    firefox.path = "/usr/bin/firefox".to_string();
+    let firefox = Arc::new(firefox);
+    assert!(
+        service
+            .firewall
+            .env
+            .external_verdict(&make_loopback_conn(77777, 1080, Some(Arc::clone(&firefox))))
+            .is_none(),
+        "permitted app must be allowed to use local xray inboundPort proxy"
+    );
+
+    // Permitted app targeting internal gRPC statsPort is still always blocked.
     let blocked_stats = service
         .firewall
         .env
-        .external_verdict(&make_loopback_conn(99999, 10085))
+        .external_verdict(&make_loopback_conn(77777, 10085, Some(Arc::clone(&firefox))))
         .expect("external PID targeting xray statsPort must be blocked");
     assert_eq!(blocked_stats.verdict, Verdict::Block);
+
+    // When internet is globally blocked (and blockedAppsViaVpn is off), direct proxy access is blocked.
+    service
+        .config
+        .set_config_option("filter/blockInternet", serde_json::Value::Bool(true))
+        .unwrap();
+    let blocked_app = service
+        .firewall
+        .env
+        .external_verdict(&make_loopback_conn(77777, 1080, Some(Arc::clone(&firefox))))
+        .expect("internet-blocked app must not bypass block via local xray inboundPort");
+    assert_eq!(blocked_app.verdict, Verdict::Block);
+    service
+        .config
+        .set_config_option("filter/blockInternet", serde_json::Value::Bool(false))
+        .unwrap();
 
     // Core's own PID is permitted to talk to Xray's internal ports.
     assert!(
         service
             .firewall
             .env
-            .external_verdict(&make_loopback_conn(std::process::id() as i32, 1080))
+            .external_verdict(&make_loopback_conn(std::process::id() as i32, 10085, None))
             .is_none()
     );
     // Unrelated localhost ports remain unaffected.
@@ -1280,7 +1315,7 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
         service
             .firewall
             .env
-            .external_verdict(&make_loopback_conn(99999, 8080))
+            .external_verdict(&make_loopback_conn(99999, 8080, None))
             .is_none()
     );
 

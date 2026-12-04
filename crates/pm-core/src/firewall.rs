@@ -956,8 +956,9 @@ impl PacketEnv for CoreFirewallEnv {
     }
 
     fn external_verdict(&self, conn: &pm_network::Connection) -> Option<ExternalVerdict> {
-        // Protect internal Xray SOCKS/HTTP and gRPC stats ports from direct access by
-        // local processes (only the Portmaster core itself may connect upstream).
+        // Protect Xray control gRPC port unconditionally from other local PIDs, and
+        // block internet-blocked / unidentified apps from bypassing blocks via the
+        // local Xray SOCKS/HTTP proxy port (permitted apps like browsers may still use it).
         if !conn.inbound && conn.pid != self.own_pid {
             if let Some(entity) = conn.entity.as_ref() {
                 if entity.ip.is_some_and(|ip| ip.is_loopback()) && entity.port > 0 {
@@ -971,16 +972,41 @@ impl PacketEnv for CoreFirewallEnv {
                             .clamp(0, i64::from(u16::MAX)) as u16;
                         let stats_port = self
                             .config
-                            .get_as_int("xray/statsPort", 10085)()
+                            .get_as_int("xray/statsPort", 0)()
                             .clamp(0, i64::from(u16::MAX)) as u16;
-                        if (inbound_port > 0 && entity.port == inbound_port)
-                            || (stats_port > 0 && entity.port == stats_port)
-                        {
+                        if stats_port > 0 && entity.port == stats_port {
                             return Some(ExternalVerdict {
                                 verdict: pm_network::Verdict::Block,
-                                reason: "blocked direct access to internal Xray port".into(),
+                                reason: "blocked direct access to internal Xray stats port".into(),
                                 skip_tunnel: true,
                             });
+                        }
+                        if inbound_port > 0 && entity.port == inbound_port {
+                            let internet_blocked = match conn
+                                .process
+                                .as_ref()
+                                .and_then(|proc| self.profiles.layered_for(proc))
+                            {
+                                None => true,
+                                Some(layered) => {
+                                    if layered.needs_update() {
+                                        let id = layered.local_profile().id.clone();
+                                        let _ = layered.update(|_| {
+                                            self.profiles.store().get(&id).map_err(|e| e.to_string())
+                                        });
+                                    }
+                                    layered.block_scope_internet()
+                                        || layered.default_action()
+                                            == pm_profile::DEFAULT_ACTION_BLOCK
+                                }
+                            };
+                            if internet_blocked && !self.blocked_apps_via_vpn() {
+                                return Some(ExternalVerdict {
+                                    verdict: pm_network::Verdict::Block,
+                                    reason: "blocked direct access to internal Xray proxy for blocked process".into(),
+                                    skip_tunnel: true,
+                                });
+                            }
                         }
                     }
                 }
