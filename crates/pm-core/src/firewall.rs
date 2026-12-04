@@ -737,6 +737,12 @@ impl FirewallEnv for CoreFirewallEnv {
             "filter/defaultAction",
         );
     }
+
+    fn blocked_apps_via_vpn(&self) -> bool {
+        self.config.get_as_bool("xray/blockedAppsViaVpn", false)()
+            && self.config.get_as_bool("spn/enable", false)()
+            && self.tunnel_adapter.is_ready()
+    }
 }
 
 impl PacketEnv for CoreFirewallEnv {
@@ -759,9 +765,21 @@ impl PacketEnv for CoreFirewallEnv {
             .as_ref()
             .is_some_and(|entity| entity.ip_scope.is_localhost() || entity.ip_scope.is_lan());
 
+        // Blocked connections normally never reach the tunnel: the block takes
+        // absolute precedence, so a blocked app stays blocked even in VPN mode.
+        // The opt-in `xray/blockedAppsViaVpn` setting lets apps blocked by
+        // `filter/blockInternet` or `filter/defaultAction` reach the internet
+        // through Xray when explicitly set to VPN mode (filter lists still block).
+        let app_internet_blocked = conn.verdict == pm_network::Verdict::Block
+            && matches!(
+                conn.reason.option_key.as_str(),
+                "filter/blockInternet" | "filter/defaultAction"
+            );
+        let blocked_via_vpn_allowed = app_internet_blocked && self.blocked_apps_via_vpn();
+
         if is_local_or_lan
             || conn.inbound
-            || conn.verdict != pm_network::Verdict::Accept
+            || (conn.verdict != pm_network::Verdict::Accept && !blocked_via_vpn_allowed)
             || (conn.ip_protocol != pm_network::protocol::TCP
                 && conn.ip_protocol != pm_network::protocol::UDP)
             || conn.pid == self.own_pid

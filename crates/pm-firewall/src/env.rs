@@ -82,4 +82,9 @@ pub trait FirewallEnv {
     fn load_local_profile(&self, id: &str) -> Result<Profile, String>;
     /// Asks the user about the connection; the real prompt is a later task.
     fn prompt(&self, conn: &mut Connection);
+    /// Whether apps blocked by `filter/blockInternet` / `filter/defaultAction`
+    /// are allowed through Xray when explicitly routed to VPN mode.
+    fn blocked_apps_via_vpn(&self) -> bool {
+        false
+    }
 }

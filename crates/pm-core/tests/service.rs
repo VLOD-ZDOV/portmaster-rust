@@ -866,6 +866,7 @@ async fn xray_routing_isolation_udp_policy_and_reset_endpoint() {
             pid: 4242,
             entity: Some(entity),
             process: Some(Arc::clone(&proc_info)),
+            profiles: Arc::clone(&service.firewall.profiles) as Arc<dyn pm_network::ProfileLookup>,
             verdict: pm_network::Verdict::Accept,
             ..pm_network::Connection::default()
         }
@@ -876,6 +877,35 @@ async fn xray_routing_isolation_udp_policy_and_reset_endpoint() {
     service.firewall.env.check_tunneling(&mut udp_conn);
     assert_eq!(udp_conn.verdict, pm_network::Verdict::RerouteToTunnel);
     assert!(udp_conn.tunneled);
+
+    // Blocked connections stay blocked unless xray/blockedAppsViaVpn opts in for app-level blocks.
+    let mut blocked_inet = make_conn(pm_network::protocol::TCP, "chat.example.");
+    blocked_inet.block("Internet access blocked", "filter/blockInternet");
+    service.firewall.env.check_tunneling(&mut blocked_inet);
+    assert_eq!(blocked_inet.verdict, pm_network::Verdict::Block);
+    assert!(!blocked_inet.tunneled);
+
+    service
+        .config
+        .set_config_option("xray/blockedAppsViaVpn", json!(true))
+        .unwrap();
+    let mut blocked_inet_opt_in = make_conn(pm_network::protocol::TCP, "chat.example.");
+    blocked_inet_opt_in.block("Internet access blocked", "filter/blockInternet");
+    service.firewall.env.check_tunneling(&mut blocked_inet_opt_in);
+    assert_eq!(blocked_inet_opt_in.verdict, pm_network::Verdict::RerouteToTunnel);
+    assert!(blocked_inet_opt_in.tunneled);
+
+    // Filter-list blocks remain blocked even with xray/blockedAppsViaVpn enabled.
+    let mut list_blocked = make_conn(pm_network::protocol::TCP, "ads.example.");
+    list_blocked.block("blocked by filter list", "filter/lists");
+    service.firewall.env.check_tunneling(&mut list_blocked);
+    assert_eq!(list_blocked.verdict, pm_network::Verdict::Block);
+    assert!(!list_blocked.tunneled);
+
+    service
+        .config
+        .set_config_option("xray/blockedAppsViaVpn", json!(false))
+        .unwrap();
 
     // Local exclusion rule `- direct.example` bypasses VPN cleanly.
     let mut bypass_conn = make_conn(pm_network::protocol::TCP, "direct.example.");

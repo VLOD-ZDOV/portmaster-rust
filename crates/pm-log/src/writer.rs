@@ -39,6 +39,10 @@ pub struct Rotation {
     pub max_size: Option<u64>,
     /// Delete files whose modification time is older than this duration.
     pub max_age: Duration,
+    /// Delete the oldest log files once the whole directory exceeds this many
+    /// bytes, so the log can never grow without bound. `None` disables the
+    /// total-size cap. The currently open file is never deleted.
+    pub max_total_size: Option<u64>,
 }
 
 impl Default for Rotation {
@@ -46,6 +50,7 @@ impl Default for Rotation {
         Rotation {
             max_size: None,
             max_age: Duration::from_secs(30 * 24 * 60 * 60),
+            max_total_size: None,
         }
     }
 }
@@ -53,7 +58,8 @@ impl Default for Rotation {
 /// Writer used by the logger. It is either stdout or a single (rotating) file.
 pub struct LogWriter {
     file: Box<dyn IoWrite + Send>,
-    mirror: Option<Box<dyn IoWrite + Send>>,
+    mirror: Option<fs::File>,
+    mirror_size: u64,
     path: Option<PathBuf>,
     is_stdout: bool,
     /// Whether to emit ANSI colors, gated by console support on Windows.
@@ -69,6 +75,7 @@ impl LogWriter {
         LogWriter {
             file: Box::new(io::stdout()),
             mirror: None,
+            mirror_size: 0,
             path: None,
             is_stdout: true,
             use_color: crate::color_supported(),
@@ -85,10 +92,20 @@ impl LogWriter {
         let path = new_log_path(dir)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mirror = open_tmp_mirror();
+        let (mirror, mirror_size) = match open_tmp_mirror() {
+            Some((f, len)) => (Some(f), len),
+            None => (None, 0),
+        };
+        if let Some(max_total) = rotation.max_total_size {
+            let keep = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            clean_total_size(dir, max_total, keep.as_deref());
+        }
         Ok(LogWriter {
             file: Box::new(file),
             mirror,
+            mirror_size,
             path: Some(path),
             is_stdout: false,
             use_color: false,
@@ -111,6 +128,9 @@ impl LogWriter {
         self.path = Some(path);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
             let _ = clean_old_logs(dir, self.rotation.max_age, self.current_file_name());
+            if let Some(max_total) = self.rotation.max_total_size {
+                clean_total_size(dir, max_total, self.current_file_name().as_deref());
+            }
         }
         Ok(())
     }
@@ -131,8 +151,15 @@ impl Sink for LogWriter {
     }
 
     fn write_raw(&mut self, text: &str) {
+        let mirror_cap = self.rotation.max_size.unwrap_or(10 * 1024 * 1024);
         if let Some(mirror) = self.mirror.as_mut() {
-            let _ = mirror.write_all(text.as_bytes());
+            if self.mirror_size.saturating_add(text.len() as u64) > mirror_cap {
+                let _ = mirror.set_len(0);
+                self.mirror_size = 0;
+            }
+            if mirror.write_all(text.as_bytes()).is_ok() {
+                self.mirror_size = self.mirror_size.saturating_add(text.len() as u64);
+            }
             let _ = mirror.flush();
         }
         if self.is_stdout {
@@ -174,7 +201,7 @@ impl Sink for LogWriter {
 /// Uses `O_NOFOLLOW` and descriptor-based metadata/permissions checks (`fstat`/`fchmod`)
 /// to prevent symlink-based local privilege escalation (LPE / CWE-59) in `/tmp`.
 #[cfg(unix)]
-fn open_tmp_mirror() -> Option<Box<dyn IoWrite + Send>> {
+fn open_tmp_mirror() -> Option<(fs::File, u64)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let path = Path::new("/tmp/portmaster.log");
 
@@ -236,19 +263,22 @@ fn open_tmp_mirror() -> Option<Box<dyn IoWrite + Send>> {
     };
 
     // Safely truncate large log file on the open descriptor (avoids path re-open TOCTOU).
+    let mut initial_len = 0u64;
     if let Ok(m) = file.metadata() {
-        if m.len() > 20 * 1024 * 1024 {
+        if m.len() > 10 * 1024 * 1024 {
             let _ = file.set_len(0);
+        } else {
+            initial_len = m.len();
         }
     }
 
     // Safely set permissions on the open descriptor (fchmod).
     let _ = file.set_permissions(fs::Permissions::from_mode(0o666));
-    Some(Box::new(file))
+    Some((file, initial_len))
 }
 
 #[cfg(not(unix))]
-fn open_tmp_mirror() -> Option<Box<dyn IoWrite + Send>> {
+fn open_tmp_mirror() -> Option<(fs::File, u64)> {
     None
 }
 
@@ -316,6 +346,56 @@ pub fn clean_old_logs(dir: &Path, threshold: Duration, skip_name: Option<String>
         }
     }
     Ok(())
+}
+
+/// Deletes the oldest `.log` files in `dir` until the total size of the
+/// remaining files is at most `max_total`. The file named `skip_name` (the
+/// currently open log) is never deleted, and at least one file is always kept
+/// so the directory never ends up empty.
+pub fn clean_total_size(dir: &Path, max_total: u64, skip_name: Option<&str>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        if skip_name == path.file_name().and_then(|n| n.to_str()) {
+            // Count the open file but never delete it.
+            total = total.saturating_add(metadata.len());
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((path, metadata.len(), modified));
+        total = total.saturating_add(metadata.len());
+    }
+    if total <= max_total || files.is_empty() {
+        return;
+    }
+    // Delete oldest first until the cap is respected, keeping at least one file.
+    files.sort_by_key(|(_, _, modified)| *modified);
+    let max_deletions = if skip_name.is_some() {
+        files.len()
+    } else {
+        files.len().saturating_sub(1)
+    };
+    for (path, size, _) in files.into_iter().take(max_deletions) {
+        if total <= max_total {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
 }
 
 /// Writer used by tests: captures the raw output in a shared buffer.
@@ -392,6 +472,7 @@ mod tests {
         let rotation = Rotation {
             max_size: Some(100),
             max_age: Duration::from_secs(3600),
+            max_total_size: None,
         };
         let mut writer = LogWriter::new_file(&dir, rotation).unwrap();
         writer.write_message(&make_line("first"), 0);
@@ -401,6 +482,49 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(files.len(), 2, "{files:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_total_size_deletes_oldest_first() {
+        let dir = std::env::temp_dir().join(format!("pm-log-total-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Three old files (100 bytes each, increasing age) + a current file.
+        let base = SystemTime::now() - Duration::from_secs(3600);
+        for (name, age, size) in [
+            ("20000101-000000.log", 0u64, 100u64),
+            ("20000101-000001.log", 60u64, 100u64),
+            ("20000101-000002.log", 120u64, 100u64),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, vec![b'x'; size as usize]).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(base + Duration::from_secs(age)))
+                .unwrap();
+        }
+        let current = dir.join("20000101-000003.log");
+        fs::write(&current, vec![b'y'; 50]).unwrap();
+
+        // Cap of 200 bytes: the two oldest must go, the current file stays.
+        clean_total_size(&dir, 200, Some("20000101-000003.log"));
+        assert!(!dir.join("20000101-000000.log").exists());
+        assert!(!dir.join("20000101-000001.log").exists());
+        assert!(dir.join("20000101-000002.log").exists());
+        assert!(current.exists());
+
+        // A cap below the current file alone still keeps the current file.
+        clean_total_size(&dir, 10, Some("20000101-000003.log"));
+        assert!(current.exists());
+
+        // Even with skip_name = None and a tiny cap, the newest file is preserved.
+        clean_total_size(&dir, 10, None);
+        assert!(current.exists());
+        assert!(!dir.join("20000101-000002.log").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

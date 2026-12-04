@@ -463,5 +463,68 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
         }),
     )?;
 
+    // Node latency check without connecting (TCP connect time to the node).
+    let check_node = Arc::clone(xray);
+    api.register_endpoint(
+        Endpoint::new(
+            "xray/check-node",
+            "Check Xray Node Latency",
+            "Measures the TCP latency to a stored node without connecting to it.",
+        )
+        .with_write(PERMIT_USER)
+        .with_write_method("POST")
+        .with_struct(move |request| {
+            let payload: serde_json::Value = request.body_json()?;
+            let node_id = payload
+                .get("nodeId")
+                .or_else(|| payload.get("node_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if node_id.trim().is_empty() {
+                return Err(pm_api::ApiError::WithStatus {
+                    status: 400,
+                    message: "nodeId is required".into(),
+                });
+            }
+            let result = check_node
+                .check_node_speed(node_id.trim())
+                .map_err(crate::Error::api)?;
+            serde_json::to_value(result).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    // VPN throughput test through the running Xray inbound proxy.
+    let speedtest = Arc::clone(xray);
+    api.register_endpoint(
+        Endpoint::new(
+            "xray/speedtest",
+            "Xray VPN Speed Test",
+            "Downloads a test payload through the running Xray inbound proxy and measures the VPN throughput.",
+        )
+        .with_write(PERMIT_USER)
+        .with_write_method("POST")
+        .with_struct(move |_| {
+            let result = speedtest.run_speedtest().map_err(crate::Error::api)?;
+            serde_json::to_value(result).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    // Update status of the xray-rust binary and geo databases (hash-verified).
+    let updates = Arc::clone(xray);
+    api.register_endpoint(
+        Endpoint::new(
+            "xray/updates",
+            "Xray Update Status",
+            "Returns whether updates for the xray-rust binary and the geo databases are available, comparing SHA-256 hashes with the latest GitHub releases.",
+        )
+        .with_read(PERMIT_USER)
+        .with_struct(move |request| {
+            let force = request
+                .query_param("force")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            serde_json::to_value(updates.check_updates(force)).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
     Ok(())
 }

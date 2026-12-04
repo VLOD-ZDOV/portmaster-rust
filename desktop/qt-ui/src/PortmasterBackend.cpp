@@ -684,12 +684,32 @@ void ConnectionListModel::refilter(bool preserveOnSameShape) {
         const ConnRecord& c = (*m_source)[static_cast<size_t>(i)];
         if (!q.isEmpty()) {
             const QString target = c.domain.isEmpty() ? c.ip : c.domain;
-            if (!target.contains(q, Qt::CaseInsensitive) &&
-                !c.ip.contains(q, Qt::CaseInsensitive) &&
-                !c.profileName.contains(q, Qt::CaseInsensitive) &&
-                !c.country.contains(q, Qt::CaseInsensitive) &&
-                !c.asOwner.contains(q, Qt::CaseInsensitive)) {
-                continue;
+            const QString portStr = c.port > 0 ? QString::number(c.port) : QString();
+            const bool isDigits = std::all_of(q.cbegin() + 1, q.cend(), [](QChar ch) { return ch.isDigit(); });
+            if (q.startsWith(QLatin1String("port:"))) {
+                const QString needle = q.mid(5).trimmed();
+                if (portStr.isEmpty() || (!needle.isEmpty() && portStr != needle)) {
+                    continue;
+                }
+            } else if (q.startsWith(QLatin1Char(':')) && q.size() > 1 && isDigits) {
+                if (portStr != q.mid(1)) {
+                    continue;
+                }
+            } else {
+                const QString hostPort = portStr.isEmpty() ? QString() : (target + QLatin1Char(':') + portStr);
+                const QString protoPort = portStr.isEmpty() ? QString() : (c.proto + QLatin1Char('/') + portStr);
+                const bool portMatch = !portStr.isEmpty() && (portStr == q || portStr.contains(q));
+                if (!target.contains(q, Qt::CaseInsensitive) &&
+                    !c.ip.contains(q, Qt::CaseInsensitive) &&
+                    !c.profileName.contains(q, Qt::CaseInsensitive) &&
+                    !c.country.contains(q, Qt::CaseInsensitive) &&
+                    !c.asOwner.contains(q, Qt::CaseInsensitive) &&
+                    !c.proto.contains(q, Qt::CaseInsensitive) &&
+                    !hostPort.contains(q, Qt::CaseInsensitive) &&
+                    !protoPort.contains(q, Qt::CaseInsensitive) &&
+                    !portMatch) {
+                    continue;
+                }
             }
         }
         if (m_dirFilter != QLatin1String("all") && c.direction != m_dirFilter) continue;
@@ -1054,6 +1074,10 @@ bool PortmasterBackend::autoConnectXray() const {
     return effectiveValue(QStringLiteral("xray/autoConnect")).toBool(false);
 }
 
+bool PortmasterBackend::xrayAutoUpdate() const {
+    return effectiveValue(QStringLiteral("xray/autoUpdate")).toBool(false);
+}
+
 bool PortmasterBackend::historyEnabled() const {
     return effectiveValue(QStringLiteral("history/enable")).toBool(true);
 }
@@ -1157,6 +1181,7 @@ QString PortmasterBackend::t(const QString& key) const {
         {"set.appendDns", "Добавлять в конец (не заменять текущие)"},
         {"dash.protected", "Защита активна"}, {"dash.paused", "На паузе"},
         {"dash.offline", "Нет связи с ядром"},
+        {"dash.offlineHint", "Сервис portmaster запущен? Фоновое ядро необходимо для работы защиты и настроек."},
         {"dash.prompts", "Ожидающие запросы"}, {"dash.alerts", "Уведомления"},
         {"dash.allowAll", "Разрешить все"}, {"dash.blockAll", "Блокировать все"},
     };
@@ -1199,6 +1224,7 @@ QString PortmasterBackend::t(const QString& key) const {
         {"set.appendDns", "Append to bottom (do not replace existing)"},
         {"dash.protected", "Protected"}, {"dash.paused", "Paused"},
         {"dash.offline", "Connecting to Core..."},
+        {"dash.offlineHint", "Is the portmaster service running? The background core is required for protection and settings."},
         {"dash.prompts", "Connection Prompts"}, {"dash.alerts", "Live Alerts"},
         {"dash.allowAll", "Allow All"}, {"dash.blockAll", "Block All"},
     };
@@ -1583,6 +1609,8 @@ void PortmasterBackend::refreshHttpData() {
             emit xrayChanged();
         }
     });
+    // Poll the xray-rust/geodata update status on startup and every ~60s (20 x 3s ticks).
+    if (m_uiPollTick == 1 || (m_uiPollTick % 20) == 0) fetchXrayUpdates(false);
     if (!m_historyLoaded && !m_historyFetching) {
         loadHistoryFromDb(false);
     }
@@ -2943,6 +2971,7 @@ void PortmasterBackend::downloadXrayBinary() {
             m_ru ? (code == 200 ? QStringLiteral("xray-rust скачан/обновлён.") : QStringLiteral("Не удалось скачать xray-rust."))
                  : (code == 200 ? QStringLiteral("xray-rust downloaded/updated.") : QStringLiteral("Failed to download xray-rust.")),
             code != 200);
+        fetchXrayUpdates(true);
         refreshHttpData();
     });
 }
@@ -2954,8 +2983,110 @@ void PortmasterBackend::downloadGeodata() {
                  : (code == 200 ? QStringLiteral("geoip.dat & geosite.dat updated.") : QStringLiteral("Failed to update geodata.")),
             code != 200);
         fetchGeodataHints();
+        fetchXrayUpdates(true);
         refreshHttpData();
     });
+}
+
+void PortmasterBackend::fetchXrayUpdates(bool force) {
+    if (m_demoMode || !m_api->isConnected()) return;
+    const QString ep = force
+        ? QStringLiteral("/api/v1/xray/updates?force=1")
+        : QStringLiteral("/api/v1/xray/updates");
+    m_api->httpGet(ep, [this](int code, const QByteArray& body, const QString&) {
+        if (code != 200) return;
+        m_xrayUpdatesMap = QJsonDocument::fromJson(body).object().toVariantMap();
+        emit xrayUpdatesChanged();
+    });
+}
+
+void PortmasterBackend::refreshXrayUpdates() {
+    fetchXrayUpdates(true);
+}
+
+void PortmasterBackend::checkNodeSpeed(const QString& nodeId) {
+    if (nodeId.isEmpty()) return;
+    if (m_demoMode) {
+        m_nodeSpeedTests.insert(nodeId, QVariantMap{
+            {QStringLiteral("running"), false},
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("minMs"), 24},
+            {QStringLiteral("avgMs"), 27},
+            {QStringLiteral("samples"), 3},
+        });
+        emit nodeSpeedChanged();
+        return;
+    }
+    m_nodeSpeedTests.insert(nodeId, QVariantMap{
+        {QStringLiteral("running"), true},
+        {QStringLiteral("ok"), false},
+    });
+    emit nodeSpeedChanged();
+    const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("nodeId"), nodeId}}).toJson(QJsonDocument::Compact);
+    m_api->httpPost(QStringLiteral("/api/v1/xray/check-node"), body, QStringLiteral("application/json"),
+        [this, nodeId](int code, const QByteArray& resp, const QString& err) {
+            QVariantMap result{
+                {QStringLiteral("running"), false},
+                {QStringLiteral("ok"), false},
+            };
+            if (code == 200) {
+                const QVariantMap parsed = QJsonDocument::fromJson(resp).object().toVariantMap();
+                const bool ok = parsed.value(QStringLiteral("ok")).toBool();
+                const QString apiErr = parsed.value(QStringLiteral("error")).toString();
+                result.insert(QStringLiteral("ok"), ok);
+                if (ok) {
+                    result.insert(QStringLiteral("minMs"), parsed.value(QStringLiteral("min_ms")));
+                    result.insert(QStringLiteral("avgMs"), parsed.value(QStringLiteral("avg_ms")));
+                    result.insert(QStringLiteral("samples"), parsed.value(QStringLiteral("samples")));
+                } else {
+                    result.insert(QStringLiteral("error"), apiErr.isEmpty() ? QStringLiteral("check failed") : apiErr);
+                }
+            } else {
+                result.insert(QStringLiteral("error"), err.isEmpty() ? QStringLiteral("check failed") : err);
+            }
+            m_nodeSpeedTests.insert(nodeId, result);
+            emit nodeSpeedChanged();
+        });
+}
+
+void PortmasterBackend::runSpeedTest() {
+    if (m_demoMode) {
+        m_speedTestMap = QVariantMap{
+            {QStringLiteral("running"), false},
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("downloadMbps"), 87.4},
+            {QStringLiteral("downloadBytes"), 5242880},
+            {QStringLiteral("elapsedMs"), 480},
+        };
+        emit speedTestChanged();
+        return;
+    }
+    m_speedTestMap = QVariantMap{{QStringLiteral("running"), true}};
+    emit speedTestChanged();
+    m_api->httpPost(QStringLiteral("/api/v1/xray/speedtest"), "{}", QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& err) {
+            QVariantMap result{
+                {QStringLiteral("running"), false},
+                {QStringLiteral("ok"), false},
+            };
+            if (code == 200) {
+                const QVariantMap parsed = QJsonDocument::fromJson(resp).object().toVariantMap();
+                const bool ok = parsed.value(QStringLiteral("ok")).toBool();
+                const QString apiErr = parsed.value(QStringLiteral("error")).toString();
+                result.insert(QStringLiteral("ok"), ok);
+                if (ok) {
+                    result.insert(QStringLiteral("downloadMbps"), parsed.value(QStringLiteral("download_bps")).toDouble() / 1000000.0);
+                    result.insert(QStringLiteral("downloadBytes"), parsed.value(QStringLiteral("download_bytes")));
+                    result.insert(QStringLiteral("elapsedMs"), parsed.value(QStringLiteral("elapsed_ms")));
+                } else {
+                    result.insert(QStringLiteral("error"), apiErr.isEmpty() ? QStringLiteral("speed test failed") : apiErr);
+                }
+            } else {
+                result.insert(QStringLiteral("error"), err.isEmpty() ? QStringLiteral("speed test failed") : err);
+            }
+            m_speedTestMap = result;
+            emit speedTestChanged();
+        });
 }
 
 void PortmasterBackend::fetchGeodataHints() {
@@ -3461,6 +3592,31 @@ void PortmasterBackend::loadDemoData() {
         {QStringLiteral("geositeAvailable"), true},
         {QStringLiteral("inboundAddress"), QStringLiteral("127.0.0.1:10808")},
     };
+    m_xrayUpdatesMap = QVariantMap{
+        {QStringLiteral("checkedAt"), QDateTime::currentSecsSinceEpoch()},
+        {QStringLiteral("autoUpdate"), false},
+        {QStringLiteral("binary"), QVariantMap{
+            {QStringLiteral("installed"), true},
+            {QStringLiteral("repo"), QStringLiteral("VLOD-ZDOV/xray-rs")},
+            {QStringLiteral("installedTag"), QStringLiteral("v26.11.9.12")},
+            {QStringLiteral("latestTag"), QStringLiteral("v26.11.9.12")},
+            {QStringLiteral("updateAvailable"), false},
+            {QStringLiteral("status"), QStringLiteral("up-to-date")},
+        }},
+        {QStringLiteral("geodata"), QVariantMap{
+            {QStringLiteral("geoip"), QVariantMap{
+                {QStringLiteral("installed"), true},
+                {QStringLiteral("updateAvailable"), false},
+                {QStringLiteral("status"), QStringLiteral("up-to-date")},
+            }},
+            {QStringLiteral("geosite"), QVariantMap{
+                {QStringLiteral("installed"), true},
+                {QStringLiteral("updateAvailable"), false},
+                {QStringLiteral("status"), QStringLiteral("up-to-date")},
+            }},
+        }},
+    };
+    emit xrayUpdatesChanged();
     m_geodataHints = QVariantMap{
         {QStringLiteral("installed"), true},
         {QStringLiteral("geoipCategories"), QStringList{QStringLiteral("private"), QStringLiteral("us"), QStringLiteral("nl"), QStringLiteral("de")}},

@@ -266,10 +266,24 @@ pub(crate) fn local_binary_permits_connection(
     endpoints.match_specific_permit(entity)
 }
 
+pub(crate) fn vpn_overrides_internet_block(
+    conn: &mut Connection,
+    p: &LayeredProfile,
+    env: &dyn FirewallEnv,
+) -> bool {
+    if !env.blocked_apps_via_vpn() || conn.inbound {
+        return false;
+    }
+    let Some(entity) = conn.entity.as_mut() else {
+        return false;
+    };
+    matches!(p.should_tunnel_entity(entity), Ok((true, _)))
+}
+
 pub fn check_connection_scope(
     conn: &mut Connection,
     p: &LayeredProfile,
-    _env: &dyn FirewallEnv,
+    env: &dyn FirewallEnv,
     _decision: &mut Decision,
 ) -> bool {
     // If we are handling a DNS request, check if we can immediately block it.
@@ -279,6 +293,7 @@ pub fn check_connection_scope(
         if p.block_scope_internet()
             && p.block_scope_lan()
             && !local_binary_permits_connection(conn, p)
+            && !vpn_overrides_internet_block(conn, p, env)
         {
             conn.block(
                 "Internet and LAN access blocked",

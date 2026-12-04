@@ -3,10 +3,22 @@
 //! The Rust core keeps using `tracing` at call sites, but `pm-log` now owns the
 //! writer, rotation, level filtering and the unexpected-log ring. A `tracing`
 //! layer forwards every existing `tracing` event into pm-log.
+//!
+//! Log files are size-capped: each file rotates at 10 MiB and the whole log
+//! directory is trimmed back to 100 MiB (oldest files first), so the logs can
+//! never grow without bound. Point `--log-dir` at a tmpfs mount (for example
+//! `/tmp/portmaster-logs`) to keep the logs entirely in RAM.
+
+use std::time::Duration;
 
 use pm_log::{Severity, StartConfig};
 
 use crate::cli::Options;
+
+/// Maximum size of a single log file before it is rotated.
+const LOG_MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+/// Maximum total size of all log files in the log directory.
+const LOG_MAX_TOTAL_SIZE: u64 = 100 * 1024 * 1024;
 
 /// Initializes logging, either to stdout or to a rotating log file, and routes
 /// existing `tracing` events into it.
@@ -17,6 +29,11 @@ pub fn init(options: &Options) {
         to_stdout: options.log_to_stdout,
         log_dir: options.log_dir.clone(),
         version: crate::cli::version(),
+        rotation: pm_log::Rotation {
+            max_size: Some(LOG_MAX_FILE_SIZE),
+            max_age: Duration::from_secs(30 * 24 * 60 * 60),
+            max_total_size: Some(LOG_MAX_TOTAL_SIZE),
+        },
     };
 
     let fallback = StartConfig {

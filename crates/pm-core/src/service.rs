@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.43";
+pub const PORTMASTER_VERSION: &str = "2.2.44";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -1356,6 +1356,7 @@ impl Service {
                             apply_intel_update(&updater, &lists, &geoip)
                         });
                         xray_geo.maybe_update_geodata_if_due();
+                        xray_geo.maybe_auto_update();
                         res
                     })
                     .await;

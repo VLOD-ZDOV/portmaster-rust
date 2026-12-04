@@ -122,6 +122,21 @@ Item {
                     Label { text: pm.isRu ? "Автоподкл." : "Auto"; color: "#cacad4"; font.pixelSize: 11 }
                 }
 
+                RowLayout {
+                    spacing: 5
+                    PmSwitch { checked: pm.xrayAutoUpdate; onToggled: pm.updateSetting("xray/autoUpdate", checked) }
+                    Label {
+                        text: pm.isRu ? "Автообновл." : "Auto-upd"
+                        color: "#cacad4"; font.pixelSize: 11
+                        ToolTip.visible: autoUpdMa.containsMouse
+                        ToolTip.text: pm.isRu
+                                       ? "Автообновление xray-rust и гео-баз с сверкой SHA-256 (раз в 6 ч)"
+                                       : "Auto-update xray-rust and geo databases with SHA-256 verification (every 6h)"
+                        ToolTip.delay: 300
+                        MouseArea { id: autoUpdMa; anchors.fill: parent; hoverEnabled: true }
+                    }
+                }
+
                 Item { Layout.fillWidth: true }
 
                 Rectangle {
@@ -139,17 +154,44 @@ Item {
                 }
 
                 Rectangle {
-                    height: 28; radius: 4; color: "#22242a"; border.color: "#363842"
+                    readonly property var geoUpd: pm.xrayUpdates || ({})
+                    readonly property bool geoUpdate: !!(geoUpd.geodata &&
+                        (((geoUpd.geodata.geoip || {}).updateAvailable) || ((geoUpd.geodata.geosite || {}).updateAvailable)))
+                    height: 28; radius: 4
+                    color: geoUpdate ? "#153020" : "#22242a"
+                    border.color: geoUpdate ? "#1de966" : "#363842"
                     implicitWidth: geoLbl.implicitWidth + 10
-                    Label { id: geoLbl; anchors.centerIn: parent; text: pm.isRu ? "Базы Geo" : "Geodata"; color: "#cacaca"; font.pixelSize: 10 }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.downloadGeodata() }
+                    Label {
+                        id: geoLbl; anchors.centerIn: parent
+                        text: (geoUpdate ? "↑ " : "") + (pm.isRu ? "Базы Geo" : "Geodata")
+                        color: geoUpdate ? "#1de966" : "#cacaca"; font.pixelSize: 10; font.bold: geoUpdate
+                    }
+                    ToolTip.visible: geoMa.containsMouse
+                    ToolTip.text: geoUpdate
+                                  ? (pm.isRu ? "Доступно обновление гео-баз — нажмите для установки" : "Geodata update available — click to install")
+                                  : (pm.isRu ? "Скачать/обновить geoip.dat и geosite.dat" : "Download/update geoip.dat and geosite.dat")
+                    ToolTip.delay: 300
+                    MouseArea { id: geoMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.downloadGeodata() }
                 }
 
                 Rectangle {
-                    height: 28; radius: 4; color: "#22242a"; border.color: "#363842"
+                    readonly property var binUpd: pm.xrayUpdates || ({})
+                    readonly property bool binUpdate: !!(binUpd.binary && binUpd.binary.updateAvailable)
+                    height: 28; radius: 4
+                    color: binUpdate ? "#153020" : "#22242a"
+                    border.color: binUpdate ? "#1de966" : "#363842"
                     implicitWidth: binLbl.implicitWidth + 10
-                    Label { id: binLbl; anchors.centerIn: parent; text: "xray-rust"; color: "#cacaca"; font.pixelSize: 10 }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.downloadXrayBinary() }
+                    Label {
+                        id: binLbl; anchors.centerIn: parent
+                        text: (binUpdate ? "↑ " : "") + "xray-rust"
+                        color: binUpdate ? "#1de966" : "#cacaca"; font.pixelSize: 10; font.bold: binUpdate
+                    }
+                    ToolTip.visible: binMa.containsMouse
+                    ToolTip.text: binUpdate
+                                  ? (pm.isRu ? "Доступно обновление xray-rust — нажмите для установки" : "xray-rust update available — click to install")
+                                  : (pm.isRu ? "Скачать/обновить бинарник xray-rust" : "Download/update the xray-rust binary")
+                    ToolTip.delay: 300
+                    MouseArea { id: binMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.downloadXrayBinary() }
                 }
 
                 Rectangle {
@@ -514,6 +556,35 @@ Item {
                             color: "#ffffff"; font.pixelSize: 11; font.bold: true
                         }
                         Rectangle {
+                            readonly property var st: pm.speedTest || ({})
+                            readonly property bool hasErr: st.ok === false && !!(st.error)
+                            visible: !!pm.xrayStatus.connected
+                            height: 22; radius: 3
+                            color: st.running ? "#1e2430" : (st.ok ? "#153020" : (hasErr ? "#301515" : "#22242a"))
+                            border.color: st.running ? "#4e97fa" : (st.ok ? "#1de966" : (hasErr ? "#e04f4f" : "#363842"))
+                            implicitWidth: spLbl.implicitWidth + 14
+                            Label {
+                                id: spLbl; anchors.centerIn: parent
+                                text: {
+                                    if (st.running) return pm.isRu ? "⚡ замер..." : "⚡ testing..."
+                                    if (st.ok && (st.downloadMbps || 0) > 0) return "⚡ " + st.downloadMbps.toFixed(1) + (pm.isRu ? " Мбит/с" : " Mbps")
+                                    if (hasErr) return pm.isRu ? "⚡ ошибка" : "⚡ error"
+                                    return pm.isRu ? "⚡ скорость" : "⚡ speed"
+                                }
+                                color: hasErr ? "#ff8888" : "#ffffff"; font.pixelSize: 10; font.bold: true
+                            }
+                            ToolTip.visible: spBtnMa.containsMouse
+                            ToolTip.text: {
+                                var s = pm.speedTest || ({})
+                                if (s.running) return pm.isRu ? "Идёт замер скорости через VPN..." : "Measuring speed through the VPN..."
+                                if (s.ok && (s.downloadMbps || 0) > 0) return (pm.isRu ? "Скорость: " : "Speed: ") + s.downloadMbps.toFixed(1) + (pm.isRu ? " Мбит/с" : " Mbps")
+                                if (s.ok === false && s.error) return pm.isRu ? ("Ошибка: " + s.error) : ("Error: " + s.error)
+                                return pm.isRu ? "Проверить скорость скачивания через VPN" : "Test download speed through the VPN"
+                            }
+                            ToolTip.delay: 300
+                            MouseArea { id: spBtnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.runSpeedTest() }
+                        }
+                        Rectangle {
                             height: 22; radius: 3
                             color: pm.xrayStatus.connected ? "#7a1515" : "#4e97fa"
                             implicitWidth: flBtnLbl.implicitWidth + 14
@@ -630,6 +701,31 @@ Item {
                                         Layout.fillWidth: true; spacing: 6
                                         FlagBadge { code: modelData.country || ""; badgeWidth: 20; badgeHeight: 14 }
                                         Label { text: modelData.name || modelData.address || "Node"; color: "#ffffff"; font.pixelSize: 12; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
+                                        Rectangle {
+                                            readonly property var spd: (pm.nodeSpeedTests || {})[modelData.id] || ({})
+                                            readonly property bool hasErr: spd.ok === false && !!(spd.error)
+                                            implicitWidth: Math.max(22, cardSpdLbl.implicitWidth + 8); height: 20; radius: 3
+                                            color: spd.running ? "#1e2430" : (spd.ok ? "#153020" : (hasErr ? "#301515" : "#272933"))
+                                            border.color: spd.running ? "#4e97fa" : (spd.ok ? "#1de966" : (hasErr ? "#e04f4f" : "#383b4a"))
+                                            Label {
+                                                id: cardSpdLbl
+                                                anchors.centerIn: parent
+                                                text: spd.running ? "…" : ((spd.ok && (spd.minMs || 0) > 0) ? (spd.minMs + "ms") : (hasErr ? "!" : "⚡"))
+                                                color: spd.running ? "#89b7ff" : (spd.ok ? "#1de966" : (hasErr ? "#ff8888" : "#89b7ff"))
+                                                font.pixelSize: spd.ok && (spd.minMs || 0) > 0 ? 8 : 10
+                                            }
+                                            ToolTip.visible: cardSpdMa.containsMouse
+                                            ToolTip.text: spd.running
+                                                          ? (pm.isRu ? "Проверка задержки..." : "Checking latency...")
+                                                          : (spd.ok
+                                                             ? (pm.isRu ? ("Пинг: " + spd.minMs + " мс мин / " + spd.avgMs + " мс средн.") : ("Ping: " + spd.minMs + " ms min / " + spd.avgMs + " ms avg"))
+                                                             : (hasErr ? (pm.isRu ? ("Ошибка: " + spd.error) : ("Error: " + spd.error)) : (pm.isRu ? "Проверить задержку узла" : "Check node latency")))
+                                            ToolTip.delay: 300
+                                            MouseArea {
+                                                id: cardSpdMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: pm.checkNodeSpeed(modelData.id)
+                                            }
+                                        }
                                         Rectangle {
                                             width: 22; height: 20; radius: 3; color: "#272933"; border.color: "#383b4a"
                                             Label { anchors.centerIn: parent; text: "✎"; color: "#89b7ff"; font.pixelSize: 11 }
@@ -786,10 +882,36 @@ Item {
                                     }
                                 }
                                 Rectangle {
-                                    visible: (modelData.pingMs || 0) > 0
+                                    readonly property var spd: (pm.nodeSpeedTests || {})[modelData.id] || ({})
+                                    visible: !spd.ok && (modelData.pingMs || 0) > 0
                                     height: 18; radius: 3; color: "#22242b"
                                     implicitWidth: pingL.implicitWidth + 8
                                     Label { id: pingL; anchors.centerIn: parent; text: modelData.pingMs + "ms"; color: modelData.pingMs < 120 ? "#1de966" : "#e9d81d"; font.pixelSize: 9 }
+                                }
+                                Rectangle {
+                                    readonly property var spd: (pm.nodeSpeedTests || {})[modelData.id] || ({})
+                                    readonly property bool hasErr: spd.ok === false && !!(spd.error)
+                                    implicitWidth: Math.max(24, nodeSpLbl.implicitWidth + 10); height: 24; radius: 4
+                                    color: spd.running ? "#1e2430" : (spd.ok ? "#153020" : (hasErr ? "#301515" : "#252730"))
+                                    border.color: spd.running ? "#4e97fa" : (spd.ok ? "#1de966" : (hasErr ? "#e04f4f" : "#383b4a"))
+                                    Label {
+                                        id: nodeSpLbl
+                                        anchors.centerIn: parent
+                                        text: spd.running ? "…" : ((spd.ok && (spd.minMs || 0) > 0) ? (spd.minMs + "ms") : (hasErr ? "!" : "⚡"))
+                                        color: spd.running ? "#89b7ff" : (spd.ok ? "#1de966" : (hasErr ? "#ff8888" : "#89b7ff"))
+                                        font.pixelSize: spd.ok && (spd.minMs || 0) > 0 ? 9 : 11
+                                    }
+                                    ToolTip.visible: nodeSpMa.containsMouse
+                                    ToolTip.text: spd.running
+                                                  ? (pm.isRu ? "Проверка задержки..." : "Checking latency...")
+                                                  : (spd.ok
+                                                     ? (pm.isRu ? ("Пинг: " + spd.minMs + " мс мин / " + spd.avgMs + " мс средн.") : ("Ping: " + spd.minMs + " ms min / " + spd.avgMs + " ms avg"))
+                                                     : (hasErr ? (pm.isRu ? ("Ошибка: " + spd.error) : ("Error: " + spd.error)) : (pm.isRu ? "Проверить задержку узла" : "Check node latency")))
+                                    ToolTip.delay: 300
+                                    MouseArea {
+                                        id: nodeSpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: pm.checkNodeSpeed(modelData.id)
+                                    }
                                 }
                                 Rectangle {
                                     width: 24; height: 24; radius: 4; color: "#252730"; border.color: "#383b4a"

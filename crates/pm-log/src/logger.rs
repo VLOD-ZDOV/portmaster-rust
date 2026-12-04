@@ -31,6 +31,9 @@ pub struct StartConfig {
     pub log_dir: PathBuf,
     /// Version string printed in the `running` banner.
     pub version: String,
+    /// Rotation and size caps for the log directory. Defaults to the Go
+    /// behaviour (age-only cleanup); embedders can cap the log size.
+    pub rotation: writer::Rotation,
 }
 
 impl Default for StartConfig {
@@ -40,6 +43,7 @@ impl Default for StartConfig {
             to_stdout: false,
             log_dir: PathBuf::from("."),
             version: "Portmaster".to_owned(),
+            rotation: writer::Rotation::default(),
         }
     }
 }
@@ -271,7 +275,7 @@ pub fn start(config: StartConfig) -> std::io::Result<()> {
     let sink: Box<dyn Sink> = if config.to_stdout {
         Box::new(LogWriter::new_stdout())
     } else {
-        Box::new(LogWriter::new_file(&config.log_dir, writer::Rotation::default())?)
+        Box::new(LogWriter::new_file(&config.log_dir, config.rotation)?)
     };
     logger.shared.stdout.store(config.to_stdout, Ordering::Relaxed);
     logger.start_with_sink(config.level, sink);
@@ -281,7 +285,7 @@ pub fn start(config: StartConfig) -> std::io::Result<()> {
     if !config.to_stdout {
         if let Err(error) = writer::clean_old_logs(
             &config.log_dir,
-            writer::Rotation::default().max_age,
+            config.rotation.max_age,
             None,
         ) {
             log(

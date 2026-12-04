@@ -42,7 +42,7 @@ pub use severity::Severity;
 pub use slog_adapter::{from_slog_level, SlogHandler, SlogRecord};
 pub use trace::{ContextTracer, TraceContext};
 pub use tracing_layer::{install as install_tracing, PmLogLayer};
-pub use writer::{clean_old_logs, LogWriter, Rotation, Sink};
+pub use writer::{clean_old_logs, clean_total_size, LogWriter, Rotation, Sink};
 
 /// Arrow used in formatted lines, matching Go's Unix build (`▶`).
 #[cfg(not(windows))]

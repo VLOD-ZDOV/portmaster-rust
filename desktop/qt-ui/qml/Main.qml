@@ -319,6 +319,16 @@ ApplicationWindow {
 
             Label {
                 Layout.alignment: Qt.AlignHCenter
+                Layout.maximumWidth: 420
+                text: pm.t("dash.offlineHint")
+                color: "#b0b0b0"
+                font.pixelSize: 13
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
+            }
+
+            Label {
+                Layout.alignment: Qt.AlignHCenter
                 text: pm.transport !== "" ? pm.transport : "/run/portmaster/api.sock / 127.0.0.1:817"
                 color: "#888888"
                 font.pixelSize: 11

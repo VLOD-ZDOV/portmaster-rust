@@ -152,9 +152,20 @@ fn filter_dns_section_with_override(
 pub fn filter_dns_response(
     conn: &mut Connection,
     p: &LayeredProfile,
+    rr_cache: RRCache,
+    sys_resolver: bool,
+    own_pid: i32,
+) -> RRCache {
+    filter_dns_response_with_override(conn, p, rr_cache, sys_resolver, own_pid, false)
+}
+
+fn filter_dns_response_with_override(
+    conn: &mut Connection,
+    p: &LayeredProfile,
     mut rr_cache: RRCache,
     sys_resolver: bool,
     own_pid: i32,
+    vpn_allows_internet: bool,
 ) -> RRCache {
     // Do not modify own queries.
     if conn.process.as_ref().map(|process| process.pid) == Some(own_pid) {
@@ -171,6 +182,7 @@ pub fn filter_dns_response(
     } else {
         crate::deciders::local_binary_permits_connection(conn, p)
     };
+    let allow_internet_override = binary_allows_internet || vpn_allows_internet;
 
     let resolver_scope = rr_cache
         .resolver
@@ -183,7 +195,7 @@ pub fn filter_dns_response(
         p,
         resolver_scope,
         sys_resolver,
-        binary_allows_internet,
+        allow_internet_override,
     );
     rr_cache.answer = section.good;
     rr_cache.filtered_entries.extend(section.filtered);
@@ -196,7 +208,7 @@ pub fn filter_dns_response(
         p,
         resolver_scope,
         sys_resolver,
-        binary_allows_internet,
+        allow_internet_override,
     );
     rr_cache.extra = extra.good;
     rr_cache.filtered_entries.extend(extra.filtered);
@@ -291,9 +303,18 @@ pub fn filter_resolved_dns(
 
     // Only filter critical things if the request comes from the system resolver.
     let sys_resolver = conn.process.as_deref().is_some_and(is_system_resolver);
+    let vpn_allows_internet =
+        !sys_resolver && crate::deciders::vpn_overrides_internet_block(conn, profile, env);
 
     // Filter dns records and return if the query is blocked.
-    let rr_cache = filter_dns_response(conn, profile, rr_cache, sys_resolver, env.own_pid());
+    let rr_cache = filter_dns_response_with_override(
+        conn,
+        profile,
+        rr_cache,
+        sys_resolver,
+        env.own_pid(),
+        vpn_allows_internet,
+    );
     if conn.verdict == Verdict::Block {
         return Some(rr_cache);
     }

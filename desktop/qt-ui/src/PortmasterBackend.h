@@ -194,6 +194,10 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QVariantMap xrayStatus READ xrayStatus NOTIFY xrayChanged)
     Q_PROPERTY(QVariantList xrayNodes READ xrayNodes NOTIFY xrayChanged)
     Q_PROPERTY(QVariantList xraySubs READ xraySubs NOTIFY xrayChanged)
+    Q_PROPERTY(QVariantMap xrayUpdates READ xrayUpdates NOTIFY xrayUpdatesChanged)
+    Q_PROPERTY(QVariantMap nodeSpeedTests READ nodeSpeedTests NOTIFY nodeSpeedChanged)
+    Q_PROPERTY(QVariantMap speedTest READ speedTest NOTIFY speedTestChanged)
+    Q_PROPERTY(bool xrayAutoUpdate READ xrayAutoUpdate NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList worldPolygons READ worldPolygons NOTIFY worldMapReady)
     Q_PROPERTY(QVariantList worldCountries READ worldCountries NOTIFY worldMapReady)
     Q_PROPERTY(QVariantList mapPins READ mapPins NOTIFY xrayChanged)
@@ -283,6 +287,10 @@ public:
     QVariantMap xrayStatus() const { return m_xrayStatusMap; }
     QVariantList xrayNodes() const { return m_xrayNodesList; }
     QVariantList xraySubs() const { return m_xraySubsList; }
+    QVariantMap xrayUpdates() const { return m_xrayUpdatesMap; }
+    QVariantMap nodeSpeedTests() const { return m_nodeSpeedTests; }
+    QVariantMap speedTest() const { return m_speedTestMap; }
+    bool xrayAutoUpdate() const;
     QVariantList worldPolygons() const { return m_worldPolygons; }
     QVariantList worldCountries() const { return m_worldCountries; }
     QVariantList mapPins() const { return m_mapPinsCache; }
@@ -357,6 +365,9 @@ public:
     Q_INVOKABLE void deleteSubscription(const QString& id);
     Q_INVOKABLE void downloadXrayBinary();
     Q_INVOKABLE void downloadGeodata();
+    Q_INVOKABLE void checkNodeSpeed(const QString& nodeId);
+    Q_INVOKABLE void runSpeedTest();
+    Q_INVOKABLE void refreshXrayUpdates();
     Q_INVOKABLE void fetchGeodataHints();
     Q_INVOKABLE void openNodeEditor(const QString& nodeId);
     Q_INVOKABLE void clearEditingNode();
@@ -404,6 +415,9 @@ signals:
     void settingsChanged();
     void notificationsChanged();
     void xrayChanged();
+    void xrayUpdatesChanged();
+    void nodeSpeedChanged();
+    void speedTestChanged();
     void worldMapReady();
     void uiReportChanged();
     void geodataHintsChanged();
@@ -422,6 +436,7 @@ private slots:
 private:
     void startSubscriptions();
     void fetchWorldMap();
+    void fetchXrayUpdates(bool force);
     void loadHistoryFromDb(bool forceReload = false);
     void fetchHistoryPage(int gen, const QString& db, int page, int targetLimit, QVector<ConnRecord> acc);
     void mergeDbConnections(const QVector<ConnRecord>& rows);
@@ -559,6 +574,9 @@ private:
     QVariantMap m_xrayStatusMap;
     QVariantList m_xrayNodesList;
     QVariantList m_xraySubsList;
+    QVariantMap m_xrayUpdatesMap;
+    QVariantMap m_nodeSpeedTests;
+    QVariantMap m_speedTestMap;
     QVariantList m_worldPolygons;
     QVariantList m_worldCountries;
     QVariantList m_mapPinsCache;

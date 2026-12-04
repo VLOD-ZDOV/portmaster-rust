@@ -604,3 +604,141 @@ fn binary_specific_domain_permit_keeps_dns_records_despite_block_internet() {
     assert!(out_unid.filtered);
     assert_eq!(conn_unid.lock().unwrap().verdict, Verdict::Block);
 }
+
+#[tokio::test]
+async fn blocked_apps_via_vpn_unlocks_dns_only_when_opted_in() {
+    struct VpnEnv(bool);
+    impl FirewallEnv for VpnEnv {
+        fn own_pid(&self) -> i32 {
+            OWN_PID
+        }
+        fn is_my_ip(&self, _ip: IpAddr) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn local_network(&self, _ip: IpAddr) -> Result<Option<LocalNetwork>, String> {
+            Ok(None)
+        }
+        fn multicast_request(
+            &self,
+            _c: &pm_network::Connection,
+            _n: &LocalNetwork,
+        ) -> Option<MulticastRequest> {
+            None
+        }
+        fn online_status(&self) -> OnlineStatus {
+            OnlineStatus::Online
+        }
+        fn is_connectivity_domain(&self, _d: &str) -> bool {
+            false
+        }
+        fn resolver_disabled(&self) -> bool {
+            false
+        }
+        fn unbreak_filter_list_ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn custom_lists(&self) -> &dyn CustomLists {
+            &NoCustomLists
+        }
+        fn load_local_profile(&self, _id: &str) -> Result<Profile, String> {
+            Err("unavailable".into())
+        }
+        fn prompt(&self, _conn: &mut pm_network::Connection) {}
+        fn blocked_apps_via_vpn(&self) -> bool {
+            self.0
+        }
+    }
+    impl PacketEnv for VpnEnv {
+        fn filter_enabled(&self) -> bool {
+            true
+        }
+        fn permanent_verdicts(&self) -> bool {
+            true
+        }
+        fn dns_query_interception(&self) -> bool {
+            false
+        }
+    }
+
+    let make_hook = |allow_vpn: bool| {
+        let config = Config::new();
+        register_options(&config).unwrap();
+        let global = Arc::new(GlobalProfileConfig::new(&config));
+        global.refresh().unwrap();
+        let databases = Arc::new(Databases::without_disk());
+        databases.register_injected("cache", "Cache").unwrap();
+        databases.inject("cache", Box::new(MemoryStorage::new())).unwrap();
+        let lists = Arc::new(FilterLists::with_capacity(
+            cache_interface(&databases),
+            100,
+            10,
+            5,
+            20,
+            20,
+        ));
+        lists.set_loaded(true);
+        let locations = Arc::new(StaticLocations::new());
+        let factory: Arc<dyn Fn() -> Entity + Send + Sync> =
+            Arc::new(move || Entity::new(Arc::clone(&lists), locations.clone()));
+
+        let local = Arc::new(Profile::new(Profile {
+            source: SOURCE_LOCAL.to_string(),
+            id: "p1".to_string(),
+            linked_path: "/usr/bin/vpn-blocked".to_string(),
+            config: json!({
+                "filter": { "blockInternet": true },
+                "spn": { "use": true }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            ..Profile::default()
+        }));
+        let layered = Arc::new(LayeredProfile::new(local, &config, &global));
+        let profiles = Arc::new(Profiles { layered });
+        let store = Arc::new(IpInfoStore::new(databases.interface(ip_info_interface_options())));
+        let network_env = Environment::new(Arc::new(FakeResolver), factory)
+            .with_profiles(profiles.clone())
+            .with_domains(Arc::new(IpInfoDomains { store: Arc::clone(&store) }));
+        let network = Network::new(network_env);
+        let hook = FirewallDnsHook::new(
+            Arc::new(VpnEnv(allow_vpn)),
+            profiles,
+            store,
+            Some(Arc::clone(&network)),
+        );
+        (hook, network, databases)
+    };
+
+    // Default (opt-in off): DNS A record is stripped and query is blocked.
+    let (hook_off, net_off, _db_off) = make_hook(false);
+    let conn_off = net_off.new_connection_from_dns_request(
+        "vpn.example.",
+        Vec::new(),
+        "1-1",
+        ip("127.0.0.1"),
+        43210,
+    );
+    let q = Query::new("vpn.example.", RecordType::A);
+    let rr_off = response("vpn.example.", IpScope::Global, vec![a("vpn.example.", "93.184.216.34")]);
+    hook_off.filter_connection(&conn_off).await;
+    let (out_off, _) = hook_off.filter_resolved_dns(&conn_off, &q, rr_off).await;
+    assert!(out_off.unwrap().answer.is_empty());
+    assert_eq!(conn_off.lock().unwrap().verdict, Verdict::Block);
+
+    // Opt-in on: DNS A record is preserved for the VPN-routed app.
+    let (hook_on, net_on, _db_on) = make_hook(true);
+    let conn_on = net_on.new_connection_from_dns_request(
+        "vpn.example.",
+        Vec::new(),
+        "1-1",
+        ip("127.0.0.1"),
+        43211,
+    );
+    let rr_on = response("vpn.example.", IpScope::Global, vec![a("vpn.example.", "93.184.216.34")]);
+    hook_on.filter_connection(&conn_on).await;
+    assert_eq!(conn_on.lock().unwrap().verdict, Verdict::Accept);
+    let (out_on, _) = hook_on.filter_resolved_dns(&conn_on, &q, rr_on).await;
+    assert_eq!(out_on.unwrap().answer.len(), 1);
+    assert_eq!(conn_on.lock().unwrap().verdict, Verdict::Accept);
+}

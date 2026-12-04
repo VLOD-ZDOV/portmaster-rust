@@ -115,7 +115,7 @@ Item {
                 id: searchField
                 Layout.preferredWidth: 250
                 height: 30
-                placeholderText: pm.isRu ? "Фильтр по домену, IP, приложению, стране..." : "Filter by domain, IP, app, country..."
+                placeholderText: pm.isRu ? "Фильтр: домен, IP, порт (port:443), приложение..." : "Filter: domain, IP, port (port:443), app..."
                 placeholderTextColor: "#66666e"
                 color: "#ffffff"
                 font.pixelSize: 12
