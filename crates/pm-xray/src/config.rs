@@ -604,6 +604,19 @@ pub fn generate_config_with_extras(
     let mut inbounds = vec![build_inbound("socks-in", inbound, inbound_port)];
     let mut extra_outbounds = Vec::new();
     let mut extra_rules = Vec::new();
+    // WireGuard AllowedIPs from a node's own inbound take precedence over `- LAN`
+    // direct rules, so remote private networks behind the peer stay reachable.
+    let mut wg_priority_rules = Vec::new();
+    if let Some(wg) = profile.wireguard.as_ref().filter(|_| is_wireguard) {
+        if !wg.allowed_ips.is_empty() {
+            wg_priority_rules.push(json!({
+                "type": "field",
+                "inboundTag": ["socks-in"],
+                "ip": wg.allowed_ips,
+                "outboundTag": "proxy",
+            }));
+        }
+    }
     let mut seen_ids = HashSet::new();
     if !node.id.is_empty() {
         seen_ids.insert(node.id.as_str());
@@ -630,6 +643,14 @@ pub fn generate_config_with_extras(
         any_fragment |= extra_fragment;
         if extra_profile.protocol == Protocol::Wireguard {
             any_wireguard = true;
+            if let Some(wg) = extra_profile.wireguard.as_ref().filter(|wg| !wg.allowed_ips.is_empty()) {
+                wg_priority_rules.push(json!({
+                    "type": "field",
+                    "inboundTag": [in_tag.clone()],
+                    "ip": wg.allowed_ips,
+                    "outboundTag": out_tag.clone(),
+                }));
+            }
             if dns_servers.is_none() {
                 dns_servers = Some(wg_dns_servers(&extra_profile));
             }
@@ -706,7 +727,7 @@ pub fn generate_config_with_extras(
         }
     }
 
-    let mut routing_rules = Vec::new();
+    let mut routing_rules = wg_priority_rules;
     routing_rules.extend(direct_or_block_rules);
     routing_rules.extend(extra_rules);
     routing_rules.extend(proxy_rules);

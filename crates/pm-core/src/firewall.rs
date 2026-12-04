@@ -795,10 +795,22 @@ impl PacketEnv for CoreFirewallEnv {
 
     /// VPN/Xray routing (`RerouteToTunnel`, port `717`), separate from Split Tunnel (`719`).
     fn check_tunneling(&self, conn: &mut pm_network::Connection) {
-        let is_local_or_lan = conn
-            .entity
-            .as_ref()
-            .is_some_and(|entity| entity.ip_scope.is_localhost() || entity.ip_scope.is_lan());
+        // Private addresses outside directly attached networks (e.g. a remote LAN
+        // behind a WireGuard peer) are not reachable directly, so they may be tunneled.
+        let is_local_or_lan = conn.entity.as_ref().is_some_and(|entity| {
+            if entity.ip_scope.is_localhost() {
+                return true;
+            }
+            if !entity.ip_scope.is_lan() {
+                return false;
+            }
+            match entity.ip {
+                Some(ip) if entity.ip_scope == pm_netstate::IpScope::SiteLocal => {
+                    !matches!(self.addresses.get_local_network(ip), Ok(None))
+                }
+                _ => true,
+            }
+        });
 
         // Blocked connections normally never reach the tunnel: the block takes
         // absolute precedence, so a blocked app stays blocked even in VPN mode.

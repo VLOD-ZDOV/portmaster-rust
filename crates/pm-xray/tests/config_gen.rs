@@ -295,9 +295,13 @@ fn config_generates_extra_app_nodes_with_rule_ordering_and_wg_dns() {
     assert_eq!(cfg["dns"]["servers"][0], "9.9.9.9");
     assert_eq!(cfg["routing"]["domainStrategy"], "IPOnDemand");
 
-    // Rule order: direct/block rules -> in-node-* rules -> + proxy rules.
+    // Rule order: WG AllowedIPs -> direct/block rules -> in-node-* rules -> + proxy rules.
     let rules = cfg["routing"]["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 5);
+    assert_eq!(rules.len(), 6);
+    assert_eq!(rules[0]["inboundTag"][0], "in-node-app_awg");
+    assert_eq!(rules[0]["outboundTag"], "node-app_awg");
+    assert!(rules[0]["ip"].as_array().is_some_and(|ips| !ips.is_empty()));
+    let rules = &rules[1..];
     assert_eq!(rules[0]["outboundTag"], "direct");
     assert_eq!(rules[1]["outboundTag"], "direct");
     assert_eq!(rules[2]["inboundTag"][0], "in-node-app_trojan");
