@@ -43,7 +43,7 @@ pub use model::{
     Subscription, TrafficStatus, UpdateNodeRequest, UpdateSubscriptionRequest, XrayNode,
     XrayStatus,
 };
-pub use speedtest::{LatencyResult, SpeedtestResult, DEFAULT_SPEEDTEST_URLS};
+pub use speedtest::{LatencyResult, PingMode, SpeedtestResult, DEFAULT_SPEEDTEST_URLS};
 pub use stats::{
     GrpcResponse, GrpcStats, GrpcStatus, GrpcTransport, H2Transport, NoopTrafficStats, StatsError,
     StatsService, TrafficCounter, TrafficSnapshot, TrafficStats, DEFAULT_STATS_PORT, GET_STATS_PATH,
@@ -126,33 +126,33 @@ fn xray_binary_options() -> Vec<pm_config::PossibleValue> {
     {
         vec![
             pm_config::PossibleValue {
-                name: "Auto-detect (поиск: <папка Portmaster>/xray-rust, /usr/bin, /usr/local/bin, /opt/xray-rust, PATH)".to_string(),
-                description: "Автоматический поиск бинарника xray-rust в каталоге Portmaster, стандартных путях и PATH".to_string(),
+                name: "Auto-detect (<Portmaster dir>/xray-rust, /usr/bin, /usr/local/bin, /opt/xray-rust, PATH)".to_string(),
+                description: "Automatically locate xray-rust in the Portmaster directory, standard paths, and PATH.".to_string(),
                 value: Value::String(String::new()),
             },
             pm_config::PossibleValue {
                 name: "xray-rust (/usr/bin/xray-rust, /usr/local/bin/xray-rust, /opt/xray-rust/xray-rust)".to_string(),
-                description: "Выделенный бинарник xray-rust".to_string(),
+                description: "Dedicated xray-rust binary.".to_string(),
                 value: Value::String("xray-rust".to_string()),
             },
             pm_config::PossibleValue {
                 name: "v2rayN Binary (/opt/v2rayn-bin/bin/xray/xray)".to_string(),
-                description: "Встроенный бинарник Xray core из v2rayN (/opt/v2rayn-bin/bin/xray/xray)".to_string(),
+                description: "Bundled Xray core binary from v2rayN (/opt/v2rayn-bin/bin/xray/xray).".to_string(),
                 value: Value::String("/opt/v2rayn-bin/bin/xray/xray".to_string()),
             },
             pm_config::PossibleValue {
                 name: "System binary (/usr/bin/xray)".to_string(),
-                description: "Системный бинарник /usr/bin/xray".to_string(),
+                description: "System binary at /usr/bin/xray.".to_string(),
                 value: Value::String("/usr/bin/xray".to_string()),
             },
             pm_config::PossibleValue {
                 name: "Local binary (/usr/local/bin/xray)".to_string(),
-                description: "Локальный бинарник /usr/local/bin/xray".to_string(),
+                description: "Local binary at /usr/local/bin/xray.".to_string(),
                 value: Value::String("/usr/local/bin/xray".to_string()),
             },
             pm_config::PossibleValue {
                 name: "xray (PATH)".to_string(),
-                description: "Стандартный бинарник xray из системного PATH".to_string(),
+                description: "Standard xray binary from system PATH.".to_string(),
                 value: Value::String("xray".to_string()),
             },
         ]
@@ -1588,19 +1588,40 @@ impl Xray {
         }
     }
 
-    /// Measures the TCP latency to a stored node without connecting to it.
+    /// Measures the latency to a stored node using the specified `mode` (`tcp`, `icmp`, or `http`).
     pub fn check_node_speed(&self, node_id: &str) -> Result<LatencyResult> {
+        self.check_node_speed_with_mode(node_id, PingMode::Tcp)
+    }
+
+    /// Measures the latency to a stored node using `mode` (`tcp`, `icmp`, or `http`).
+    pub fn check_node_speed_with_mode(
+        &self,
+        node_id: &str,
+        mode: PingMode,
+    ) -> Result<LatencyResult> {
         let node = self.store.get_node(node_id)?;
         if node.address.trim().is_empty() || node.port == 0 {
             return Err(Error::InvalidRequest(
                 "node has no address or port to check".into(),
             ));
         }
-        Ok(speedtest::check_latency(
+        let active_proxy = if mode == PingMode::Http
+            && self.is_connected()
+            && self.store.active_node_id().as_deref() == Some(node_id)
+        {
+            self.manager
+                .active_inbound()
+                .map(|(p, proto)| (p, matches!(proto, InboundProtocol::Socks)))
+        } else {
+            None
+        };
+        Ok(speedtest::check_latency_with_mode(
             node.address.trim(),
             node.port,
+            mode,
             3,
             std::time::Duration::from_millis(1500),
+            active_proxy,
         ))
     }
 

@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.49";
+pub const PORTMASTER_VERSION: &str = "2.2.50";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -294,6 +294,7 @@ impl Service {
             )
             .map_err(|error| anyhow::anyhow!("create intel updater: {error}"))?,
         );
+        load_geoip_databases(&intel_updater, &geoip);
         let filter_lists_module = Arc::new(pm_intel::FilterListsModule::new(
             Arc::clone(&filter_lists),
             Arc::new(pm_mgr::StateMgr::new("FilterLists")),
@@ -2220,6 +2221,48 @@ fn register_update_endpoints(
     Ok(())
 }
 
+/// Loads `geoipv4.mmdb` and `geoipv6.mmdb` into `geoip` from the updater index
+/// or direct files inside the intel directory.
+fn load_geoip_databases(updater: &pm_updates::Updater, geoip: &pm_geoip::GeoIp) {
+    let cfg = updater.config();
+    let base_dir = std::path::Path::new(&cfg.directory);
+    for resource in [pm_geoip::V4_RESOURCE, pm_geoip::V6_RESOURCE] {
+        let mut loaded = false;
+        if let Ok(file) = updater.get_file(resource) {
+            match geoip.replace_resource(file.path(), resource) {
+                Ok(()) => loaded = true,
+                Err(error) => tracing::warn!(%error, resource, "intel/geoip: failed to load database"),
+            }
+        }
+        if !loaded {
+            for candidate in [base_dir.join(resource), base_dir.join("geoip").join(resource)] {
+                if candidate.is_file() {
+                    match geoip.replace_resource(&candidate, resource) {
+                        Ok(()) => {
+                            loaded = true;
+                            break;
+                        }
+                        Err(error) => tracing::warn!(%error, path = %candidate.display(), "intel/geoip: failed fallback load"),
+                    }
+                }
+            }
+        }
+        if !loaded {
+            if let Ok(entries) = std::fs::read_dir(base_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let sub = path.join(resource);
+                        if sub.is_file() && geoip.replace_resource(&sub, resource).is_ok() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Applies the filter list files of the current intel index, like Go
 /// `performUpdate` triggered by the resource update event.
 fn apply_intel_update(
@@ -2227,6 +2270,8 @@ fn apply_intel_update(
     lists: &pm_intel::FilterLists,
     geoip: &pm_geoip::GeoIp,
 ) -> std::result::Result<(), String> {
+    load_geoip_databases(updater, geoip);
+
     let index_file = updater
         .get_file(pm_intel::LIST_INDEX_FILE)
         .map_err(|error| format!("list index not found: {error}"))?;
@@ -2246,16 +2291,6 @@ fn apply_intel_update(
         pm_database::now(),
     )
     .map_err(|error| error.to_string())?;
-
-    // Reload the GeoIP databases of the new intel index, like the Go geoip
-    // worker reacting to the resource update event.
-    for resource in [pm_geoip::V4_RESOURCE, pm_geoip::V6_RESOURCE] {
-        if let Ok(file) = updater.get_file(resource) {
-            if let Err(error) = geoip.replace_resource(file.path(), resource) {
-                tracing::warn!(%error, resource, "intel/geoip: failed to load database");
-            }
-        }
-    }
 
     Ok(())
 }

@@ -812,7 +812,9 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
         m_hwAccel = true;
         m_onlyNowApps = false;
         m_dashboardChartInternetOnly = true;
+        m_dashboardMapActiveOnly = true;
         m_chartDataMode = false;
+        m_xrayPingMode = QStringLiteral("tcp");
         m_historyLimit = 50000;
     } else {
         QSettings qs(QStringLiteral("portmaster"), QStringLiteral("qt-ui"));
@@ -821,7 +823,10 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
         m_hwAccel = qs.value(QStringLiteral("hwAccel"), true).toBool();
         m_onlyNowApps = qs.value(QStringLiteral("onlyNowApps"), false).toBool();
         m_dashboardChartInternetOnly = qs.value(QStringLiteral("dashboardChartInternetOnly"), true).toBool();
+        m_dashboardMapActiveOnly = qs.value(QStringLiteral("dashboardMapActiveOnly"), true).toBool();
         m_chartDataMode = qs.value(QStringLiteral("chartDataMode"), false).toBool();
+        const QString savedPing = qs.value(QStringLiteral("xrayPingMode"), QStringLiteral("tcp")).toString().trimmed().toLower();
+        m_xrayPingMode = (savedPing == QLatin1String("icmp") || savedPing == QLatin1String("http")) ? savedPing : QStringLiteral("tcp");
         m_historyLimit = qBound(500, qs.value(QStringLiteral("historyLimit"), 2000).toInt(), 50000);
     }
     loadI18nCatalog();
@@ -1072,8 +1077,9 @@ void PortmasterBackend::processNextIconBatch() {
     }
 }
 
-QString PortmasterBackend::cfgText(const QString& key) const {
-    const auto& dict = m_ru ? m_i18nRu : m_i18nEn;
+QString PortmasterBackend::cfgText(const QString& key, const QString& lang) const {
+    const bool useRu = lang.isEmpty() ? m_ru : (lang == QLatin1String("ru"));
+    const auto& dict = useRu ? m_i18nRu : m_i18nEn;
     if (dict.contains(key)) return dict.value(key);
     return key;
 }
@@ -1187,7 +1193,7 @@ void PortmasterBackend::setLanguage(const QString& code) {
     if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
 }
 
-QString PortmasterBackend::t(const QString& key) const {
+QString PortmasterBackend::t(const QString& key, const QString& lang) const {
     static const QMap<QString, QString> ru = {
         {"nav.apps", "Приложения"}, {"nav.monitor", "Монитор активности"},
         {"nav.xray", "Xray VPN"}, {"nav.settings", "Настройки"},
@@ -1274,7 +1280,8 @@ QString PortmasterBackend::t(const QString& key) const {
         {"dash.prompts", "Connection Prompts"}, {"dash.alerts", "Live Alerts"},
         {"dash.allowAll", "Allow All"}, {"dash.blockAll", "Block All"},
     };
-    const auto& dict = m_ru ? ru : en;
+    const bool useRu = lang.isEmpty() ? m_ru : (lang == QLatin1String("ru"));
+    const auto& dict = useRu ? ru : en;
     return dict.value(key, key);
 }
 
@@ -1972,40 +1979,57 @@ QVariantMap PortmasterBackend::hitTestMapCountry(double nx, double ny) const {
 }
 
 void PortmasterBackend::rebuildMapPins() {
-    QMap<QString, QVariantList> byC;
-    QString activeId = m_xrayStatusMap.value(QStringLiteral("nodeId")).toString();
-    bool isConn = m_xrayStatusMap.value(QStringLiteral("connected")).toBool();
+    struct PinCluster {
+        QString country;
+        double lat = 0.0;
+        double lon = 0.0;
+        int count = 0;
+        QString firstId;
+        bool active = false;
+    };
+    QMap<QString, PinCluster> clusters;
+    const QString activeId = m_xrayStatusMap.value(QStringLiteral("nodeId")).toString();
+    const bool isConn = m_xrayStatusMap.value(QStringLiteral("connected")).toBool();
 
     for (const auto& nv : m_xrayNodesList) {
-        QVariantMap n = nv.toMap();
+        const QVariantMap n = nv.toMap();
         QString cc = n.value(QStringLiteral("country")).toString().trimmed().toUpper();
         if (cc.isEmpty()) cc = QStringLiteral("??");
-        byC[cc].append(n);
+
+        double lat = n.value(QStringLiteral("latitude")).toDouble();
+        double lon = n.value(QStringLiteral("longitude")).toDouble();
+        if (qAbs(lat) <= 0.01 && qAbs(lon) <= 0.01) {
+            if (!lookupCountry(cc, lat, lon)) continue;
+        }
+        const int latB = static_cast<int>(qRound(lat / 1.5));
+        const int lonB = static_cast<int>(qRound(lon / 1.5));
+        const QString cKey = QStringLiteral("%1:%2:%3").arg(cc).arg(latB).arg(lonB);
+
+        const QString nid = n.value(QStringLiteral("id")).toString();
+        const bool nodeActive = isConn && (nid == activeId);
+        auto it = clusters.find(cKey);
+        if (it == clusters.end()) {
+            clusters.insert(cKey, PinCluster{cc, lat, lon, 1, nid, nodeActive});
+        } else {
+            it->count += 1;
+            if (nodeActive) {
+                it->active = true;
+                it->lat = lat;
+                it->lon = lon;
+                it->firstId = nid;
+            }
+        }
     }
+
     m_mapPinsCache.clear();
-    for (auto it = byC.cbegin(); it != byC.cend(); ++it) {
-        const QVariantList& list = it.value();
-        double lat = 0, lon = 0;
-        const QVariantMap firstNode = list.first().toMap();
-        double nLat = firstNode.value(QStringLiteral("latitude")).toDouble();
-        double nLon = firstNode.value(QStringLiteral("longitude")).toDouble();
-        if (qAbs(nLat) > 0.01 || qAbs(nLon) > 0.01) {
-            lat = nLat;
-            lon = nLon;
-        } else if (!lookupCountry(it.key(), lat, lon)) {
-            continue;
-        }
-        QPointF p = projectNormalized(lat, lon);
-        bool active = false;
-        QString firstId = firstNode.value(QStringLiteral("id")).toString();
-        for (const auto& nv : list) {
-            if (isConn && nv.toMap().value(QStringLiteral("id")).toString() == activeId) active = true;
-        }
+    for (auto it = clusters.cbegin(); it != clusters.cend(); ++it) {
+        const PinCluster& cl = it.value();
+        const QPointF p = projectNormalized(cl.lat, cl.lon);
         m_mapPinsCache.append(QVariantMap{
-            {QStringLiteral("country"), it.key()},
-            {QStringLiteral("count"), list.size()},
-            {QStringLiteral("firstNodeId"), firstId},
-            {QStringLiteral("active"), active},
+            {QStringLiteral("country"), cl.country},
+            {QStringLiteral("count"), cl.count},
+            {QStringLiteral("firstNodeId"), cl.firstId},
+            {QStringLiteral("active"), cl.active},
             {QStringLiteral("nx"), p.x()},
             {QStringLiteral("ny"), p.y()},
         });
@@ -2023,6 +2047,13 @@ void PortmasterBackend::setDashboardChartInternetOnly(bool internetOnly) {
     if (m_dashboardChartInternetOnly == internetOnly) return;
     m_dashboardChartInternetOnly = internetOnly;
     if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("dashboardChartInternetOnly"), m_dashboardChartInternetOnly);
+    rebuildConnectionsCache();
+}
+
+void PortmasterBackend::setDashboardMapActiveOnly(bool activeOnly) {
+    if (m_dashboardMapActiveOnly == activeOnly) return;
+    m_dashboardMapActiveOnly = activeOnly;
+    if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("dashboardMapActiveOnly"), m_dashboardMapActiveOnly);
     rebuildConnectionsCache();
 }
 
@@ -2496,7 +2527,7 @@ void PortmasterBackend::rebuildConnectionsCache() {
             inetTx += tx;
         }
 
-        if (!isBlk && !cc.isEmpty() && cc != QLatin1String("-99")) {
+        if (!isBlk && !cc.isEmpty() && cc != QLatin1String("-99") && (!m_dashboardMapActiveOnly || isActive)) {
             countryCounts[cc] += 1;
         }
 
@@ -3263,14 +3294,27 @@ void PortmasterBackend::refreshXrayUpdates() {
     fetchXrayUpdates(true);
 }
 
+void PortmasterBackend::setXrayPingMode(const QString& mode) {
+    const QString m = mode.trimmed().toLower();
+    const QString norm = (m == QLatin1String("icmp") || m == QLatin1String("http")) ? m : QStringLiteral("tcp");
+    if (m_xrayPingMode == norm) return;
+    m_xrayPingMode = norm;
+    if (!m_demoMode) {
+        QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("xrayPingMode"), m_xrayPingMode);
+    }
+    emit xrayPingModeChanged();
+}
+
 void PortmasterBackend::checkNodeSpeed(const QString& nodeId) {
     if (nodeId.isEmpty()) return;
+    const QString pingMode = m_xrayPingMode;
     if (m_demoMode) {
         m_nodeSpeedTests.insert(nodeId, QVariantMap{
             {QStringLiteral("running"), false},
             {QStringLiteral("ok"), true},
-            {QStringLiteral("minMs"), 24},
-            {QStringLiteral("avgMs"), 27},
+            {QStringLiteral("mode"), pingMode},
+            {QStringLiteral("minMs"), pingMode == QLatin1String("icmp") ? 18 : (pingMode == QLatin1String("http") ? 64 : 24)},
+            {QStringLiteral("avgMs"), pingMode == QLatin1String("icmp") ? 20 : (pingMode == QLatin1String("http") ? 72 : 27)},
             {QStringLiteral("samples"), 3},
         });
         emit nodeSpeedChanged();
@@ -3279,19 +3323,27 @@ void PortmasterBackend::checkNodeSpeed(const QString& nodeId) {
     m_nodeSpeedTests.insert(nodeId, QVariantMap{
         {QStringLiteral("running"), true},
         {QStringLiteral("ok"), false},
+        {QStringLiteral("mode"), pingMode},
     });
     emit nodeSpeedChanged();
-    const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("nodeId"), nodeId}}).toJson(QJsonDocument::Compact);
+    const QByteArray body = QJsonDocument(QJsonObject{
+        {QStringLiteral("nodeId"), nodeId},
+        {QStringLiteral("mode"), pingMode}
+    }).toJson(QJsonDocument::Compact);
     m_api->httpPost(QStringLiteral("/api/v1/xray/check-node"), body, QStringLiteral("application/json"),
-        [this, nodeId](int code, const QByteArray& resp, const QString& err) {
+        [this, nodeId, pingMode](int code, const QByteArray& resp, const QString& err) {
             QVariantMap result{
                 {QStringLiteral("running"), false},
                 {QStringLiteral("ok"), false},
+                {QStringLiteral("mode"), pingMode},
             };
             if (code == 200) {
                 const QVariantMap parsed = QJsonDocument::fromJson(resp).object().toVariantMap();
                 const bool ok = parsed.value(QStringLiteral("ok")).toBool();
                 const QString apiErr = parsed.value(QStringLiteral("error")).toString();
+                if (!parsed.value(QStringLiteral("mode")).toString().isEmpty()) {
+                    result.insert(QStringLiteral("mode"), parsed.value(QStringLiteral("mode")).toString());
+                }
                 result.insert(QStringLiteral("ok"), ok);
                 if (ok) {
                     result.insert(QStringLiteral("minMs"), parsed.value(QStringLiteral("min_ms")));

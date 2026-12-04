@@ -128,7 +128,7 @@ ApplicationWindow {
                         Label {
                             Layout.fillWidth: true
                             text: win.toastBanner !== "" ? win.toastBanner
-                                  : (!pm.connected ? pm.t("dash.offline")
+                                  : (!pm.connected ? pm.t("dash.offline", pm.lang)
                                      : (!!pm.adminLock.locked
                                         ? (pm.isRu ? "🔒 Режим гостя — настройки защищены паролем" : "🔒 Guest Mode — Admin settings locked")
                                         : (pm.isRu ? "🔓 Сессия администратора открыта (1 ч)" : "🔓 Admin session unlocked (1h)")))
@@ -323,7 +323,7 @@ ApplicationWindow {
 
             Label {
                 Layout.alignment: Qt.AlignHCenter
-                text: pm.t("dash.offline")
+                text: pm.t("dash.offline", pm.lang)
                 color: "#ffffff"
                 font.pixelSize: 18
                 font.weight: Font.Medium
@@ -332,7 +332,7 @@ ApplicationWindow {
             Label {
                 Layout.alignment: Qt.AlignHCenter
                 Layout.maximumWidth: 420
-                text: pm.t("dash.offlineHint")
+                text: pm.t("dash.offlineHint", pm.lang)
                 color: "#b0b0b0"
                 font.pixelSize: 13
                 wrapMode: Text.WordWrap

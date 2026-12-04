@@ -246,10 +246,10 @@ Rectangle {
             }
         }
 
-        NavLinkBtn { pageId: "monitor"; tip: pm.t("nav.monitor"); iconKind: 0 }
-        NavLinkBtn { pageId: "apps"; tip: pm.t("nav.apps"); iconKind: 1 }
-        NavLinkBtn { pageId: "xray"; tip: pm.t("nav.xray"); iconKind: 2 }
-        NavLinkBtn { pageId: "settings"; tip: pm.t("nav.settings"); iconKind: 3 }
+        NavLinkBtn { pageId: "monitor"; tip: pm.t("nav.monitor", pm.lang); iconKind: 0 }
+        NavLinkBtn { pageId: "apps"; tip: pm.t("nav.apps", pm.lang); iconKind: 1 }
+        NavLinkBtn { pageId: "xray"; tip: pm.t("nav.xray", pm.lang); iconKind: 2 }
+        NavLinkBtn { pageId: "settings"; tip: pm.t("nav.settings", pm.lang); iconKind: 3 }
 
         Item { Layout.fillHeight: true }
 

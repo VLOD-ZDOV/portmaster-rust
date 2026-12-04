@@ -202,6 +202,7 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QVariantList xraySubs READ xraySubs NOTIFY xrayChanged)
     Q_PROPERTY(QVariantMap xrayUpdates READ xrayUpdates NOTIFY xrayUpdatesChanged)
     Q_PROPERTY(QVariantMap nodeSpeedTests READ nodeSpeedTests NOTIFY nodeSpeedChanged)
+    Q_PROPERTY(QString xrayPingMode READ xrayPingMode NOTIFY xrayPingModeChanged)
     Q_PROPERTY(QVariantMap speedTest READ speedTest NOTIFY speedTestChanged)
     Q_PROPERTY(bool xrayAutoUpdate READ xrayAutoUpdate NOTIFY settingsChanged)
     Q_PROPERTY(QString xrayGeodataSource READ xrayGeodataSource NOTIFY settingsChanged)
@@ -223,6 +224,7 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(bool historyLoading READ historyLoading NOTIFY historyConfigChanged)
     Q_PROPERTY(QVariantList connChartBins READ connChartBins NOTIFY connectionsChanged)
     Q_PROPERTY(bool dashboardChartInternetOnly READ dashboardChartInternetOnly WRITE setDashboardChartInternetOnly NOTIFY connectionsChanged)
+    Q_PROPERTY(bool dashboardMapActiveOnly READ dashboardMapActiveOnly WRITE setDashboardMapActiveOnly NOTIFY connectionsChanged)
     Q_PROPERTY(bool chartDataMode READ chartDataMode WRITE setChartDataMode NOTIFY chartDataModeChanged)
     Q_PROPERTY(int connAllowedTotal READ connAllowedTotal NOTIFY connectionsChanged)
     Q_PROPERTY(int connBlockedTotal READ connBlockedTotal NOTIFY connectionsChanged)
@@ -305,6 +307,8 @@ public:
     QVariantList xraySubs() const { return m_xraySubsList; }
     QVariantMap xrayUpdates() const { return m_xrayUpdatesMap; }
     QVariantMap nodeSpeedTests() const { return m_nodeSpeedTests; }
+    QString xrayPingMode() const { return m_xrayPingMode; }
+    Q_INVOKABLE void setXrayPingMode(const QString& mode);
     QVariantMap speedTest() const { return m_speedTestMap; }
     bool xrayAutoUpdate() const;
     QString xrayGeodataSource() const;
@@ -328,6 +332,8 @@ public:
     QVariantList connChartBins() const { return m_connChartBins; }
     bool dashboardChartInternetOnly() const { return m_dashboardChartInternetOnly; }
     Q_INVOKABLE void setDashboardChartInternetOnly(bool internetOnly);
+    bool dashboardMapActiveOnly() const { return m_dashboardMapActiveOnly; }
+    Q_INVOKABLE void setDashboardMapActiveOnly(bool activeOnly);
     bool chartDataMode() const { return m_chartDataMode; }
     Q_INVOKABLE void setChartDataMode(bool dataMode);
     int connAllowedTotal() const { return m_connAllowedTotal; }
@@ -349,8 +355,8 @@ public:
     QString modalTitle() const { return m_modalTitle; }
     QString modalBody() const { return m_modalBody; }
 
-    Q_INVOKABLE QString t(const QString& key) const;
-    Q_INVOKABLE QString cfgText(const QString& key) const;
+    Q_INVOKABLE QString t(const QString& key, const QString& lang = QString()) const;
+    Q_INVOKABLE QString cfgText(const QString& key, const QString& lang = QString()) const;
     Q_INVOKABLE void setLanguage(const QString& code);
     Q_INVOKABLE void selectApp(const QString& scopedKey);
 
@@ -445,6 +451,7 @@ signals:
     void notificationsChanged();
     void xrayChanged();
     void xrayUpdatesChanged();
+    void xrayPingModeChanged();
     void nodeSpeedChanged();
     void speedTestChanged();
     void worldMapReady();
@@ -541,6 +548,7 @@ private:
     bool m_hwAccel = true;
     bool m_onlyNowApps = false;
     bool m_dashboardChartInternetOnly = true;
+    bool m_dashboardMapActiveOnly = true;
     bool m_uiBusy = false;
     int m_historyLimit = 2000;
     bool m_historyLoaded = false;
@@ -609,6 +617,7 @@ private:
     QVariantList m_xraySubsList;
     QVariantMap m_xrayUpdatesMap;
     QVariantMap m_nodeSpeedTests;
+    QString m_xrayPingMode = QStringLiteral("tcp");
     QVariantMap m_speedTestMap;
     QVariantList m_dnsTestResults;
     bool m_dnsTestRunning = false;

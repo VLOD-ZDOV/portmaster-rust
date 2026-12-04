@@ -547,13 +547,13 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
         }),
     )?;
 
-    // Node latency check without connecting (TCP connect time to the node).
+    // Node latency check without connecting (TCP connect, ICMP echo, or HTTP/HTTPS).
     let check_node = Arc::clone(xray);
     api.register_endpoint(
         Endpoint::new(
             "xray/check-node",
             "Check Xray Node Latency",
-            "Measures the TCP latency to a stored node without connecting to it.",
+            "Measures the latency to a stored node using TCP, ICMP, or HTTP(S).",
         )
         .with_write(PERMIT_USER)
         .with_write_method("POST")
@@ -570,8 +570,13 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
                     message: "nodeId is required".into(),
                 });
             }
+            let mode_str = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp");
+            let mode = crate::PingMode::parse(mode_str);
             let result = check_node
-                .check_node_speed(node_id.trim())
+                .check_node_speed_with_mode(node_id.trim(), mode)
                 .map_err(crate::Error::api)?;
             serde_json::to_value(result).map_err(pm_api::ApiError::Json)
         }),

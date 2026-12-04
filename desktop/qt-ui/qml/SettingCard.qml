@@ -183,7 +183,9 @@ Rectangle {
 
             function prettyDnsLabel(url) {
                 var u = (url || "").toLowerCase()
-                var proto = u.indexOf("dot://") === 0 ? "DoT" : (u.indexOf("https://") === 0 || u.indexOf("doh://") === 0 ? "DoH" : "Plain")
+                var proto = (u.indexOf("doq://") === 0 || u.indexOf("quic://") === 0) ? "DoQ"
+                            : (u.indexOf("dot://") === 0 ? "DoT"
+                               : ((u.indexOf("https://") === 0 || u.indexOf("doh://") === 0) ? "DoH" : "Plain"))
                 var name = "Custom"
                 if (u.indexOf("cloudflare") >= 0 || u.indexOf("1.1.1.") >= 0 || u.indexOf("1.0.0.") >= 0) name = u.indexOf("1.1.1.2") >= 0 ? "Cloudflare Malware" : "Cloudflare"
                 else if (u.indexOf("quad9") >= 0 || u.indexOf("9.9.9.9") >= 0) name = "Quad9"
@@ -283,7 +285,7 @@ Rectangle {
                     id: arrInput
                     Layout.fillWidth: true
                     placeholderText: st.key === "dns/nameservers"
-                                     ? (pm.isRu ? "Добавить DNS (напр. dot://1.1.1.1, https://.../dns-query, 9.9.9.9)..." : "Add DNS URL or IP (dot://..., https://..., 9.9.9.9)...")
+                                     ? (pm.isRu ? "Добавить DNS (напр. doq://..., dot://1.1.1.1, https://.../dns-query, 9.9.9.9)..." : "Add DNS URL or IP (doq://..., dot://..., https://..., 9.9.9.9)...")
                                      : (pm.isRu ? "Добавить значение..." : "Add value...")
                     placeholderTextColor: "#66666e"
                     color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
@@ -319,7 +321,7 @@ Rectangle {
 
             PmCheckBox {
                 visible: st.key === "dns/nameservers"
-                text: pm.t("set.appendDns")
+                text: pm.t("set.appendDns", pm.lang)
                 checked: card.appendDns
                 onToggled: card.appendDnsToggled(checked)
             }
@@ -335,21 +337,24 @@ Rectangle {
                     model: {
                         var k = st.key || ""
                         if (k === "dns/nameservers") return [
-                            { label: pm.cfgText("qs.dns.allDot"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare", "dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.google?ip=8.8.8.8&name=Google"] },
-                            { label: pm.cfgText("qs.dns.allDoh"), vals: ["https://cloudflare-dns.com/dns-query?ip=1.1.1.1&name=Cloudflare", "https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.google/dns-query?ip=8.8.8.8&name=Google"] },
-                            { label: pm.cfgText("qs.dns.cloudflareMalwareDot"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
-                            { label: pm.cfgText("qs.dns.cloudflareMalwareDoh"), vals: ["https://security.cloudflare-dns.com/dns-query?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "https://security.cloudflare-dns.com/dns-query?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
-                            { label: pm.cfgText("qs.dns.quad9Dot"), vals: ["dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.quad9.net?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
-                            { label: pm.cfgText("qs.dns.quad9Doh"), vals: ["https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.quad9.net/dns-query?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
-                            { label: pm.cfgText("qs.dns.adguardDot"), vals: ["dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
-                            { label: pm.cfgText("qs.dns.adguardDoh"), vals: ["https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.adguard-dns.com/dns-query?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
-                            { label: pm.cfgText("qs.dns.mullvadDot"), vals: ["dot://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "dot://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
-                            { label: pm.cfgText("qs.dns.mullvadDoh"), vals: ["https://dns.mullvad.net/dns-query?ip=194.242.2.3&name=Mullvad", "https://dns.mullvad.net/dns-query?ip=194.242.2.4&name=Mullvad"] },
-                            { label: pm.cfgText("qs.dns.controldDoh"), vals: ["https://freedns.controld.com/p2?ip=76.76.2.2&name=ControlD", "https://freedns.controld.com/p2?ip=76.76.10.2&name=ControlD"] },
-                            { label: pm.cfgText("qs.dns.appliedPrivacyDot"), vals: ["dot://dot1.applied-privacy.net?ip=146.255.56.98&name=AppliedPrivacy"] },
-                            { label: pm.cfgText("qs.dns.googleDoh"), vals: ["https://dns.google/dns-query?ip=8.8.8.8&name=Google", "https://dns.google/dns-query?ip=8.8.4.4&name=Google"] },
-                            { label: pm.cfgText("qs.dns.yandexSafeDoh"), vals: ["https://safe.dns.yandex.net/dns-query?ip=77.88.8.88&name=YandexSafe", "https://safe.dns.yandex.net/dns-query?ip=77.88.8.2&name=YandexSafe"] },
-                            { label: pm.cfgText("qs.dns.cloudflareFallback"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.1&name=Cloudflare&blockedif=zeroip"], forceAppend: true }
+                            { label: pm.cfgText("qs.dns.allDot", pm.lang), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare", "dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.google?ip=8.8.8.8&name=Google"] },
+                            { label: pm.cfgText("qs.dns.allDoh", pm.lang), vals: ["https://cloudflare-dns.com/dns-query?ip=1.1.1.1&name=Cloudflare", "https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.google/dns-query?ip=8.8.8.8&name=Google"] },
+                            { label: pm.cfgText("qs.dns.allDoq", pm.lang), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad"] },
+                            { label: pm.cfgText("qs.dns.adguardDoq", pm.lang), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
+                            { label: pm.cfgText("qs.dns.mullvadDoq", pm.lang), vals: ["doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "doq://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
+                            { label: pm.cfgText("qs.dns.cloudflareMalwareDot", pm.lang), vals: ["dot://cloudflare-dns.com?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
+                            { label: pm.cfgText("qs.dns.cloudflareMalwareDoh", pm.lang), vals: ["https://security.cloudflare-dns.com/dns-query?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "https://security.cloudflare-dns.com/dns-query?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
+                            { label: pm.cfgText("qs.dns.quad9Dot", pm.lang), vals: ["dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.quad9.net?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
+                            { label: pm.cfgText("qs.dns.quad9Doh", pm.lang), vals: ["https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.quad9.net/dns-query?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
+                            { label: pm.cfgText("qs.dns.adguardDot", pm.lang), vals: ["dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
+                            { label: pm.cfgText("qs.dns.adguardDoh", pm.lang), vals: ["https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.adguard-dns.com/dns-query?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
+                            { label: pm.cfgText("qs.dns.mullvadDot", pm.lang), vals: ["dot://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "dot://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
+                            { label: pm.cfgText("qs.dns.mullvadDoh", pm.lang), vals: ["https://dns.mullvad.net/dns-query?ip=194.242.2.3&name=Mullvad", "https://dns.mullvad.net/dns-query?ip=194.242.2.4&name=Mullvad"] },
+                            { label: pm.cfgText("qs.dns.controldDoh", pm.lang), vals: ["https://freedns.controld.com/p2?ip=76.76.2.2&name=ControlD", "https://freedns.controld.com/p2?ip=76.76.10.2&name=ControlD"] },
+                            { label: pm.cfgText("qs.dns.appliedPrivacyDot", pm.lang), vals: ["dot://dot1.applied-privacy.net?ip=146.255.56.98&name=AppliedPrivacy"] },
+                            { label: pm.cfgText("qs.dns.googleDoh", pm.lang), vals: ["https://dns.google/dns-query?ip=8.8.8.8&name=Google", "https://dns.google/dns-query?ip=8.8.4.4&name=Google"] },
+                            { label: pm.cfgText("qs.dns.yandexSafeDoh", pm.lang), vals: ["https://safe.dns.yandex.net/dns-query?ip=77.88.8.88&name=YandexSafe", "https://safe.dns.yandex.net/dns-query?ip=77.88.8.2&name=YandexSafe"] },
+                            { label: pm.cfgText("qs.dns.cloudflareFallback", pm.lang), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.1&name=Cloudflare&blockedif=zeroip"], forceAppend: true }
                         ]
                         if (k === "xray/rules") return [
                             { label: pm.isRu ? "RU напрямую (geoip:ru)" : "RU Direct", vals: ["- .ru", "- .xn--p1ai", "- geoip:ru", "- geosite:category-ru"] },

@@ -10,8 +10,37 @@
 //! TCP through the local proxy without a TLS stack.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// Latency check mode for Xray nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PingMode {
+    #[default]
+    Tcp,
+    Icmp,
+    Http,
+}
+
+impl PingMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "icmp" | "ping" => Self::Icmp,
+            "http" | "https" | "http(s)" => Self::Http,
+            _ => Self::Tcp,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Icmp => "icmp",
+            Self::Http => "http",
+        }
+    }
+}
 
 /// Default test payloads tried in order when no custom URL is configured.
 /// All are plain-HTTP files of a few megabytes.
@@ -21,10 +50,12 @@ pub const DEFAULT_SPEEDTEST_URLS: [&str; 3] = [
     "http://speed.cloudflare.com/__down?bytes=1048576",
 ];
 
-/// Result of a TCP latency check against a node.
+/// Result of a latency check against a node.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LatencyResult {
     pub ok: bool,
+    /// Probe mode actually used (`"tcp"`, `"icmp"`, or `"http"`).
+    pub mode: String,
     /// Lowest round-trip time of the successful samples, in milliseconds.
     pub min_ms: u64,
     /// Average round-trip time of the successful samples, in milliseconds.
@@ -35,25 +66,24 @@ pub struct LatencyResult {
     pub error: Option<String>,
 }
 
-/// Measures the TCP connect time to `address:port` with up to `samples`
-/// attempts. Each attempt is limited by `timeout`.
-pub fn check_latency(address: &str, port: u16, samples: u32, timeout: Duration) -> LatencyResult {
-    let target = format!("{address}:{port}");
-    let mut times = Vec::new();
-    let mut last_error: Option<String> = None;
-    for _ in 0..samples.max(1) {
-        let started = Instant::now();
-        match connect_with_timeout(&target, timeout) {
-            Ok(stream) => {
-                drop(stream);
-                times.push(started.elapsed().as_millis() as u64);
-            }
-            Err(error) => last_error = Some(error.to_string()),
-        }
+fn format_host_port(address: &str, port: u16) -> String {
+    let clean = address.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
     }
+}
+
+fn finish_latency_samples(
+    mode: PingMode,
+    times: Vec<u64>,
+    last_error: Option<String>,
+) -> LatencyResult {
     if times.is_empty() {
         return LatencyResult {
             ok: false,
+            mode: mode.as_str().to_string(),
             min_ms: 0,
             avg_ms: 0,
             samples: 0,
@@ -64,11 +94,263 @@ pub fn check_latency(address: &str, port: u16, samples: u32, timeout: Duration) 
     let avg_ms = times.iter().sum::<u64>() / times.len() as u64;
     LatencyResult {
         ok: true,
+        mode: mode.as_str().to_string(),
         min_ms,
         avg_ms,
         samples: times.len() as u32,
         error: None,
     }
+}
+
+/// Measures the TCP connect time to `address:port` with up to `samples`
+/// attempts. Each attempt is limited by `timeout`.
+pub fn check_latency(address: &str, port: u16, samples: u32, timeout: Duration) -> LatencyResult {
+    check_latency_with_mode(address, port, PingMode::Tcp, samples, timeout, None)
+}
+
+/// Measures latency against `address:port` using `mode` (`tcp`, `icmp`, or `http`).
+/// When `active_proxy` is `Some((inbound_port, is_socks))` in `Http` mode, traffic
+/// is routed end-to-end through the active Xray inbound proxy.
+pub fn check_latency_with_mode(
+    address: &str,
+    port: u16,
+    mode: PingMode,
+    samples: u32,
+    timeout: Duration,
+    active_proxy: Option<(u16, bool)>,
+) -> LatencyResult {
+    let samples = samples.clamp(1, 5);
+    match mode {
+        PingMode::Tcp => check_tcp_latency(address, port, samples, timeout),
+        PingMode::Icmp => check_icmp_latency(address, samples, timeout),
+        PingMode::Http => check_http_latency(address, port, samples, timeout, active_proxy),
+    }
+}
+
+fn check_tcp_latency(address: &str, port: u16, samples: u32, timeout: Duration) -> LatencyResult {
+    let target = format_host_port(address, port);
+    let mut times = Vec::new();
+    let mut last_error: Option<String> = None;
+    for _ in 0..samples {
+        let started = Instant::now();
+        match connect_with_timeout(&target, timeout) {
+            Ok(stream) => {
+                drop(stream);
+                times.push(started.elapsed().as_millis().max(1) as u64);
+            }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    finish_latency_samples(PingMode::Tcp, times, last_error)
+}
+
+fn resolve_ping_ip(address: &str) -> Result<IpAddr, String> {
+    let clean = address.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    let addrs = (clean, 0)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed: {e}"))?;
+    let mut first_v6 = None;
+    for sa in addrs {
+        if sa.is_ipv4() {
+            return Ok(sa.ip());
+        }
+        if first_v6.is_none() {
+            first_v6 = Some(sa.ip());
+        }
+    }
+    first_v6.ok_or_else(|| "no IP address resolved".to_string())
+}
+
+pub(crate) fn parse_icmp_times_ms(output: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let lower = line.to_lowercase();
+        for kw in ["time=", "time<", "время=", "время<", "zeit=", "temps="] {
+            let Some(pos) = lower.find(kw) else {
+                continue;
+            };
+            let rest = &lower[pos + kw.len()..];
+            let rest = rest.trim_start();
+            let mut num_end = 0;
+            for (idx, ch) in rest.char_indices() {
+                if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+                    num_end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if num_end == 0 {
+                continue;
+            }
+            let unit = rest[num_end..].trim_start();
+            if !(unit.starts_with("ms") || unit.starts_with("мс")) {
+                continue;
+            }
+            let num_str = rest[..num_end].replace(',', ".");
+            if let Ok(val) = num_str.parse::<f64>() {
+                out.push((val.round() as u64).max(1));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn check_icmp_latency(address: &str, samples: u32, timeout: Duration) -> LatencyResult {
+    let ip = match resolve_ping_ip(address) {
+        Ok(ip) => ip,
+        Err(err) => return finish_latency_samples(PingMode::Icmp, Vec::new(), Some(err)),
+    };
+    let ip_str = ip.to_string();
+    let timeout_ms = timeout.as_millis().max(200) as u64;
+
+    #[cfg(windows)]
+    let out = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("ping.exe");
+        cmd.arg("-n")
+            .arg(samples.to_string())
+            .arg("-w")
+            .arg(timeout_ms.to_string())
+            .arg(&ip_str)
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.output()
+    };
+
+    #[cfg(not(windows))]
+    let out = {
+        let _ = timeout_ms;
+        let timeout_secs = timeout.as_secs().max(1);
+        let mut args = vec![
+            "-n".to_string(),
+            "-c".to_string(),
+            samples.to_string(),
+            "-i".to_string(),
+            "0.2".to_string(),
+            "-W".to_string(),
+            timeout_secs.to_string(),
+        ];
+        if ip.is_ipv6() {
+            args.push("-6".to_string());
+        }
+        args.push(ip_str.clone());
+        Command::new("ping")
+            .args(&args)
+            .output()
+            .or_else(|_| Command::new("/bin/ping").args(&args).output())
+    };
+
+    match out {
+        Ok(res) => {
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let times = parse_icmp_times_ms(&stdout);
+            if !times.is_empty() {
+                finish_latency_samples(PingMode::Icmp, times, None)
+            } else {
+                let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                let msg = if !stderr.is_empty() {
+                    stderr
+                } else {
+                    "ICMP echo timeout or permission denied".to_string()
+                };
+                finish_latency_samples(PingMode::Icmp, Vec::new(), Some(msg))
+            }
+        }
+        Err(err) => finish_latency_samples(
+            PingMode::Icmp,
+            Vec::new(),
+            Some(format!("failed to run ping: {err}")),
+        ),
+    }
+}
+
+fn check_http_latency(
+    address: &str,
+    port: u16,
+    samples: u32,
+    timeout: Duration,
+    active_proxy: Option<(u16, bool)>,
+) -> LatencyResult {
+    let mut times = Vec::new();
+    let mut last_error: Option<String> = None;
+
+    if let Some((inbound_port, socks)) = active_proxy {
+        for _ in 0..samples {
+            let started = Instant::now();
+            match http_probe_via_proxy(inbound_port, socks, timeout) {
+                Ok(()) => times.push(started.elapsed().as_millis().max(1) as u64),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        return finish_latency_samples(PingMode::Http, times, last_error);
+    }
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .disable_verification(true)
+                .build(),
+        )
+        .build()
+        .into();
+
+    let host_port = format_host_port(address, port);
+    let tls_first = matches!(port, 443 | 8443 | 2053 | 2083 | 2087 | 2096);
+    let primary_scheme = if tls_first { "https" } else { "http" };
+    let fallback_scheme = if tls_first { "http" } else { "https" };
+
+    for _ in 0..samples {
+        let primary_url = format!("{primary_scheme}://{host_port}/");
+        let started = Instant::now();
+        match agent.head(&primary_url).call() {
+            Ok(_) => {
+                times.push(started.elapsed().as_millis().max(1) as u64);
+                continue;
+            }
+            Err(primary_err) => {
+                // Retry once with alternate scheme if peer speaks plain HTTP on TLS port (or vice versa).
+                let fallback_url = format!("{fallback_scheme}://{host_port}/");
+                let fb_start = Instant::now();
+                match agent.head(&fallback_url).call() {
+                    Ok(_) => times.push(fb_start.elapsed().as_millis().max(1) as u64),
+                    Err(_) => last_error = Some(primary_err.to_string()),
+                }
+            }
+        }
+    }
+
+    finish_latency_samples(PingMode::Http, times, last_error)
+}
+
+fn http_probe_via_proxy(inbound_port: u16, socks: bool, timeout: Duration) -> Result<(), String> {
+    let mut stream = connect_with_timeout(&format!("127.0.0.1:{inbound_port}"), timeout)
+        .map_err(|e| format!("local proxy unreachable: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if socks {
+        socks5_connect(&mut stream, "cp.cloudflare.com", 80)?;
+    } else {
+        http_connect(&mut stream, "cp.cloudflare.com", 80)?;
+    }
+    stream
+        .write_all(b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("HTTP probe write failed: {e}"))?;
+    let mut buf = [0u8; 256];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("HTTP probe read failed: {e}"))?;
+    if n == 0 {
+        return Err("empty HTTP probe response".to_string());
+    }
+    parse_http_status_code(&buf[..n])
+        .ok_or_else(|| "invalid HTTP probe response".to_string())?;
+    Ok(())
 }
 
 /// Result of a throughput check through the local Xray inbound proxy.
@@ -500,5 +782,64 @@ mod tests {
         handle.join().unwrap();
         assert!(result.ok, "unexpected error: {:?}", result.error);
         assert_eq!(result.download_bytes, 1024);
+    }
+
+    #[test]
+    fn parses_ping_mode_variants() {
+        assert_eq!(PingMode::parse("tcp"), PingMode::Tcp);
+        assert_eq!(PingMode::parse("ICMP"), PingMode::Icmp);
+        assert_eq!(PingMode::parse("http"), PingMode::Http);
+        assert_eq!(PingMode::parse("HTTPS"), PingMode::Http);
+        assert_eq!(PingMode::parse("HTTP(S)"), PingMode::Http);
+        assert_eq!(PingMode::parse("unknown"), PingMode::Tcp);
+    }
+
+    #[test]
+    fn parses_icmp_output_across_locales() {
+        let linux_out = "\
+PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.
+64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=14.2 ms
+64 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=15.8 ms";
+        assert_eq!(parse_icmp_times_ms(linux_out), vec![14, 16]);
+
+        let win_en = "\
+Reply from 1.1.1.1: bytes=32 time<1ms TTL=57
+Reply from 1.1.1.1: bytes=32 time=23ms TTL=57";
+        assert_eq!(parse_icmp_times_ms(win_en), vec![1, 23]);
+
+        let win_ru = "\
+Ответ от 1.1.1.1: число байт=32 время=18мс TTL=57
+Ответ от 1.1.1.1: число байт=32 время<1мс TTL=57";
+        assert_eq!(parse_icmp_times_ms(win_ru), vec![18, 1]);
+    }
+
+    #[test]
+    fn http_latency_probe_measures_local_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+
+        let result = check_latency_with_mode(
+            "127.0.0.1",
+            port,
+            PingMode::Http,
+            2,
+            Duration::from_secs(2),
+            None,
+        );
+        handle.join().unwrap();
+        assert!(result.ok, "http probe failed: {:?}", result.error);
+        assert_eq!(result.mode, "http");
+        assert_eq!(result.samples, 2);
+        assert!(result.min_ms >= 1);
     }
 }

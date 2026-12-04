@@ -28,7 +28,7 @@ Item {
             spacing: 10
 
             Label {
-                text: pm.t("mon.title")
+                text: pm.t("mon.title", pm.lang)
                 color: "#ffffff"
                 font.pixelSize: 20
                 font.bold: true
@@ -135,7 +135,7 @@ Item {
                 color: clrMa.containsMouse ? "#381c1c" : "#241919"
                 border.color: "#522525"
                 implicitWidth: clrLbl.implicitWidth + 18
-                Label { id: clrLbl; anchors.centerIn: parent; text: pm.t("mon.clear"); color: "#e88b8b"; font.pixelSize: 11 }
+                Label { id: clrLbl; anchors.centerIn: parent; text: pm.t("mon.clear", pm.lang); color: "#e88b8b"; font.pixelSize: 11 }
                 MouseArea {
                     id: clrMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: pm.clearHistory()
@@ -163,7 +163,7 @@ Item {
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: chip.clicked() }
                 }
                 ScopeChip {
-                    label: pm.t("mon.all")
+                    label: pm.t("mon.all", pm.lang)
                     act: !pm.connectionsModel.scopeInternet && !pm.connectionsModel.scopeLan && !pm.connectionsModel.scopeLocal
                     color: act ? "#2d2f38" : "#1c1c1e"
                     onClicked: {
@@ -173,17 +173,17 @@ Item {
                     }
                 }
                 ScopeChip {
-                    label: pm.t("mon.internet")
+                    label: pm.t("mon.internet", pm.lang)
                     act: pm.connectionsModel.scopeInternet
                     onClicked: pm.connectionsModel.scopeInternet = !pm.connectionsModel.scopeInternet
                 }
                 ScopeChip {
-                    label: pm.t("mon.lan")
+                    label: pm.t("mon.lan", pm.lang)
                     act: pm.connectionsModel.scopeLan
                     onClicked: pm.connectionsModel.scopeLan = !pm.connectionsModel.scopeLan
                 }
                 ScopeChip {
-                    label: pm.t("mon.local")
+                    label: pm.t("mon.local", pm.lang)
                     act: pm.connectionsModel.scopeLocal
                     onClicked: {
                         pm.connectionsModel.scopeLocal = !pm.connectionsModel.scopeLocal
@@ -198,7 +198,7 @@ Item {
                     model: [
                         { id: "all",      label: pm.isRu ? "Все напр." : "Any Dir" },
                         { id: "outbound", label: pm.isRu ? "↗ Исходящие" : "↗ Outbound" },
-                        { id: "inbound",  label: "↙ " + pm.t("mon.inbound") }
+                        { id: "inbound",  label: "↙ " + pm.t("mon.inbound", pm.lang) }
                     ]
                     delegate: Rectangle {
                         height: 24; radius: 12
@@ -215,10 +215,10 @@ Item {
                 spacing: 4
                 Repeater {
                     model: [
-                        { id: "all",    label: pm.t("mon.all"),       accent: "#4e97fa" },
-                        { id: "permit", label: pm.t("mon.permitted"), accent: "#1de966" },
+                        { id: "all",    label: pm.t("mon.all", pm.lang),       accent: "#4e97fa" },
+                        { id: "permit", label: pm.t("mon.permitted", pm.lang), accent: "#1de966" },
                         { id: "xray",   label: "Xray VPN",            accent: "#4e97fa" },
-                        { id: "block",  label: pm.t("mon.blocked"),   accent: "#e01d1d" }
+                        { id: "block",  label: pm.t("mon.blocked", pm.lang),   accent: "#e01d1d" }
                     ]
                     delegate: Rectangle {
                         height: 24; radius: 12

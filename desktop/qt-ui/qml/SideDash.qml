@@ -16,25 +16,24 @@ Rectangle {
     property string scoutSearch: ""
     property string scoutFilter: "all" // "all" | "xray" | "direct" | "blocked"
     property string scoutSort: "active" // "active" | "xray" | "direct" | "blocked" | "name" | "traffic"
+    property var scoutAppsByKey: ({})
+    property int scoutRev: 0
+
+    ListModel {
+        id: scoutAppsModel
+    }
 
     function sortLabel() {
         if (scoutSort === "xray") return "Xray"
         if (scoutSort === "direct") return pm.isRu ? "Инет" : "Net"
-        if (scoutSort === "blocked") return pm.isRu ? "Блок" : "Blk"
+        if (scoutSort === "blocked") return pm.isRu ? "Блок" : "Blocked"
         if (scoutSort === "name") return pm.isRu ? "А–Я" : "A–Z"
         if (scoutSort === "traffic") return pm.isRu ? "Трафик" : "Traffic"
         return pm.isRu ? "Актив." : "Active"
     }
 
-    function cycleSort() {
-        var order = ["active", "xray", "direct", "blocked", "name", "traffic"]
-        var idx = order.indexOf(scoutSort)
-        scoutSort = order[(idx + 1) % order.length]
-    }
-
     function rebuildScoutModel(resetScroll) {
         if (!activeAppsList) return
-        var prevY = activeAppsList.contentY
         var q = root.scoutSearch
         var flt = root.scoutFilter
         var src = pm.activeApps || []
@@ -71,18 +70,46 @@ Rectangle {
             }
             return (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
         })
-        activeAppsList.model = out
-        if (resetScroll) {
-            activeAppsList.contentY = activeAppsList.originY
-        } else {
-            var restore = function() {
-                if (!activeAppsList) return
-                var oY = activeAppsList.originY || 0
-                var maxY = oY + Math.max(0, activeAppsList.contentHeight - activeAppsList.height)
-                activeAppsList.contentY = Math.max(oY, Math.min(maxY, prevY))
+
+        var byKey = {}
+        for (var j = 0; j < out.length; j++) {
+            var ak = out[j].key || ""
+            if (ak !== "") byKey[ak] = out[j]
+        }
+        root.scoutAppsByKey = byKey
+        root.scoutRev++
+
+        var n = out.length
+        var same = (scoutAppsModel.count === n)
+        if (same) {
+            for (var s = 0; s < n; s++) {
+                if (scoutAppsModel.get(s).appKey !== out[s].key) { same = false; break }
             }
-            restore()
-            Qt.callLater(restore)
+        }
+        if (!same) {
+            if (resetScroll) {
+                scoutAppsModel.clear()
+                for (var c = 0; c < n; c++) scoutAppsModel.append({ appKey: out[c].key })
+                activeAppsList.positionViewAtBeginning()
+            } else {
+                var wanted = {}
+                for (var w = 0; w < n; w++) wanted[out[w].key] = true
+                for (var r = scoutAppsModel.count - 1; r >= 0; r--) {
+                    if (!wanted[scoutAppsModel.get(r).appKey]) scoutAppsModel.remove(r, 1)
+                }
+                for (var idx = 0; idx < n; idx++) {
+                    var k = out[idx].key
+                    if (idx < scoutAppsModel.count && scoutAppsModel.get(idx).appKey === k) continue
+                    var found = -1
+                    for (var f = idx + 1; f < scoutAppsModel.count; f++) {
+                        if (scoutAppsModel.get(f).appKey === k) { found = f; break }
+                    }
+                    if (found >= 0) scoutAppsModel.move(found, idx, 1)
+                    else scoutAppsModel.insert(idx, { appKey: k })
+                }
+            }
+        } else if (resetScroll) {
+            activeAppsList.positionViewAtBeginning()
         }
     }
 
@@ -123,7 +150,7 @@ Rectangle {
 
                 Label {
                     Layout.alignment: Qt.AlignHCenter
-                    text: !pm.connected ? pm.t("dash.offline") : (pm.paused ? pm.t("dash.paused") : pm.t("dash.protected"))
+                    text: !pm.connected ? pm.t("dash.offline", pm.lang) : (pm.paused ? pm.t("dash.paused", pm.lang) : pm.t("dash.protected", pm.lang))
                     color: "#e8e8ee"
                     font.pixelSize: 14
                     font.weight: Font.Light
@@ -328,17 +355,17 @@ Rectangle {
                 RowLayout {
                     Layout.fillWidth: true
                     Label {
-                        text: pm.t("dash.prompts") + " (" + pm.prompts.length + ")"
+                        text: pm.t("dash.prompts", pm.lang) + " (" + pm.prompts.length + ")"
                         color: "#e9d81d"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true
                     }
                     Button {
-                        text: pm.t("dash.allowAll")
+                        text: pm.t("dash.allowAll", pm.lang)
                         onClicked: pm.resolveAllPrompts(true)
                         background: Rectangle { color: "#143d24"; border.color: "#1de966"; radius: 3 }
                         contentItem: Text { text: parent.text; color: "#1de966"; font.pixelSize: 9; padding: 2 }
                     }
                     Button {
-                        text: pm.t("dash.blockAll")
+                        text: pm.t("dash.blockAll", pm.lang)
                         onClicked: pm.resolveAllPrompts(false)
                         background: Rectangle { color: "#3d1414"; border.color: "#e01d1d"; radius: 3 }
                         contentItem: Text { text: parent.text; color: "#e01d1d"; font.pixelSize: 9; padding: 2 }
@@ -380,7 +407,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             spacing: 4
-            Label { text: pm.t("apps.active").toUpperCase(); color: "#888888"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true }
+            Label { text: pm.t("apps.active", pm.lang).toUpperCase(); color: "#888888"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true }
             Rectangle {
                 height: 18; radius: 3
                 color: pm.onlyNowApps ? "#173252" : "#1d1d21"
@@ -423,7 +450,7 @@ Rectangle {
 
         TextField {
             Layout.fillWidth: true
-            placeholderText: pm.t("apps.search")
+            placeholderText: pm.t("apps.search", pm.lang)
             placeholderTextColor: "#666666"
             color: "#ffffff"
             font.pixelSize: 11
@@ -434,6 +461,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             spacing: 4
+
             Repeater {
                 model: [
                     { id: "all",     label: pm.isRu ? "Все" : "All",   c: "#cacad4" },
@@ -442,7 +470,7 @@ Rectangle {
                     { id: "blocked", label: pm.isRu ? "Блок" : "Blk",  c: "#f03c3c" }
                 ]
                 delegate: Rectangle {
-                    height: 20; radius: 3
+                    height: 22; radius: 3
                     implicitWidth: sfLbl.implicitWidth + 10
                     color: root.scoutFilter === modelData.id ? "#252730" : "#18181b"
                     border.color: root.scoutFilter === modelData.id ? modelData.c : "#2a2a2f"
@@ -456,11 +484,50 @@ Rectangle {
                 }
             }
             Item { Layout.fillWidth: true }
+
             Rectangle {
-                height: 20; radius: 3; color: "#1d1e24"; border.color: "#2e313d"
-                implicitWidth: sortLbl.implicitWidth + 12
-                Label { id: sortLbl; anchors.centerIn: parent; text: "↕ " + root.sortLabel(); color: "#9eb8e2"; font.pixelSize: 9; font.bold: true }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.cycleSort() }
+                id: sortDropBtn
+                height: 22; radius: 3
+                implicitWidth: sortBtnRow.implicitWidth + 10
+                color: sortDropMa.containsMouse ? "#23252e" : "#1d1e24"
+                border.color: "#2e313d"
+                RowLayout {
+                    id: sortBtnRow
+                    anchors.centerIn: parent; spacing: 3
+                    Label { text: "↕ " + root.sortLabel(); color: "#9eb8e2"; font.pixelSize: 9; font.bold: true }
+                    Label { text: "▾"; color: "#8e909c"; font.pixelSize: 9 }
+                }
+                MouseArea {
+                    id: sortDropMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: sortMenu.open()
+                }
+                Menu {
+                    id: sortMenu
+                    x: Math.min(0, parent.width - width)
+                    y: parent.height + 2
+                    width: 150
+                    background: Rectangle { color: "#1c1d23"; border.color: "#343744"; radius: 5 }
+                    Repeater {
+                        model: [
+                            { id: "active",  label: pm.isRu ? "Активные" : "Active" },
+                            { id: "xray",    label: "Xray" },
+                            { id: "direct",  label: pm.isRu ? "Интернет" : "Internet" },
+                            { id: "blocked", label: pm.isRu ? "Блокированные" : "Blocked" },
+                            { id: "traffic", label: pm.isRu ? "Трафик" : "Traffic" },
+                            { id: "name",    label: pm.isRu ? "Имя А–Я" : "Name A–Z" }
+                        ]
+                        delegate: MenuItem {
+                            height: 28
+                            contentItem: RowLayout {
+                                spacing: 6
+                                Label { text: root.scoutSort === modelData.id ? "✓" : ""; color: "#4e97fa"; font.pixelSize: 10; Layout.preferredWidth: 12 }
+                                Label { text: modelData.label; color: root.scoutSort === modelData.id ? "#ffffff" : "#cacad4"; font.pixelSize: 10; font.bold: root.scoutSort === modelData.id; Layout.fillWidth: true }
+                            }
+                            background: Rectangle { color: highlighted ? "#282c38" : "transparent"; radius: 3 }
+                            onTriggered: root.scoutSort = modelData.id
+                        }
+                    }
+                }
             }
         }
 
@@ -471,10 +538,15 @@ Rectangle {
             clip: true
             cacheBuffer: 600
             spacing: 4
+            model: scoutAppsModel
             ScrollBar.vertical: PmScrollBar {}
             PmWheelHelper {}
             Component.onCompleted: root.rebuildScoutModel(true)
             delegate: Rectangle {
+                readonly property var appItem: {
+                    var _r = root.scoutRev
+                    return root.scoutAppsByKey[model.appKey] || ({})
+                }
                 width: ListView.view.width
                 height: 38
                 radius: 4
@@ -484,56 +556,56 @@ Rectangle {
                     Rectangle {
                         width: 24; height: 24; radius: 6
                         property bool iconReady: scoutIconImg.status === Image.Ready && scoutIconImg.implicitWidth > 1
-                        color: iconReady ? "transparent" : (modelData.avatarColor || "#2c2c2c")
+                        color: iconReady ? "transparent" : (appItem.avatarColor || "#2c2c2c")
                         Image {
                             id: scoutIconImg
                             anchors.fill: parent
                             fillMode: Image.PreserveAspectFit
                             smooth: true
-                            source: "image://appicon/" + modelData.iconKey + "?v=" + pm.iconVersion
+                            source: "image://appicon/" + (appItem.iconKey || "") + "?v=" + pm.iconVersion
                             visible: parent.iconReady
                         }
                         Label {
                             visible: !parent.iconReady
-                            anchors.centerIn: parent; text: modelData.initials; color: "#ffffff"; font.pixelSize: 9; font.bold: true
+                            anchors.centerIn: parent; text: appItem.initials || ""; color: "#ffffff"; font.pixelSize: 9; font.bold: true
                         }
                     }
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 0
-                        Label { text: modelData.name; color: "#f0f0f5"; font.pixelSize: 11; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
-                        Label { text: modelData.effectiveVpn ? "Xray" : ((modelData.blockInternet || modelData.action === "block") ? (pm.isRu ? "Блок" : "Blocked") : (pm.isRu ? "Прямо" : "Direct")); color: (modelData.blockInternet || modelData.action === "block") ? "#e01d1d" : (modelData.effectiveVpn ? "#4e97fa" : "#1de966"); font.pixelSize: 9 }
+                        Label { text: appItem.name || ""; color: "#f0f0f5"; font.pixelSize: 11; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
+                        Label { text: appItem.effectiveVpn ? "Xray" : ((appItem.blockInternet || appItem.action === "block") ? (pm.isRu ? "Блок" : "Blocked") : (pm.isRu ? "Прямо" : "Direct")); color: (appItem.blockInternet || appItem.action === "block") ? "#e01d1d" : (appItem.effectiveVpn ? "#4e97fa" : "#1de966"); font.pixelSize: 9 }
                     }
                     Row {
                         spacing: 3
                         Rectangle {
-                            visible: (modelData.xrayCount || 0) > 0
+                            visible: (appItem.xrayCount || 0) > 0
                             height: 18; radius: 3; color: "#15263c"; border.color: "#294c7a"
                             implicitWidth: xcLbl.implicitWidth + 7
-                            Label { id: xcLbl; anchors.centerIn: parent; text: modelData.xrayCount; color: "#4e97fa"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
+                            Label { id: xcLbl; anchors.centerIn: parent; text: appItem.xrayCount || 0; color: "#4e97fa"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
                         }
                         Rectangle {
-                            visible: (modelData.directCount || 0) > 0
+                            visible: (appItem.directCount || 0) > 0
                             height: 18; radius: 3; color: "#132c1d"; border.color: "#1e5938"
                             implicitWidth: dcLbl.implicitWidth + 7
-                            Label { id: dcLbl; anchors.centerIn: parent; text: modelData.directCount; color: "#1de966"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
+                            Label { id: dcLbl; anchors.centerIn: parent; text: appItem.directCount || 0; color: "#1de966"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
                         }
                         Rectangle {
-                            visible: (modelData.blockedCount || 0) > 0
+                            visible: (appItem.blockedCount || 0) > 0
                             height: 18; radius: 3; color: "#321515"; border.color: "#6b2424"
                             implicitWidth: bcLbl.implicitWidth + 7
-                            Label { id: bcLbl; anchors.centerIn: parent; text: modelData.blockedCount; color: "#f03c3c"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
+                            Label { id: bcLbl; anchors.centerIn: parent; text: appItem.blockedCount || 0; color: "#f03c3c"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
                         }
                         Rectangle {
-                            visible: (modelData.xrayCount || 0) === 0 && (modelData.directCount || 0) === 0 && (modelData.blockedCount || 0) === 0
+                            visible: (appItem.xrayCount || 0) === 0 && (appItem.directCount || 0) === 0 && (appItem.blockedCount || 0) === 0
                             width: 22; height: 18; radius: 3; color: "#2c2c2c"
-                            Label { anchors.centerIn: parent; text: modelData.alive; color: "#ababab"; font.pixelSize: 9; font.family: "monospace" }
+                            Label { anchors.centerIn: parent; text: appItem.alive || 0; color: "#ababab"; font.pixelSize: 9; font.family: "monospace" }
                         }
                     }
                 }
                 MouseArea {
                     id: appScoutMa
                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    onClicked: root.openApp(modelData.key)
+                    onClicked: root.openApp(appItem.key || model.appKey)
                 }
             }
         }
@@ -545,9 +617,9 @@ Rectangle {
             spacing: 4
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: pm.t("dash.alerts") + " (" + pm.alerts.length + ")"; color: "#888888"; font.pixelSize: 10; Layout.fillWidth: true }
+                Label { text: pm.t("dash.alerts", pm.lang) + " (" + pm.alerts.length + ")"; color: "#888888"; font.pixelSize: 10; Layout.fillWidth: true }
                 Label {
-                    text: pm.t("mon.clear"); color: "#4e97fa"; font.pixelSize: 10
+                    text: pm.t("mon.clear", pm.lang); color: "#4e97fa"; font.pixelSize: 10
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.clearNotifications() }
                 }
             }

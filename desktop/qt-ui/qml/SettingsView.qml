@@ -11,22 +11,78 @@ Item {
     property int maxExpertise: pm.settingsExpertise // 0=Simple, 1=Advanced, 2=Developer
     property bool appendDns: true
     property bool showImportDrawer: false
+    property var settingsByKey: ({})
+    property int settingsRev: 0
+    property bool initialSyncDone: false
+
+    ListModel {
+        id: settingsKeyModel
+    }
+
+    function syncKeyListModel(lm, nextItems, keyProp, resetScroll) {
+        var n = nextItems.length
+        var same = (lm.count === n)
+        if (same) {
+            for (var i = 0; i < n; i++) {
+                if (lm.get(i)[keyProp] !== nextItems[i].key) {
+                    same = false
+                    break
+                }
+            }
+        }
+        if (same) return false
+
+        if (resetScroll) {
+            lm.clear()
+            for (var j = 0; j < n; j++) {
+                var row = {}
+                row[keyProp] = nextItems[j].key
+                lm.append(row)
+            }
+            return true
+        }
+
+        var wanted = {}
+        for (var w = 0; w < n; w++) wanted[nextItems[w].key] = true
+        for (var r = lm.count - 1; r >= 0; r--) {
+            if (!wanted[lm.get(r)[keyProp]]) lm.remove(r, 1)
+        }
+        for (var idx = 0; idx < n; idx++) {
+            var k = nextItems[idx].key
+            if (idx < lm.count && lm.get(idx)[keyProp] === k) continue
+            var found = -1
+            for (var s = idx + 1; s < lm.count; s++) {
+                if (lm.get(s)[keyProp] === k) { found = s; break }
+            }
+            if (found >= 0) {
+                lm.move(found, idx, 1)
+            } else {
+                var ins = {}
+                ins[keyProp] = k
+                lm.insert(idx, ins)
+            }
+        }
+        return true
+    }
 
     function refreshSettingsModel(resetScroll) {
         if (!settingsListView) return
-        var prevY = settingsListView.contentY
-        settingsListView.model = root.filteredSettings()
-        if (resetScroll) {
+        var next = root.filteredSettings()
+        var byKey = {}
+        for (var i = 0; i < next.length; i++) {
+            var k = next[i].key || ""
+            if (k !== "") byKey[k] = next[i]
+        }
+        root.settingsByKey = byKey
+        root.settingsRev++
+
+        var forceReset = resetScroll || (!root.initialSyncDone && next.length > 0)
+        var changed = syncKeyListModel(settingsKeyModel, next, "settingKey", forceReset)
+        if (forceReset && next.length > 0) {
+            root.initialSyncDone = true
+        }
+        if (changed && forceReset) {
             settingsListView.positionViewAtBeginning()
-        } else {
-            var restore = function() {
-                if (!settingsListView) return
-                var oY = settingsListView.originY || 0
-                var maxY = oY + Math.max(0, settingsListView.contentHeight - settingsListView.height)
-                settingsListView.contentY = Math.max(oY, Math.min(maxY, prevY))
-            }
-            restore()
-            Qt.callLater(restore)
         }
     }
 
@@ -86,7 +142,7 @@ Item {
             spacing: 10
 
             Label {
-                text: pm.t("set.title")
+                text: pm.t("set.title", pm.lang)
                 color: "#ffffff"; font.pixelSize: 20; font.bold: true
             }
 
@@ -95,7 +151,7 @@ Item {
             TextField {
                 Layout.fillWidth: true
                 height: 32
-                placeholderText: pm.t("set.search")
+                placeholderText: pm.t("set.search", pm.lang)
                 placeholderTextColor: "#66666e"
                 color: "#ffffff"; font.pixelSize: 12
                 onTextChanged: root.searchQuery = text
@@ -138,14 +194,14 @@ Item {
             Rectangle {
                 height: 30; radius: 4; color: "#222328"; border.color: "#32343d"
                 implicitWidth: expS.implicitWidth + 16
-                Label { id: expS; anchors.centerIn: parent; text: pm.t("set.export"); color: "#cacaca"; font.pixelSize: 11 }
+                Label { id: expS; anchors.centerIn: parent; text: pm.t("set.export", pm.lang); color: "#cacaca"; font.pixelSize: 11 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.exportSettings() }
             }
 
             Rectangle {
                 height: 30; radius: 4; color: root.showImportDrawer ? "#4e97fa" : "#222328"; border.color: "#32343d"
                 implicitWidth: impS.implicitWidth + 16
-                Label { id: impS; anchors.centerIn: parent; text: pm.t("set.import"); color: "#ffffff"; font.pixelSize: 11 }
+                Label { id: impS; anchors.centerIn: parent; text: pm.t("set.import", pm.lang); color: "#ffffff"; font.pixelSize: 11 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.showImportDrawer = !root.showImportDrawer }
             }
         }
@@ -237,6 +293,7 @@ Item {
                 clip: true
                 cacheBuffer: 1200
                 spacing: 8
+                model: settingsKeyModel
                 ScrollBar.vertical: PmScrollBar {}
                 PmWheelHelper { stepSize: 195 }
                 Component.onCompleted: root.refreshSettingsModel(true)
@@ -268,7 +325,7 @@ Item {
                                 spacing: 10
 
                                 Label {
-                                    text: pm.t("set.uiTitle")
+                                    text: pm.t("set.uiTitle", pm.lang)
                                     color: "#ffffff"; font.pixelSize: 14; font.bold: true
                                 }
                                 Item { Layout.fillWidth: true }
@@ -281,7 +338,7 @@ Item {
                                     Label {
                                         id: portLbl; anchors.centerIn: parent
                                         text: pm.uiReport.apiPortListening
-                                              ? (":817 " + pm.t("set.portOpen"))
+                                              ? (":817 " + pm.t("set.portOpen", pm.lang))
                                               : (":817 " + (pm.isRu ? "Закрыт (Unix-сокет)" : "Closed (Unix Socket)"))
                                         color: pm.uiReport.apiPortListening ? "#1de966" : "#89b7ff"
                                         font.pixelSize: 10; font.bold: true
@@ -401,11 +458,11 @@ Item {
                                     onToggled: pm.setKeepApiPortOpen(checked)
                                 }
                                 Label {
-                                    text: pm.t("set.keepPort")
+                                    text: pm.t("set.keepPort", pm.lang)
                                     color: "#ffffff"; font.pixelSize: 12; font.bold: true
                                 }
                                 Label {
-                                    text: pm.uiReport.keepApiPortOpen ? "" : ("(" + pm.t("set.portClosed") + ")")
+                                    text: pm.uiReport.keepApiPortOpen ? "" : ("(" + pm.t("set.portClosed", pm.lang) + ")")
                                     color: "#89b7ff"; font.pixelSize: 11
                                     elide: Text.ElideRight; Layout.fillWidth: true
                                 }
@@ -665,7 +722,7 @@ Item {
                                 Label { text: pm.isRu ? "Активные DNS-серверы (по приоритету):" : "Active DNS Servers (Priority Order):"; color: "#cacaca"; font.pixelSize: 12; font.bold: true }
                                 Item { Layout.fillWidth: true }
                                 PmCheckBox {
-                                    text: pm.t("set.appendDns")
+                                    text: pm.t("set.appendDns", pm.lang)
                                     checked: root.appendDns
                                     onToggled: root.appendDns = checked
                                 }
@@ -746,24 +803,24 @@ Item {
                                 spacing: 6
                                 Repeater {
                                     model: [
-                                        { label: pm.cfgText("qs.dns.allDot"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare", "dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.google?ip=8.8.8.8&name=Google"] },
-                                        { label: pm.cfgText("qs.dns.allDoh"), vals: ["https://cloudflare-dns.com/dns-query?ip=1.1.1.1&name=Cloudflare", "https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.google/dns-query?ip=8.8.8.8&name=Google"] },
-                                        { label: pm.cfgText("qs.dns.allDoq"), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad"] },
-                                        { label: pm.cfgText("qs.dns.adguardDoq"), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
-                                        { label: pm.cfgText("qs.dns.mullvadDoq"), vals: ["doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "doq://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
-                                        { label: pm.cfgText("qs.dns.cloudflareMalwareDot"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
-                                        { label: pm.cfgText("qs.dns.cloudflareMalwareDoh"), vals: ["https://security.cloudflare-dns.com/dns-query?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "https://security.cloudflare-dns.com/dns-query?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
-                                        { label: pm.cfgText("qs.dns.quad9Dot"), vals: ["dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.quad9.net?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
-                                        { label: pm.cfgText("qs.dns.quad9Doh"), vals: ["https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.quad9.net/dns-query?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
-                                        { label: pm.cfgText("qs.dns.adguardDot"), vals: ["dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
-                                        { label: pm.cfgText("qs.dns.adguardDoh"), vals: ["https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.adguard-dns.com/dns-query?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
-                                        { label: pm.cfgText("qs.dns.mullvadDot"), vals: ["dot://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "dot://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
-                                        { label: pm.cfgText("qs.dns.mullvadDoh"), vals: ["https://dns.mullvad.net/dns-query?ip=194.242.2.3&name=Mullvad", "https://dns.mullvad.net/dns-query?ip=194.242.2.4&name=Mullvad"] },
-                                        { label: pm.cfgText("qs.dns.controldDoh"), vals: ["https://freedns.controld.com/p2?ip=76.76.2.2&name=ControlD", "https://freedns.controld.com/p2?ip=76.76.10.2&name=ControlD"] },
-                                        { label: pm.cfgText("qs.dns.appliedPrivacyDot"), vals: ["dot://dot1.applied-privacy.net?ip=146.255.56.98&name=AppliedPrivacy"] },
-                                        { label: pm.cfgText("qs.dns.googleDoh"), vals: ["https://dns.google/dns-query?ip=8.8.8.8&name=Google", "https://dns.google/dns-query?ip=8.8.4.4&name=Google"] },
-                                        { label: pm.cfgText("qs.dns.yandexSafeDoh"), vals: ["https://safe.dns.yandex.net/dns-query?ip=77.88.8.88&name=YandexSafe", "https://safe.dns.yandex.net/dns-query?ip=77.88.8.2&name=YandexSafe"] },
-                                        { label: pm.cfgText("qs.dns.cloudflareFallback"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.1&name=Cloudflare&blockedif=zeroip"], forceAppend: true }
+                                        { label: pm.cfgText("qs.dns.allDot", pm.lang), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare", "dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.google?ip=8.8.8.8&name=Google"] },
+                                        { label: pm.cfgText("qs.dns.allDoh", pm.lang), vals: ["https://cloudflare-dns.com/dns-query?ip=1.1.1.1&name=Cloudflare", "https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.google/dns-query?ip=8.8.8.8&name=Google"] },
+                                        { label: pm.cfgText("qs.dns.allDoq", pm.lang), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad"] },
+                                        { label: pm.cfgText("qs.dns.adguardDoq", pm.lang), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
+                                        { label: pm.cfgText("qs.dns.mullvadDoq", pm.lang), vals: ["doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "doq://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
+                                        { label: pm.cfgText("qs.dns.cloudflareMalwareDot", pm.lang), vals: ["dot://cloudflare-dns.com?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
+                                        { label: pm.cfgText("qs.dns.cloudflareMalwareDoh", pm.lang), vals: ["https://security.cloudflare-dns.com/dns-query?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "https://security.cloudflare-dns.com/dns-query?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
+                                        { label: pm.cfgText("qs.dns.quad9Dot", pm.lang), vals: ["dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.quad9.net?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
+                                        { label: pm.cfgText("qs.dns.quad9Doh", pm.lang), vals: ["https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.quad9.net/dns-query?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
+                                        { label: pm.cfgText("qs.dns.adguardDot", pm.lang), vals: ["dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
+                                        { label: pm.cfgText("qs.dns.adguardDoh", pm.lang), vals: ["https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.adguard-dns.com/dns-query?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
+                                        { label: pm.cfgText("qs.dns.mullvadDot", pm.lang), vals: ["dot://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "dot://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
+                                        { label: pm.cfgText("qs.dns.mullvadDoh", pm.lang), vals: ["https://dns.mullvad.net/dns-query?ip=194.242.2.3&name=Mullvad", "https://dns.mullvad.net/dns-query?ip=194.242.2.4&name=Mullvad"] },
+                                        { label: pm.cfgText("qs.dns.controldDoh", pm.lang), vals: ["https://freedns.controld.com/p2?ip=76.76.2.2&name=ControlD", "https://freedns.controld.com/p2?ip=76.76.10.2&name=ControlD"] },
+                                        { label: pm.cfgText("qs.dns.appliedPrivacyDot", pm.lang), vals: ["dot://dot1.applied-privacy.net?ip=146.255.56.98&name=AppliedPrivacy"] },
+                                        { label: pm.cfgText("qs.dns.googleDoh", pm.lang), vals: ["https://dns.google/dns-query?ip=8.8.8.8&name=Google", "https://dns.google/dns-query?ip=8.8.4.4&name=Google"] },
+                                        { label: pm.cfgText("qs.dns.yandexSafeDoh", pm.lang), vals: ["https://safe.dns.yandex.net/dns-query?ip=77.88.8.88&name=YandexSafe", "https://safe.dns.yandex.net/dns-query?ip=77.88.8.2&name=YandexSafe"] },
+                                        { label: pm.cfgText("qs.dns.cloudflareFallback", pm.lang), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.1&name=Cloudflare&blockedif=zeroip"], forceAppend: true }
                                     ]
                                     delegate: Rectangle {
                                         height: 24; radius: 4; color: "#212530"; border.color: "#364054"
@@ -887,7 +944,10 @@ Item {
 
                 delegate: SettingCard {
                     width: ListView.view.width - 10
-                    st: modelData
+                    st: {
+                        var _r = root.settingsRev
+                        return root.settingsByKey[model.settingKey] || ({})
+                    }
                     isPerApp: false
                     appendDns: root.appendDns
                     onAppendDnsToggled: function(checked) { root.appendDns = checked }

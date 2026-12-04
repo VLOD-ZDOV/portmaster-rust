@@ -102,7 +102,7 @@ Item {
                 spacing: 7
 
                 Label {
-                    text: pm.t("xray.title")
+                    text: pm.t("xray.title", pm.lang)
                     color: "#ffffff"; font.pixelSize: 15; font.bold: true
                 }
 
@@ -158,7 +158,7 @@ Item {
                 Rectangle {
                     height: 28; radius: 4; color: "#22242a"; border.color: "#363842"
                     implicitWidth: rstLbl.implicitWidth + 10
-                    Label { id: rstLbl; anchors.centerIn: parent; text: pm.t("apps.resetDirect"); color: "#cacaca"; font.pixelSize: 10 }
+                    Label { id: rstLbl; anchors.centerIn: parent; text: pm.t("apps.resetDirect", pm.lang); color: "#cacaca"; font.pixelSize: 10 }
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.resetAllAppOverrides() }
                 }
 
@@ -218,7 +218,7 @@ Item {
                 Rectangle {
                     height: 28; radius: 4; color: root.showSubDrawer ? "#4e97fa" : "#22242a"; border.color: "#363842"
                     implicitWidth: subBtnLbl.implicitWidth + 10
-                    Label { id: subBtnLbl; anchors.centerIn: parent; text: "+ " + pm.t("xray.addSub"); color: "#ffffff"; font.pixelSize: 10 }
+                    Label { id: subBtnLbl; anchors.centerIn: parent; text: "+ " + pm.t("xray.addSub", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: { root.showSubDrawer = !root.showSubDrawer; if (root.showSubDrawer) { root.showLinkDrawer = false; root.showGeoDrawer = false } }
@@ -228,7 +228,7 @@ Item {
                 Rectangle {
                     height: 28; radius: 4; color: root.showLinkDrawer ? "#4e97fa" : "#22242a"; border.color: "#363842"
                     implicitWidth: lnkBtnLbl.implicitWidth + 10
-                    Label { id: lnkBtnLbl; anchors.centerIn: parent; text: "+ " + pm.t("xray.addManual"); color: "#ffffff"; font.pixelSize: 10 }
+                    Label { id: lnkBtnLbl; anchors.centerIn: parent; text: "+ " + pm.t("xray.addManual", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: { root.showLinkDrawer = !root.showLinkDrawer; if (root.showLinkDrawer) { root.showSubDrawer = false; root.showGeoDrawer = false } }
@@ -427,10 +427,15 @@ Item {
 
                 function pinInfoFor(code) {
                     var pins = pm.mapPins || []
+                    var total = 0
+                    var active = false
                     for (var i = 0; i < pins.length; i++) {
-                        if ((pins[i].country || "").toUpperCase() === code) return pins[i]
+                        if ((pins[i].country || "").toUpperCase() === code) {
+                            total += (pins[i].count || 0)
+                            if (pins[i].active) active = true
+                        }
                     }
-                    return null
+                    return total > 0 ? { country: code, count: total, active: active } : null
                 }
 
                 function hitTestCountry(nx, ny) {
@@ -739,7 +744,7 @@ Item {
                             implicitWidth: flBtnLbl.implicitWidth + 14
                             Label {
                                 id: flBtnLbl; anchors.centerIn: parent
-                                text: pm.xrayStatus.connected ? pm.t("xray.disconnect") : pm.t("xray.connect")
+                                text: pm.xrayStatus.connected ? pm.t("xray.disconnect", pm.lang) : pm.t("xray.connect", pm.lang)
                                 color: "#ffffff"; font.pixelSize: 10; font.bold: true
                             }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.toggleXrayConnect() }
@@ -866,10 +871,10 @@ Item {
                                             }
                                             ToolTip.visible: cardSpdMa.containsMouse
                                             ToolTip.text: cardSpdBtn.spd.running
-                                                          ? (pm.isRu ? "Проверка задержки..." : "Checking latency...")
+                                                          ? (pm.isRu ? ("Проверка (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")...") : ("Checking (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")..."))
                                                           : (cardSpdBtn.spd.ok
-                                                             ? (pm.isRu ? ("Пинг: " + cardSpdBtn.spd.minMs + " мс мин / " + cardSpdBtn.spd.avgMs + " мс средн.") : ("Ping: " + cardSpdBtn.spd.minMs + " ms min / " + cardSpdBtn.spd.avgMs + " ms avg"))
-                                                             : (cardSpdBtn.hasErr ? (pm.isRu ? ("Ошибка: " + cardSpdBtn.spd.error) : ("Error: " + cardSpdBtn.spd.error)) : (pm.isRu ? "Проверить задержку узла" : "Check node latency")))
+                                                             ? (pm.isRu ? ("Пинг [" + (cardSpdBtn.spd.mode || pm.xrayPingMode || "tcp").toUpperCase() + "]: " + cardSpdBtn.spd.minMs + " мс мин / " + cardSpdBtn.spd.avgMs + " мс средн.") : ("Ping [" + (cardSpdBtn.spd.mode || pm.xrayPingMode || "tcp").toUpperCase() + "]: " + cardSpdBtn.spd.minMs + " ms min / " + cardSpdBtn.spd.avgMs + " ms avg"))
+                                                             : (cardSpdBtn.hasErr ? (pm.isRu ? ("Ошибка: " + cardSpdBtn.spd.error) : ("Error: " + cardSpdBtn.spd.error)) : (pm.isRu ? ("Проверить задержку узла (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")") : ("Check node latency (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")"))))
                                             ToolTip.delay: 300
                                             MouseArea {
                                                 id: cardSpdMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -895,7 +900,7 @@ Item {
                                         color: isAct ? "#7a1515" : "#4e97fa"
                                         Label {
                                             anchors.centerIn: parent
-                                            text: isAct ? pm.t("xray.disconnect") : pm.t("xray.connect")
+                                            text: isAct ? pm.t("xray.disconnect", pm.lang) : pm.t("xray.connect", pm.lang)
                                             color: "#ffffff"; font.pixelSize: 10; font.bold: true
                                         }
                                         MouseArea {
@@ -992,9 +997,40 @@ Item {
                         background: Rectangle { color: "#121214"; radius: 4; border.color: parent.activeFocus ? "#4e97fa" : "#2c2c30" }
                     }
 
-                    Label {
-                        text: (pm.isRu ? "УЗЛЫ" : "NODES") + " (" + root.filteredNodes().length + ")"
-                        color: "#767884"; font.pixelSize: 10; font.bold: true
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Label {
+                            text: (pm.isRu ? "УЗЛЫ" : "NODES") + " (" + root.filteredNodes().length + ")"
+                            color: "#767884"; font.pixelSize: 10; font.bold: true
+                            Layout.fillWidth: true
+                        }
+                        Row {
+                            spacing: 3
+                            Repeater {
+                                model: [
+                                    { id: "icmp", label: "ICMP" },
+                                    { id: "tcp",  label: "TCP" },
+                                    { id: "http", label: "HTTP(S)" }
+                                ]
+                                delegate: Rectangle {
+                                    height: 19; radius: 3
+                                    implicitWidth: pmLbl.implicitWidth + 10
+                                    color: (pm.xrayPingMode || "tcp") === modelData.id ? "#22344f" : "#1c1d24"
+                                    border.color: (pm.xrayPingMode || "tcp") === modelData.id ? "#4e97fa" : "#2b2d37"
+                                    Label {
+                                        id: pmLbl; anchors.centerIn: parent
+                                        text: modelData.label
+                                        color: (pm.xrayPingMode || "tcp") === modelData.id ? "#cfe4ff" : "#888a96"
+                                        font.pixelSize: 9; font.bold: (pm.xrayPingMode || "tcp") === modelData.id
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: pm.setXrayPingMode(modelData.id)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     ListView {
@@ -1055,10 +1091,10 @@ Item {
                                     }
                                     ToolTip.visible: nodeSpMa.containsMouse
                                     ToolTip.text: nodeSpdBtn.spd.running
-                                                  ? (pm.isRu ? "Проверка задержки..." : "Checking latency...")
+                                                  ? (pm.isRu ? ("Проверка (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")...") : ("Checking (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")..."))
                                                   : (nodeSpdBtn.spd.ok
-                                                     ? (pm.isRu ? ("Пинг: " + nodeSpdBtn.spd.minMs + " мс мин / " + nodeSpdBtn.spd.avgMs + " мс средн.") : ("Ping: " + nodeSpdBtn.spd.minMs + " ms min / " + nodeSpdBtn.spd.avgMs + " ms avg"))
-                                                     : (nodeSpdBtn.hasErr ? (pm.isRu ? ("Ошибка: " + nodeSpdBtn.spd.error) : ("Error: " + nodeSpdBtn.spd.error)) : (pm.isRu ? "Проверить задержку узла" : "Check node latency")))
+                                                     ? (pm.isRu ? ("Пинг [" + (nodeSpdBtn.spd.mode || pm.xrayPingMode || "tcp").toUpperCase() + "]: " + nodeSpdBtn.spd.minMs + " мс мин / " + nodeSpdBtn.spd.avgMs + " мс средн.") : ("Ping [" + (nodeSpdBtn.spd.mode || pm.xrayPingMode || "tcp").toUpperCase() + "]: " + nodeSpdBtn.spd.minMs + " ms min / " + nodeSpdBtn.spd.avgMs + " ms avg"))
+                                                     : (nodeSpdBtn.hasErr ? (pm.isRu ? ("Ошибка: " + nodeSpdBtn.spd.error) : ("Error: " + nodeSpdBtn.spd.error)) : (pm.isRu ? ("Проверить задержку узла (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")") : ("Check node latency (" + (pm.xrayPingMode || "tcp").toUpperCase() + ")"))))
                                     ToolTip.delay: 300
                                     MouseArea {
                                         id: nodeSpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor

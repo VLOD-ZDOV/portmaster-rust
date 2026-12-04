@@ -19,6 +19,80 @@ Item {
     property string appSetFilter: "all" // "all" | "custom" | "filter" | "spn" | "history"
     property int appMaxExpertise: pm.settingsExpertise
     property bool confirmDelete: false
+    property var appSettingsByKey: ({})
+    property int appSettingsRev: 0
+    property bool appSettingsInitDone: false
+
+    ListModel {
+        id: appSettingsKeyModel
+    }
+
+    function syncKeyListModel(lm, nextItems, keyProp, resetScroll) {
+        var n = nextItems.length
+        var same = (lm.count === n)
+        if (same) {
+            for (var i = 0; i < n; i++) {
+                if (lm.get(i)[keyProp] !== nextItems[i].key) {
+                    same = false
+                    break
+                }
+            }
+        }
+        if (same) return false
+
+        if (resetScroll) {
+            lm.clear()
+            for (var j = 0; j < n; j++) {
+                var row = {}
+                row[keyProp] = nextItems[j].key
+                lm.append(row)
+            }
+            return true
+        }
+
+        var wanted = {}
+        for (var w = 0; w < n; w++) wanted[nextItems[w].key] = true
+        for (var r = lm.count - 1; r >= 0; r--) {
+            if (!wanted[lm.get(r)[keyProp]]) lm.remove(r, 1)
+        }
+        for (var idx = 0; idx < n; idx++) {
+            var k = nextItems[idx].key
+            if (idx < lm.count && lm.get(idx)[keyProp] === k) continue
+            var found = -1
+            for (var s = idx + 1; s < lm.count; s++) {
+                if (lm.get(s)[keyProp] === k) { found = s; break }
+            }
+            if (found >= 0) {
+                lm.move(found, idx, 1)
+            } else {
+                var ins = {}
+                ins[keyProp] = k
+                lm.insert(idx, ins)
+            }
+        }
+        return true
+    }
+
+    function refreshAppSettingsModel(resetScroll) {
+        if (!appSettingsList) return
+        var next = root.filteredAppSettings()
+        var byKey = {}
+        for (var i = 0; i < next.length; i++) {
+            var k = next[i].key || ""
+            if (k !== "") byKey[k] = next[i]
+        }
+        root.appSettingsByKey = byKey
+        root.appSettingsRev++
+
+        var forceReset = resetScroll || (!root.appSettingsInitDone && next.length > 0)
+        var changed = syncKeyListModel(appSettingsKeyModel, next, "settingKey", forceReset)
+        if (forceReset && next.length > 0) {
+            root.appSettingsInitDone = true
+        }
+        if (changed && forceReset) {
+            appSettingsList.positionViewAtBeginning()
+        }
+    }
 
     function preserveListModel(lv, nextModel, resetScroll) {
         if (!lv) return
@@ -39,13 +113,13 @@ Item {
     }
 
     function refreshAllLists(resetScroll) {
-        preserveListModel(appSettingsList, root.filteredAppSettings(), resetScroll)
+        refreshAppSettingsModel(resetScroll)
         preserveListModel(appConnsList, pm.selectedAppConnections || [], resetScroll)
         preserveListModel(appRulesList, (root.app && root.app.rules) ? root.app.rules : [], resetScroll)
     }
 
-    onAppSetSearchChanged: preserveListModel(appSettingsList, root.filteredAppSettings(), true)
-    onAppSetFilterChanged: preserveListModel(appSettingsList, root.filteredAppSettings(), true)
+    onAppSetSearchChanged: refreshAppSettingsModel(true)
+    onAppSetFilterChanged: refreshAppSettingsModel(true)
 
     Connections {
         target: pm
@@ -61,9 +135,9 @@ Item {
             }
             root.refreshAllLists(switched)
         }
-        function onSettingsChanged() { root.preserveListModel(appSettingsList, root.filteredAppSettings(), false) }
-        function onLangChanged() { root.preserveListModel(appSettingsList, root.filteredAppSettings(), false) }
-        function onSettingsExpertiseChanged() { root.preserveListModel(appSettingsList, root.filteredAppSettings(), true) }
+        function onSettingsChanged() { root.refreshAppSettingsModel(false) }
+        function onLangChanged() { root.refreshAppSettingsModel(false) }
+        function onSettingsExpertiseChanged() { root.refreshAppSettingsModel(true) }
     }
 
     function filteredAppSettings() {
@@ -109,7 +183,7 @@ Item {
                 Label {
                     id: backLbl
                     anchors.centerIn: parent
-                    text: pm.t("app.back")
+                    text: pm.t("app.back", pm.lang)
                     color: "#cacaca"
                     font.pixelSize: 12
                 }
@@ -129,7 +203,7 @@ Item {
                 color: expMa.containsMouse ? "#2c2c30" : "#202022"
                 border.color: "#323236"
                 implicitWidth: expLbl.implicitWidth + 18
-                Label { id: expLbl; anchors.centerIn: parent; text: pm.t("app.export"); color: "#cacaca"; font.pixelSize: 11 }
+                Label { id: expLbl; anchors.centerIn: parent; text: pm.t("app.export", pm.lang); color: "#cacaca"; font.pixelSize: 11 }
                 MouseArea {
                     id: expMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: if (app.key) pm.exportProfile(app.key)
@@ -144,7 +218,7 @@ Item {
                 implicitWidth: delLbl.implicitWidth + 18
                 Label {
                     id: delLbl; anchors.centerIn: parent
-                    text: confirmDelete ? (pm.isRu ? "Подтвердить удаление?" : "Confirm Delete?") : pm.t("app.delete")
+                    text: confirmDelete ? (pm.isRu ? "Подтвердить удаление?" : "Confirm Delete?") : pm.t("app.delete", pm.lang)
                     color: "#ffffff"; font.pixelSize: 11; font.bold: confirmDelete
                 }
                 MouseArea {
@@ -246,9 +320,9 @@ Item {
                         spacing: 4
                         Repeater {
                             model: [
-                                { id: "permit", label: pm.t("app.permit"), bg: "#136734", fg: "#1de966" },
-                                { id: "ask",    label: pm.t("app.ask"),    bg: "#5c5210", fg: "#e9d81d" },
-                                { id: "block",  label: pm.t("app.block"),  bg: "#7a1515", fg: "#e01d1d" }
+                                { id: "permit", label: pm.t("app.permit", pm.lang), bg: "#136734", fg: "#1de966" },
+                                { id: "ask",    label: pm.t("app.ask", pm.lang),    bg: "#5c5210", fg: "#e9d81d" },
+                                { id: "block",  label: pm.t("app.block", pm.lang),  bg: "#7a1515", fg: "#e01d1d" }
                             ]
                             delegate: Rectangle {
                                 height: 26; radius: 4
@@ -465,10 +539,10 @@ Item {
             spacing: 6
             Repeater {
                 model: [
-                    { idx: 0, label: pm.t("app.connections") + " (" + pm.selectedAppConnections.length + ")" },
-                    { idx: 1, label: pm.t("app.rules") + " (" + (app.rules ? app.rules.length : 0) + ")" },
-                    { idx: 2, label: pm.t("app.settings") },
-                    { idx: 3, label: pm.t("app.details") }
+                    { idx: 0, label: pm.t("app.connections", pm.lang) + " (" + pm.selectedAppConnections.length + ")" },
+                    { idx: 1, label: pm.t("app.rules", pm.lang) + " (" + (app.rules ? app.rules.length : 0) + ")" },
+                    { idx: 2, label: pm.t("app.settings", pm.lang) },
+                    { idx: 3, label: pm.t("app.details", pm.lang) }
                 ]
                 delegate: Rectangle {
                     height: 30; radius: 4
@@ -638,7 +712,7 @@ Item {
                                     Rectangle {
                                         height: 22; radius: 3; color: "#136734"
                                         implicitWidth: pTxt.implicitWidth + 12
-                                        Label { id: pTxt; anchors.centerIn: parent; text: "+ " + pm.t("app.permit"); color: "#ffffff"; font.pixelSize: 10 }
+                                        Label { id: pTxt; anchors.centerIn: parent; text: "+ " + pm.t("app.permit", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
                                         MouseArea {
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                             onClicked: pm.allowOrBlockConnection(modelData.id, true)
@@ -647,7 +721,7 @@ Item {
                                     Rectangle {
                                         height: 22; radius: 3; color: "#7a1515"
                                         implicitWidth: bTxt.implicitWidth + 12
-                                        Label { id: bTxt; anchors.centerIn: parent; text: "- " + pm.t("app.block"); color: "#ffffff"; font.pixelSize: 10 }
+                                        Label { id: bTxt; anchors.centerIn: parent; text: "- " + pm.t("app.block", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
                                         MouseArea {
                                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                             onClicked: pm.allowOrBlockConnection(modelData.id, false)
@@ -817,7 +891,7 @@ Item {
                                 Rectangle {
                                     height: 24; radius: 3; color: "#262834"; border.color: "#4e97fa"
                                     implicitWidth: promLbl.implicitWidth + 14
-                                    Label { id: promLbl; anchors.centerIn: parent; text: pm.t("app.promote"); color: "#4e97fa"; font.pixelSize: 10; font.bold: true }
+                                    Label { id: promLbl; anchors.centerIn: parent; text: pm.t("app.promote", pm.lang); color: "#4e97fa"; font.pixelSize: 10; font.bold: true }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         onClicked: pm.promoteRuleToGlobal("filter/endpoints", modelData.raw)
@@ -1007,13 +1081,17 @@ Item {
                     clip: true
                     cacheBuffer: 1000
                     spacing: 8
+                    model: appSettingsKeyModel
                     ScrollBar.vertical: PmScrollBar {}
                     PmWheelHelper { stepSize: 195 }
-                    Component.onCompleted: root.preserveListModel(appSettingsList, root.filteredAppSettings(), true)
+                    Component.onCompleted: root.refreshAppSettingsModel(true)
 
                     delegate: SettingCard {
                         width: ListView.view.width - 10
-                        st: modelData
+                        st: {
+                            var _r = root.appSettingsRev
+                            return root.appSettingsByKey[model.settingKey] || ({})
+                        }
                         isPerApp: true
                         appKey: app.key || ""
                         onRequestRuleBuilder: function(key, mode) {

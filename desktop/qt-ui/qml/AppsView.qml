@@ -228,7 +228,7 @@ Item {
             spacing: 12
 
             Label {
-                text: pm.t("apps.title")
+                text: pm.t("apps.title", pm.lang)
                 color: "#ffffff"
                 font.pixelSize: 20
                 font.bold: true
@@ -249,7 +249,7 @@ Item {
             TextField {
                 Layout.preferredWidth: 260
                 height: 32
-                placeholderText: pm.t("apps.search")
+                placeholderText: pm.t("apps.search", pm.lang)
                 placeholderTextColor: "#66666e"
                 color: "#ffffff"
                 font.pixelSize: 12
@@ -260,7 +260,7 @@ Item {
             Rectangle {
                 height: 32; radius: 4; color: "#1e1e22"; border.color: "#323238"
                 implicitWidth: npLbl.implicitWidth + 18
-                Label { id: npLbl; anchors.centerIn: parent; text: pm.t("apps.newProfile"); color: "#dcdce2"; font.pixelSize: 11 }
+                Label { id: npLbl; anchors.centerIn: parent; text: pm.t("apps.newProfile", pm.lang); color: "#dcdce2"; font.pixelSize: 11 }
                 MouseArea {
                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                     onClicked: { root.showCreateDrawer = !root.showCreateDrawer; root.showImportDrawer = false }
@@ -270,7 +270,7 @@ Item {
             Rectangle {
                 height: 32; radius: 4; color: "#1a2230"; border.color: "#354b6e"
                 implicitWidth: impLbl.implicitWidth + 18
-                Label { id: impLbl; anchors.centerIn: parent; text: pm.t("apps.import"); color: "#89b7ff"; font.pixelSize: 11; font.bold: true }
+                Label { id: impLbl; anchors.centerIn: parent; text: pm.t("apps.import", pm.lang); color: "#89b7ff"; font.pixelSize: 11; font.bold: true }
                 MouseArea {
                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                     onClicked: { root.showImportDrawer = !root.showImportDrawer; root.showCreateDrawer = false }
@@ -292,7 +292,7 @@ Item {
                 anchors.margins: 7
                 spacing: 8
 
-                Label { text: pm.t("apps.globalRouting"); color: "#ababab"; font.pixelSize: 11; height: 26; verticalAlignment: Text.AlignVCenter }
+                Label { text: pm.t("apps.globalRouting", pm.lang); color: "#ababab"; font.pixelSize: 11; height: 26; verticalAlignment: Text.AlignVCenter }
 
                 Rectangle {
                     height: 26; radius: 4; color: "#141416"; border.color: "#33333a"
@@ -304,13 +304,13 @@ Item {
                         Rectangle {
                             height: 22; width: 100; radius: 3
                             color: !pm.globalVpn ? "#4e97fa" : "transparent"
-                            Label { anchors.centerIn: parent; text: pm.t("apps.selective"); color: !pm.globalVpn ? "#ffffff" : "#9e9ea6"; font.pixelSize: 10; font.bold: !pm.globalVpn }
+                            Label { anchors.centerIn: parent; text: pm.t("apps.selective", pm.lang); color: !pm.globalVpn ? "#ffffff" : "#9e9ea6"; font.pixelSize: 10; font.bold: !pm.globalVpn }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (pm.globalVpn) pm.toggleGlobalVpn() }
                         }
                         Rectangle {
                             height: 22; width: 118; radius: 3
                             color: pm.globalVpn ? "#4e97fa" : "transparent"
-                            Label { anchors.centerIn: parent; text: pm.t("apps.allVpn"); color: pm.globalVpn ? "#ffffff" : "#9e9ea6"; font.pixelSize: 10; font.bold: pm.globalVpn }
+                            Label { anchors.centerIn: parent; text: pm.t("apps.allVpn", pm.lang); color: pm.globalVpn ? "#ffffff" : "#9e9ea6"; font.pixelSize: 10; font.bold: pm.globalVpn }
                             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (!pm.globalVpn) pm.toggleGlobalVpn() }
                         }
                     }
@@ -319,7 +319,7 @@ Item {
                 Rectangle {
                     height: 26; radius: 4; color: "#222226"; border.color: "#36363e"
                     implicitWidth: rstAllLbl.implicitWidth + 16
-                    Label { id: rstAllLbl; anchors.centerIn: parent; text: pm.t("apps.resetDirect"); color: "#dcdce2"; font.pixelSize: 10 }
+                    Label { id: rstAllLbl; anchors.centerIn: parent; text: pm.t("apps.resetDirect", pm.lang); color: "#dcdce2"; font.pixelSize: 10 }
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.resetAllAppOverrides() }
                 }
 
@@ -340,7 +340,7 @@ Item {
                         border.color: root.routingFilter === modelData.id ? "#4e97fa" : "#2c2c32"
                         implicitWidth: pfLbl.implicitWidth + 18
                         Label {
-                            id: pfLbl; anchors.centerIn: parent; text: pm.t(modelData.key)
+                            id: pfLbl; anchors.centerIn: parent; text: pm.t(modelData.key, pm.lang)
                             color: root.routingFilter === modelData.id ? "#ffffff" : "#9e9ea6"; font.pixelSize: 10; font.bold: root.routingFilter === modelData.id
                         }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.routingFilter = modelData.id }
@@ -421,7 +421,7 @@ Item {
                 Rectangle {
                     height: 32; radius: 4; color: "#4e97fa"
                     implicitWidth: doImpLbl.implicitWidth + 22
-                    Label { id: doImpLbl; anchors.centerIn: parent; text: pm.t("apps.import"); color: "#ffffff"; font.bold: true; font.pixelSize: 11 }
+                    Label { id: doImpLbl; anchors.centerIn: parent; text: pm.t("apps.import", pm.lang); color: "#ffffff"; font.bold: true; font.pixelSize: 11 }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: { pm.importProfile(impArea.text); impArea.text = ""; root.showImportDrawer = false }
@@ -458,7 +458,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         Label {
-                            text: pm.t("apps.active") + " (" + root.cachedFilteredActive.length + ")"
+                            text: pm.t("apps.active", pm.lang) + " (" + root.cachedFilteredActive.length + ")"
                             color: "#1de966"
                             font.pixelSize: 12
                             font.bold: true
@@ -497,7 +497,7 @@ Item {
 
                     Label {
                         topPadding: (root.cachedFilteredActive.length > 0 && root.routingFilter === "all") ? 6 : 0
-                        text: (root.routingFilter === "all" ? pm.t("apps.all") : pm.t("apps.title")) + " (" + root.cachedFilteredMain.length + ")"
+                        text: (root.routingFilter === "all" ? pm.t("apps.all", pm.lang) : pm.t("apps.title", pm.lang)) + " (" + root.cachedFilteredMain.length + ")"
                         color: "#9e9ea6"
                         font.pixelSize: 12
                         font.bold: true

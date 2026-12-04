@@ -126,7 +126,7 @@ Item {
                         implicitWidth: xBtnLbl.implicitWidth + 20
                         Label {
                             id: xBtnLbl; anchors.centerIn: parent
-                            text: pm.xrayStatus.connected ? pm.t("xray.disconnect") : pm.t("xray.connect")
+                            text: pm.xrayStatus.connected ? pm.t("xray.disconnect", pm.lang) : pm.t("xray.connect", pm.lang)
                             color: "#ffffff"; font.pixelSize: 11; font.bold: true
                         }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.toggleXrayConnect() }
@@ -384,13 +384,40 @@ Item {
                         ColumnLayout {
                             id: cCol
                             anchors.fill: parent; anchors.margins: 12; spacing: 8
-                            Label {
-                                text: pm.isRu ? "Недавние подключения по странам" : "Recent Connections by Country"
-                                color: "#dcdce4"; font.pixelSize: 12; font.bold: true
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label {
+                                    text: pm.dashboardMapActiveOnly
+                                          ? (pm.isRu ? "Активные подключения по странам" : "Live Connections by Country")
+                                          : (pm.isRu ? "Недавние подключения по странам" : "Recent Connections by Country")
+                                    color: "#dcdce4"; font.pixelSize: 12; font.bold: true
+                                    Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    height: 20; radius: 4
+                                    color: pm.dashboardMapActiveOnly ? "#153224" : "#22242c"
+                                    border.color: pm.dashboardMapActiveOnly ? "#1de966" : "#3a3d48"
+                                    implicitWidth: mapModeLbl.implicitWidth + 12
+                                    Label {
+                                        id: mapModeLbl; anchors.centerIn: parent
+                                        text: pm.dashboardMapActiveOnly
+                                              ? (pm.isRu ? "Сейчас" : "Live")
+                                              : (pm.isRu ? "История" : "History")
+                                        color: pm.dashboardMapActiveOnly ? "#1de966" : "#b8bac4"
+                                        font.pixelSize: 10; font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: pm.setDashboardMapActiveOnly(!pm.dashboardMapActiveOnly)
+                                    }
+                                }
                             }
                             Label {
                                 visible: (pm.connCountriesSummary || []).length === 0
-                                text: pm.isRu ? "Пока нет внешних подключений по странам." : "No external country connections recorded yet."
+                                text: pm.dashboardMapActiveOnly
+                                      ? (pm.isRu ? "Сейчас нет активных внешних подключений." : "No live external country connections right now.")
+                                      : (pm.isRu ? "Пока нет внешних подключений по странам." : "No external country connections recorded yet.")
                                 color: "#686c78"; font.pixelSize: 11
                             }
                             Flow {
@@ -510,10 +537,13 @@ Item {
                     Canvas {
                         id: dashMapCanvas
                         anchors.fill: parent
+                        onWidthChanged: if (width > 0 && height > 0) requestPaint()
+                        onHeightChanged: if (width > 0 && height > 0) requestPaint()
                         onPaint: {
                             var ctx = getContext("2d")
                             ctx.clearRect(0, 0, width, height)
                             var cs = (root.cachedWorld && root.cachedWorld.length > 0) ? root.cachedWorld : (pm.worldCountries || [])
+                            if (cs.length === 0) return
                             var ccList = pm.connCountriesSummary || []
                             var activeSet = {}
                             for (var ci = 0; ci < ccList.length; ci++) {
@@ -523,7 +553,7 @@ Item {
                             ctx.strokeStyle = "#1e1e1e"
                             ctx.lineWidth = 1.5
                             for (var i = 0; i < cs.length; i++) {
-                                if (!activeSet[cs[i].code || ""]) {
+                                if (!activeSet[(cs[i].code || "").toUpperCase()]) {
                                     dashMapRect.drawCountryFlat(ctx, cs[i], width, height)
                                 }
                             }
@@ -531,12 +561,12 @@ Item {
                             ctx.strokeStyle = "#1de966"
                             ctx.lineWidth = 1.1
                             for (var j = 0; j < cs.length; j++) {
-                                if (activeSet[cs[j].code || ""]) {
+                                if (activeSet[(cs[j].code || "").toUpperCase()]) {
                                     dashMapRect.drawCountryFlat(ctx, cs[j], width, height)
                                 }
                             }
                         }
-                        Component.onCompleted: requestPaint()
+                        Component.onCompleted: root.syncDashMap(true)
                     }
 
                     Canvas {
@@ -560,7 +590,9 @@ Item {
 
                     Label {
                         anchors.left: parent.left; anchors.top: parent.top; anchors.margins: 10
-                        text: pm.isRu ? "Карта стран подключений" : "Connected Countries Map"
+                        text: pm.dashboardMapActiveOnly
+                              ? (pm.isRu ? "Карта активных подключений" : "Live Connections Map")
+                              : (pm.isRu ? "Карта стран подключений" : "Connected Countries Map")
                         color: "#9e9ea6"; font.pixelSize: 11; font.bold: true
                     }
                 }

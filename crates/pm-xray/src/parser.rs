@@ -1236,28 +1236,60 @@ pub fn country_from_name(name: &str) -> Option<(String, String)> {
     None
 }
 
-fn resolve_ip(address: &str) -> Option<IpAddr> {
-    if let Ok(ip) = address.parse::<IpAddr>() {
-        return Some(ip);
+/// Resolves an address or IP literal to deduplicated IPs, preferring IPv4 first.
+pub(crate) fn resolve_ips(address: &str) -> Vec<IpAddr> {
+    let clean = address.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return vec![ip];
     }
     use std::net::ToSocketAddrs;
-    if let Ok(mut addrs) = (address, 0).to_socket_addrs() {
-        return addrs.next().map(|s| s.ip());
+    let Ok(addrs) = (clean, 0).to_socket_addrs() else {
+        return Vec::new();
+    };
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for sa in addrs {
+        let ip = sa.ip();
+        match ip {
+            IpAddr::V4(_) if !v4.contains(&ip) => v4.push(ip),
+            IpAddr::V6(_) if !v6.contains(&ip) => v6.push(ip),
+            _ => {}
+        }
     }
-    None
+    v4.extend(v6);
+    v4
+}
+
+/// Checks whether `(lat, lon)` matches a known fallback country center rather than a city.
+pub(crate) fn is_country_center_coords(country_code: &str, lat: f64, lon: f64) -> bool {
+    if country_code == "EU" {
+        return (lat - 50.85).abs() < 0.05 && (lon - 4.35).abs() < 0.05;
+    }
+    if let Some(info) = country_info(country_code) {
+        return (lat - info.center.latitude).abs() < 0.05
+            && (lon - info.center.longitude).abs() < 0.05;
+    }
+    false
 }
 
 /// Looks up the country of a node by its IP address or hostname using the GeoIP database.
 pub fn country_from_address(address: &str, geoip: &GeoIp) -> Option<(String, String)> {
-    let ip = resolve_ip(address)?;
-    let location = geoip.get_location(ip).ok()?;
-    if location.country.code.is_empty() {
-        return None;
+    for ip in resolve_ips(address) {
+        let Ok(location) = geoip.get_location(ip) else {
+            continue;
+        };
+        if location.country.code.is_empty() || location.country.code == "__" {
+            continue;
+        }
+        let name = country_info(&location.country.code)
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| location.country.name.clone());
+        return Some((location.country.code, name));
     }
-    let name = country_info(&location.country.code)
-        .map(|info| info.name.clone())
-        .unwrap_or_else(|| location.country.name.clone());
-    Some((location.country.code, name))
+    None
 }
 
 /// Deterministic short ID of a node within a subscription.
@@ -1282,18 +1314,23 @@ pub fn resolve_node_geolocation(
     let mut longitude = None;
 
     if let Some(geoip) = geoip {
-        if let Some(ip) = resolve_ip(address) {
-            if let Ok(location) = geoip.get_location(ip) {
-                if !location.country.code.is_empty() && (prefer_geoip || country_code.is_empty()) {
-                    country_code = location.country.code.clone();
-                    country_name = country_info(&location.country.code)
-                        .map(|info| info.name.clone())
-                        .unwrap_or_else(|| location.country.name.clone());
-                }
-                if location.coordinates.latitude != 0.0 || location.coordinates.longitude != 0.0 {
-                    latitude = Some(location.coordinates.latitude);
-                    longitude = Some(location.coordinates.longitude);
-                }
+        for ip in resolve_ips(address) {
+            let Ok(location) = geoip.get_location(ip) else {
+                continue;
+            };
+            let valid_cc = !location.country.code.is_empty() && location.country.code != "__";
+            if valid_cc && (prefer_geoip || country_code.is_empty()) {
+                country_code = location.country.code.clone();
+                country_name = country_info(&location.country.code)
+                    .map(|info| info.name.clone())
+                    .unwrap_or_else(|| location.country.name.clone());
+            }
+            if location.coordinates.latitude != 0.0 || location.coordinates.longitude != 0.0 {
+                latitude = Some(location.coordinates.latitude);
+                longitude = Some(location.coordinates.longitude);
+            }
+            if valid_cc || latitude.is_some() {
+                break;
             }
         }
     }

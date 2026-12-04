@@ -1002,22 +1002,153 @@ impl SubscriptionStore {
         Ok(total)
     }
 
-    /// Re-resolves country code, name, and map coordinates for all stored nodes
-    /// using DNS + GeoIP (and name fallback). Returns the count of updated nodes.
+    /// Re-resolves country code, name, and city-level coordinates for all stored
+    /// nodes using local GeoIP databases with an online city-level fallback when
+    /// local data only provides country centers or is unavailable.
     pub fn refresh_all_locations(&self, geoip: &GeoIp) -> Result<usize> {
+        self.refresh_all_locations_with_online(geoip, true)
+    }
+
+    pub(crate) fn refresh_all_locations_with_online(
+        &self,
+        geoip: &GeoIp,
+        allow_online: bool,
+    ) -> Result<usize> {
         let nodes = self.list_nodes()?;
+        if nodes.is_empty() {
+            return Ok(0);
+        }
+
+        // First pass: resolve IPs and query local MMDB databases.
+        struct LocalGeo {
+            cc: String,
+            cname: String,
+            lat: Option<f64>,
+            lon: Option<f64>,
+            city_level: bool,
+            public_ip: Option<std::net::IpAddr>,
+        }
+
+        let mut locals = Vec::with_capacity(nodes.len());
+        let mut need_online = Vec::new();
+        let mut seen_ips = HashSet::new();
+
+        for node in &nodes {
+            let ips = crate::parser::resolve_ips(&node.address);
+            let public_ip = ips.iter().copied().find(|ip| is_public_ip(*ip));
+            let mut cc = String::new();
+            let mut cname = String::new();
+            let mut lat = None;
+            let mut lon = None;
+            let mut city_level = false;
+
+            for ip in &ips {
+                let Ok(loc) = geoip.get_location(*ip) else {
+                    continue;
+                };
+                if !loc.country.code.is_empty() && loc.country.code != "__" {
+                    cc = loc.country.code.clone();
+                    cname = pm_geoip::country_info(&cc)
+                        .map(|info| info.name.clone())
+                        .unwrap_or_else(|| loc.country.name.clone());
+                }
+                if loc.coordinates.latitude != 0.0 || loc.coordinates.longitude != 0.0 {
+                    lat = Some(loc.coordinates.latitude);
+                    lon = Some(loc.coordinates.longitude);
+                    if !cc.is_empty()
+                        && !crate::parser::is_country_center_coords(
+                            &cc,
+                            loc.coordinates.latitude,
+                            loc.coordinates.longitude,
+                        )
+                    {
+                        city_level = true;
+                    }
+                }
+                if !cc.is_empty() {
+                    break;
+                }
+            }
+
+            if allow_online && !city_level {
+                if let Some(ip) = public_ip {
+                    if seen_ips.insert(ip) {
+                        need_online.push(ip);
+                    }
+                }
+            }
+
+            locals.push(LocalGeo {
+                cc,
+                cname,
+                lat,
+                lon,
+                city_level,
+                public_ip,
+            });
+        }
+
+        // Batch-fetch city-level GeoIP only for nodes that lacked local city coords.
+        let online_map = if allow_online && !need_online.is_empty() {
+            fetch_online_city_geoip(&need_online)
+        } else {
+            std::collections::HashMap::new()
+        };
+
         let mut updated = 0usize;
-        for mut node in nodes {
-            let (cc, cname, lat, lon) = crate::parser::resolve_node_geolocation(
-                &node.name,
-                &node.address,
-                Some(geoip),
-                true,
-            );
+        for (mut node, local) in nodes.into_iter().zip(locals.into_iter()) {
+            let mut cc = local.cc;
+            let mut cname = local.cname;
+            let mut lat = local.lat;
+            let mut lon = local.lon;
+
+            if !local.city_level {
+                if let Some(ip) = local.public_ip {
+                    if let Some(hit) = online_map.get(&ip) {
+                        if !hit.cc.is_empty() {
+                            cc = hit.cc.clone();
+                            cname = pm_geoip::country_info(&cc)
+                                .map(|info| info.name.clone())
+                                .unwrap_or_else(|| hit.cname.clone());
+                        }
+                        if hit.lat.is_some() && hit.lon.is_some() {
+                            lat = hit.lat;
+                            lon = hit.lon;
+                        }
+                    }
+                }
+            }
+
+            if cc.is_empty() {
+                if let Some((name_cc, name_full)) = crate::parser::country_from_name(&node.name) {
+                    cc = name_cc;
+                    cname = name_full;
+                }
+            }
+
+            if (lat.is_none() || lon.is_none()) && !cc.is_empty() {
+                if cc == "EU" {
+                    lat = Some(50.85);
+                    lon = Some(4.35);
+                } else if let Some(info) = pm_geoip::country_info(&cc) {
+                    if info.center.latitude != 0.0 || info.center.longitude != 0.0 {
+                        lat = Some(info.center.latitude);
+                        lon = Some(info.center.longitude);
+                    }
+                }
+            }
+
+            let coords_changed = |old: Option<f64>, new: Option<f64>| -> bool {
+                match (old, new) {
+                    (_, None) => false,
+                    (None, Some(_)) => true,
+                    (Some(a), Some(b)) => (a - b).abs() > 1e-4,
+                }
+            };
             let changed = (!cc.is_empty() && cc != node.country_code)
                 || (!cname.is_empty() && cname != node.country_name)
-                || (lat.is_some() && lat != node.latitude)
-                || (lon.is_some() && lon != node.longitude);
+                || coords_changed(node.latitude, lat)
+                || coords_changed(node.longitude, lon);
             if changed {
                 if !cc.is_empty() {
                     node.country_code = cc;
@@ -1225,6 +1356,143 @@ pub fn id_for_raw(subscription_id: &str, raw: &str) -> String {
     node_id(subscription_id, raw)
 }
 
+#[derive(Clone)]
+struct OnlineGeoHit {
+    cc: String,
+    cname: String,
+    lat: Option<f64>,
+    lon: Option<f64>,
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                // TEST-NET-1 (192.0.2.0/24), TEST-NET-2 (198.51.100.0/24), TEST-NET-3 (203.0.113.0/24), CGNAT (100.64.0.0/10)
+                && !(oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+                && !(oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+                && !(oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
+                && !(oct[0] == 100 && (oct[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xfe00) != 0xfc00
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+fn fetch_online_city_geoip(
+    ips: &[std::net::IpAddr],
+) -> std::collections::HashMap<std::net::IpAddr, OnlineGeoHit> {
+    let mut out = std::collections::HashMap::new();
+    let cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .build();
+    let agent: ureq::Agent = cfg.into();
+
+    for chunk in ips.chunks(100) {
+        let body: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+        let Ok(payload) = serde_json::to_string(&body) else {
+            continue;
+        };
+        let Ok(mut resp) = agent
+            .post("http://ip-api.com/batch?fields=status,query,countryCode,country,lat,lon")
+            .header("Content-Type", "application/json")
+            .send(payload.as_str())
+        else {
+            continue;
+        };
+        let Ok(text) = resp.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+            continue;
+        };
+        for item in items {
+            if item.get("status").and_then(|v| v.as_str()) != Some("success") {
+                continue;
+            }
+            let Some(ip) = item
+                .get("query")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            else {
+                continue;
+            };
+            let cc = item
+                .get("countryCode")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            let cname = item
+                .get("country")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let lat = item.get("lat").and_then(|v| v.as_f64());
+            let lon = item.get("lon").and_then(|v| v.as_f64());
+            if !cc.is_empty() {
+                out.insert(ip, OnlineGeoHit { cc, cname, lat, lon });
+            }
+        }
+    }
+
+    // Fallback for any remaining IPs if batch lookup missed them.
+    let mut fallback_count = 0usize;
+    for &ip in ips {
+        if out.contains_key(&ip) {
+            continue;
+        }
+        if fallback_count >= 16 {
+            break;
+        }
+        fallback_count += 1;
+        let url = format!("https://ipwho.is/{ip}");
+        let Ok(mut resp) = agent.get(&url).call() else {
+            continue;
+        };
+        let Ok(text) = resp.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(item) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if item.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let cc = item
+            .get("country_code")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        let cname = item
+            .get("country")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let lat = item.get("latitude").and_then(|v| v.as_f64());
+        let lon = item.get("longitude").and_then(|v| v.as_f64());
+        if !cc.is_empty() {
+            out.insert(ip, OnlineGeoHit { cc, cname, lat, lon });
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,7 +1594,7 @@ mod tests {
         store.save_node(&node).unwrap();
 
         let geoip = GeoIp::default();
-        let updated = store.refresh_all_locations(&geoip).unwrap();
+        let updated = store.refresh_all_locations_with_online(&geoip, false).unwrap();
         assert_eq!(updated, 1);
         let reloaded = store.get_node(&node.id).unwrap();
         assert_eq!(reloaded.country_code, "NL");
