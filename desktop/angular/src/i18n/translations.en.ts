@@ -1051,4 +1051,6 @@ export const en: Record<string, string> = {
   "ui.switcher.active": "Active",
   "ui.switcher.openWeb": "Open in Current Tab",
   "ui.switcher.notInstalled": "Not installed",
+  "ui.switcher.download": "Download",
+  "ui.switcher.remove": "Remove",
 };

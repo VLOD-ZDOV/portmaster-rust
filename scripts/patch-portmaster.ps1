@@ -100,7 +100,8 @@ function Invoke-PortmasterPatch {
         }
     }
 
-    # Resolve InstallDir: check service PathName first if service exists
+    # Resolve InstallDir: check service PathName first if service exists (ignore ProgramData update dirs)
+    $programDataPrefix = if ($env:ProgramData) { $env:ProgramData.TrimEnd('\') } else { "C:\ProgramData" }
     $svcObj = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
     if (-not $svcObj) {
         $svcObj = Get-WmiObject Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
@@ -111,7 +112,7 @@ function Invoke-PortmasterPatch {
             $svcPath = $matches[1]
         }
         $svcDir = Split-Path -Path $svcPath -Parent
-        if ($svcDir -and (Test-Path $svcDir)) {
+        if ($svcDir -and (Test-Path $svcDir) -and (-not $svcDir.StartsWith($programDataPrefix, [System.StringComparison]::OrdinalIgnoreCase))) {
             $InstallDir = $svcDir
         }
     }
@@ -163,7 +164,6 @@ function Invoke-PortmasterPatch {
         }
         if (Test-Path (Join-Path $latestBackup "portmaster.zip")) {
             Copy-Item -Path (Join-Path $latestBackup "portmaster.zip") -Destination (Join-Path $InstallDir "portmaster.zip") -Force
-            Copy-Item -Path (Join-Path $latestBackup "portmaster.zip") -Destination (Join-Path $DataDir "portmaster.zip") -Force
         }
         if (Test-Path (Join-Path $latestBackup "config.json")) {
             Copy-Item -Path (Join-Path $latestBackup "config.json") -Destination (Join-Path $DataDir "config.json") -Force
@@ -244,27 +244,61 @@ function Invoke-PortmasterPatch {
         return $false
     }
 
+    function Invoke-VerifiedDownload {
+        param(
+            [string]$Uri,
+            [string]$OutFile,
+            [string]$Label,
+            [bool]$Required = $true
+        )
+        if (-not (Invoke-DownloadWithRetry -Uri $Uri -OutFile $OutFile -Label $Label -Required $Required)) {
+            return $false
+        }
+        $shaFile = "$OutFile.sha256"
+        if (-not (Invoke-DownloadWithRetry -Uri "$Uri.sha256" -OutFile $shaFile -Label "$Label.sha256" -Required $Required)) {
+            Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        $shaText = (Get-Content -Path $shaFile -Raw -ErrorAction SilentlyContinue)
+        Remove-Item -Path $shaFile -Force -ErrorAction SilentlyContinue
+        if (-not ($shaText -match '([0-9a-fA-F]{64})')) {
+            Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+            if ($Required) {
+                throw "Invalid SHA-256 checksum format for '$Label'."
+            }
+            return $false
+        }
+        $expectedHash = $matches[1].ToUpperInvariant()
+        $actualHash = (Get-FileHash -Path $OutFile -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($actualHash -ne $expectedHash) {
+            Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+            throw "SHA-256 mismatch for '$Label': expected $expectedHash, got $actualHash"
+        }
+        Write-Host "[+] SHA-256 verified for $Label ($actualHash)" -ForegroundColor Green
+        return $true
+    }
+
     $tempDir = Join-Path $env:TEMP ("pm-patch-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
     try {
         $tempBin = Join-Path $tempDir $binName
-        $null = Invoke-DownloadWithRetry -Uri $binUrl -OutFile $tempBin -Label $binName -Required $true
+        $null = Invoke-VerifiedDownload -Uri $binUrl -OutFile $tempBin -Label $binName -Required $true
 
         $tempApp = Join-Path $tempDir "portmaster.exe"
-        $hasApp = Invoke-DownloadWithRetry -Uri $appUrl -OutFile $tempApp -Label "portmaster-app-windows-amd64.exe" -Required $true
+        $hasApp = Invoke-VerifiedDownload -Uri $appUrl -OutFile $tempApp -Label "portmaster-app-windows-amd64.exe" -Required $true
 
         $tempZip = Join-Path $tempDir "portmaster.zip"
-        $hasUi = Invoke-DownloadWithRetry -Uri $uiUrl -OutFile $tempZip -Label "portmaster.zip" -Required $true
+        $hasUi = Invoke-VerifiedDownload -Uri $uiUrl -OutFile $tempZip -Label "portmaster.zip" -Required $true
 
         $tempAssetsZip = Join-Path $tempDir "assets.zip"
-        $hasAssets = Invoke-DownloadWithRetry -Uri $assetsUrl -OutFile $tempAssetsZip -Label "assets.zip" -Required $false
+        $hasAssets = Invoke-VerifiedDownload -Uri $assetsUrl -OutFile $tempAssetsZip -Label "assets.zip" -Required $false
 
         $tempRustUiZip = Join-Path $tempDir "rust-ui.zip"
-        $hasRustUi = Invoke-DownloadWithRetry -Uri $rustUiUrl -OutFile $tempRustUiZip -Label "rust-ui.zip" -Required $false
+        $hasRustUi = Invoke-VerifiedDownload -Uri $rustUiUrl -OutFile $tempRustUiZip -Label "rust-ui.zip" -Required $false
 
         $tempPilotZip = Join-Path $tempDir "pilot-web.zip"
-        $hasPilot = Invoke-DownloadWithRetry -Uri $pilotUrl -OutFile $tempPilotZip -Label "pilot-web.zip" -Required $false
+        $hasPilot = Invoke-VerifiedDownload -Uri $pilotUrl -OutFile $tempPilotZip -Label "pilot-web.zip" -Required $false
 
         # Capture full exe paths of running Portmaster tray UI processes before stopping them
         $trayProcs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
@@ -370,21 +404,19 @@ function Invoke-PortmasterPatch {
             Copy-Item -Path $tempBin -Destination $updatesBin -Force
         }
 
-        # Update UI if downloaded
+        # Update UI if downloaded (store strictly in trusted $InstallDir, never mutable $DataDir)
         if ($hasUi -and (Test-Path $tempZip)) {
             Write-Host "[*] Updating Web UI..." -ForegroundColor Gray
 
-            # Copy UI & assets zip archives for pm-api UiArchives
+            # Copy UI & assets zip archives into $InstallDir for pm-api UiArchives
             Copy-Item -Path $tempZip -Destination (Join-Path $InstallDir "portmaster.zip") -Force
-            Copy-Item -Path $tempZip -Destination (Join-Path $DataDir "portmaster.zip") -Force
             if ($hasAssets -and (Test-Path $tempAssetsZip)) {
                 Copy-Item -Path $tempAssetsZip -Destination (Join-Path $InstallDir "assets.zip") -Force
-                Copy-Item -Path $tempAssetsZip -Destination (Join-Path $DataDir "assets.zip") -Force
             }
 
-            # 1a. Rust WASM UI directory for Rust core: <DataDir>\rust-ui
+            # 1a. Rust WASM UI directory for Rust core: <InstallDir>\rust-ui
             if ($hasRustUi -and (Test-Path $tempRustUiZip)) {
-                $rustUiDest = Join-Path $DataDir "rust-ui"
+                $rustUiDest = Join-Path $InstallDir "rust-ui"
                 if (Test-Path $rustUiDest) {
                     Remove-Item -Path $rustUiDest -Recurse -Force -ErrorAction SilentlyContinue
                 }
@@ -393,28 +425,36 @@ function Invoke-PortmasterPatch {
                 Write-Host "[*] Extracted Rust WASM UI bundle to: $rustUiDest" -ForegroundColor Gray
             }
 
-            # 1. Pilot UI directory for Rust core: <DataDir>\pilot-web
+            # 1b. Pilot UI directory for Rust core: <InstallDir>\pilot-web
             if ($hasPilot -and (Test-Path $tempPilotZip)) {
-                $pilotWebDest = Join-Path $DataDir "pilot-web"
+                $pilotWebDest = Join-Path $InstallDir "pilot-web"
+                if (Test-Path $pilotWebDest) {
+                    Remove-Item -Path $pilotWebDest -Recurse -Force -ErrorAction SilentlyContinue
+                }
                 New-Item -ItemType Directory -Path $pilotWebDest -Force | Out-Null
                 Expand-Archive -Path $tempPilotZip -DestinationPath $pilotWebDest -Force
                 Write-Host "[*] Extracted pilot UI bundle to: $pilotWebDest" -ForegroundColor Gray
-            } else {
-                Write-Host "[*] Pilot UI bundle not available; /pilot will serve the existing files or 404." -ForegroundColor Yellow
             }
 
-            # 2. Traditional module directory: <DataDir>\ui\modules\portmaster
-            $uiDest = Join-Path $DataDir "ui\modules\portmaster"
-            New-Item -ItemType Directory -Path $uiDest -Force | Out-Null
-            Expand-Archive -Path $tempZip -DestinationPath $uiDest -Force
-            Write-Host "[*] Extracted UI bundle to: $uiDest" -ForegroundColor Gray
+            # Clean legacy UI bundles from mutable $DataDir so upgrades migrate cleanly.
+            foreach ($legacyUi in @("portmaster.zip", "assets.zip", "rust-ui", "pilot-web")) {
+                $legacyPath = Join-Path $DataDir $legacyUi
+                if (Test-Path $legacyPath) {
+                    Remove-Item -Path $legacyPath -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
 
-            # 3. Update in updates dir if present
-            $updatesUi = Join-Path $DataDir "updates\windows_amd64\ui\modules\portmaster"
-            if (Test-Path (Split-Path $updatesUi)) {
-                New-Item -ItemType Directory -Path $updatesUi -Force | Out-Null
-                Copy-Item -Path $tempZip -Destination (Join-Path $updatesUi "portmaster.zip") -Force
-                Expand-Archive -Path $tempZip -DestinationPath $updatesUi -Force
+            # 2. Legacy Go core updates module directory (only when -Core go)
+            if ($Core -eq "go") {
+                $uiDest = Join-Path $DataDir "ui\modules\portmaster"
+                New-Item -ItemType Directory -Path $uiDest -Force | Out-Null
+                Expand-Archive -Path $tempZip -DestinationPath $uiDest -Force
+                $updatesUi = Join-Path $DataDir "updates\windows_amd64\ui\modules\portmaster"
+                if (Test-Path (Split-Path $updatesUi)) {
+                    New-Item -ItemType Directory -Path $updatesUi -Force | Out-Null
+                    Copy-Item -Path $tempZip -Destination (Join-Path $updatesUi "portmaster.zip") -Force
+                    Expand-Archive -Path $tempZip -DestinationPath $updatesUi -Force
+                }
             }
         }
 
@@ -430,21 +470,34 @@ function Invoke-PortmasterPatch {
             }
         }
 
-        # Standalone install helper: ensure signed Windows kernel driver (portmaster-kext.sys) exists
-        $kextCandidates = @(
-            (Join-Path $InstallDir "portmaster-kext.sys"),
-            (Join-Path $DataDir "portmaster-kext.sys"),
-            (Join-Path $DataDir "updates\windows_amd64\kext\portmaster-kext.sys")
-        )
-        $hasKext = $false
-        foreach ($kc in $kextCandidates) {
-            if (Test-Path $kc) {
-                $hasKext = $true
-                break
+        # Ensure signed Windows kernel driver (portmaster-kext.sys) exists in trusted $InstallDir.
+        $installKext = Join-Path $InstallDir "portmaster-kext.sys"
+        $hasValidKext = $false
+        if (Test-Path $installKext) {
+            $sig = Get-AuthenticodeSignature -FilePath $installKext -ErrorAction SilentlyContinue
+            if ($sig -and $sig.Status -eq "Valid") {
+                $hasValidKext = $true
             }
         }
-        if (-not $hasKext) {
-            Write-Host "[*] Standalone install: portmaster-kext.sys not found locally; fetching Microsoft/WHQL-signed kext..." -ForegroundColor Yellow
+        if (-not $hasValidKext) {
+            $legacyKextCandidates = @(
+                (Join-Path $DataDir "portmaster-kext.sys"),
+                (Join-Path $DataDir "updates\windows_amd64\kext\portmaster-kext.sys")
+            )
+            foreach ($kc in $legacyKextCandidates) {
+                if (Test-Path $kc) {
+                    $sig = Get-AuthenticodeSignature -FilePath $kc -ErrorAction SilentlyContinue
+                    if ($sig -and $sig.Status -eq "Valid") {
+                        Copy-Item -Path $kc -Destination $installKext -Force
+                        $hasValidKext = $true
+                        Write-Host "[*] Migrated verified signed driver to: $installKext" -ForegroundColor Gray
+                        break
+                    }
+                }
+            }
+        }
+        if (-not $hasValidKext) {
+            Write-Host "[*] Fetching Microsoft/WHQL-signed kext into $InstallDir..." -ForegroundColor Yellow
             try {
                 $stableIdx = Invoke-RestMethod -Uri "https://updates.safing.io/stable.v3.json" -UseBasicParsing -Headers @{ "User-Agent" = "PortmasterPatcher" }
                 $kextArtifact = $stableIdx.Artifacts | Where-Object {
@@ -453,26 +506,30 @@ function Invoke-PortmasterPatch {
                 if ($kextArtifact -and $kextArtifact.URLs -and $kextArtifact.URLs.Count -gt 0) {
                     $kextTmp = Join-Path $tempDir "portmaster-kext.download"
                     if (Invoke-DownloadWithRetry -Uri $kextArtifact.URLs[0] -OutFile $kextTmp -Label "signed portmaster-kext.sys" -Required $false) {
-                        $kextDest = Join-Path $InstallDir "portmaster-kext.sys"
                         if ($kextArtifact.URLs[0] -like "*.gz") {
                             $fsIn = [System.IO.File]::OpenRead($kextTmp)
                             $gz = New-Object System.IO.Compression.GzipStream($fsIn, [System.IO.Compression.CompressionMode]::Decompress)
-                            $fsOut = [System.IO.File]::Create($kextDest)
+                            $fsOut = [System.IO.File]::Create($installKext)
                             $gz.CopyTo($fsOut)
                             $fsOut.Close()
                             $gz.Close()
                             $fsIn.Close()
                         } else {
-                            Copy-Item -Path $kextTmp -Destination $kextDest -Force
+                            Copy-Item -Path $kextTmp -Destination $installKext -Force
                         }
                         if ($kextArtifact.SHA256) {
-                            $actualKextHash = (Get-FileHash -Path $kextDest -Algorithm SHA256).Hash
+                            $actualKextHash = (Get-FileHash -Path $installKext -Algorithm SHA256).Hash
                             if ($actualKextHash -ne $kextArtifact.SHA256.ToUpper()) {
-                                Remove-Item -Path $kextDest -Force -ErrorAction SilentlyContinue
+                                Remove-Item -Path $installKext -Force -ErrorAction SilentlyContinue
                                 throw "Checksum mismatch for signed portmaster-kext.sys"
                             }
                         }
-                        Write-Host "[+] Downloaded verified signed driver: $kextDest" -ForegroundColor Green
+                        $sig = Get-AuthenticodeSignature -FilePath $installKext -ErrorAction SilentlyContinue
+                        if (-not $sig -or $sig.Status -ne "Valid") {
+                            Remove-Item -Path $installKext -Force -ErrorAction SilentlyContinue
+                            throw "Authenticode signature verification failed for portmaster-kext.sys"
+                        }
+                        Write-Host "[+] Downloaded and verified signed driver: $installKext" -ForegroundColor Green
                     }
                 }
             } catch {
@@ -480,12 +537,27 @@ function Invoke-PortmasterPatch {
             }
         }
 
-        # Register service if not present
+        # Harden $DataDir ACLs using locale-independent SIDs (SYSTEM + Administrators full; Users read-only on $DataDir).
+        Write-Host "[*] Locking directory ACLs on $DataDir..." -ForegroundColor Gray
+        $logsDir = Join-Path $DataDir "logs"
+        New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
+        foreach ($privSub in @("databases", "logs", "xray")) {
+            New-Item -ItemType Directory -Path (Join-Path $DataDir $privSub) -Force | Out-Null
+        }
+        & icacls.exe $DataDir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+        foreach ($privSub in @("databases", "logs", "xray")) {
+            $privPath = Join-Path $DataDir $privSub
+            & icacls.exe $privPath /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        }
+
+        # Register or reconfigure Windows Service with explicit trusted paths.
+        $svcBinaryPath = "`"$InstallDir\portmaster-core.exe`" --data-dir=`"$DataDir`" --bin-dir=`"$InstallDir`" --log-dir=`"$logsDir`""
         if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
             Write-Host "[*] Service $ServiceName not found, creating Windows Service..." -ForegroundColor Gray
-            $logsDir = Join-Path $DataDir "logs"
-            New-Service -Name $ServiceName -BinaryPathName "`"$InstallDir\portmaster-core.exe`" --log-dir=`"$logsDir`"" -DisplayName "Portmaster Core" -StartupType Automatic
+            New-Service -Name $ServiceName -BinaryPathName $svcBinaryPath -DisplayName "Portmaster Core" -StartupType Automatic
             $serviceRunning = $true
+        } else {
+            & sc.exe config $ServiceName binPath= $svcBinaryPath | Out-Null
         }
 
         # Register autostart shortcut in Registry for standalone installs

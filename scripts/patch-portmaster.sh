@@ -89,7 +89,6 @@ if [[ "${ACTION}" == "restore" ]]; then
   fi
   if [[ -f "${LATEST_BACKUP}/portmaster.zip" ]]; then
     cp -af "${LATEST_BACKUP}/portmaster.zip" "${INSTALL_DIR}/portmaster.zip"
-    cp -af "${LATEST_BACKUP}/portmaster.zip" "${DATA_DIR}/portmaster.zip"
   fi
   if [[ -f "${LATEST_BACKUP}/config.json" ]]; then
     cp -af "${LATEST_BACKUP}/config.json" "${DATA_DIR}/config.json"
@@ -125,10 +124,57 @@ download_file() {
   fi
 }
 
-# Resolve download URL
+download_verified_file() {
+  local url="$1"
+  local dest="$2"
+  local sha_file="${dest}.sha256"
+  if ! download_file "${url}" "${dest}"; then
+    rm -f "${dest}"
+    return 1
+  fi
+  if ! download_file "${url}.sha256" "${sha_file}"; then
+    rm -f "${dest}" "${sha_file}"
+    echo "[!] Missing SHA-256 checksum for ${url}" >&2
+    return 1
+  fi
+  local expected actual
+  expected=$(grep -oE '[0-9a-fA-F]{64}' "${sha_file}" | head -n1 | tr '[:upper:]' '[:lower:]' || true)
+  rm -f "${sha_file}"
+  if [[ -z "${expected}" ]]; then
+    rm -f "${dest}"
+    echo "[!] Invalid SHA-256 checksum file for ${url}" >&2
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "${dest}" | awk '{print tolower($1)}')
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "${dest}" | awk '{print tolower($1)}')
+  else
+    rm -f "${dest}"
+    echo "[!] Neither sha256sum nor shasum found to verify downloads." >&2
+    return 1
+  fi
+  if [[ "${actual}" != "${expected}" ]]; then
+    rm -f "${dest}"
+    echo "[!] SHA-256 mismatch for ${url}: expected ${expected}, got ${actual}" >&2
+    return 1
+  fi
+  echo "[+] SHA-256 verified for $(basename "${dest}") (${actual})"
+}
+
+# Resolve download URL pinned to exact release tag
 echo "[*] Resolving GitHub release URL for ${REPO} (${TAG})..."
 if [[ "${TAG}" == "latest" ]]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  RESOLVED_TAG=""
+  API_JSON=$(download_file "https://api.github.com/repos/${REPO}/releases/latest" /dev/stdout 2>/dev/null || true)
+  RESOLVED_TAG=$(printf '%s' "${API_JSON}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)
+  if [[ -n "${RESOLVED_TAG}" ]]; then
+    echo "[*] Resolved latest release tag: ${RESOLVED_TAG}"
+    BASE_URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}"
+  else
+    echo "[!] Failed to resolve latest release tag from GitHub API." >&2
+    exit 1
+  fi
 else
   BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 fi
@@ -147,42 +193,42 @@ TMP_DIR=$(mktemp -d /tmp/pm-patch.XXXXXX)
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "[*] Downloading ${BIN_NAME}..."
-if ! download_file "${DOWNLOAD_BIN_URL}" "${TMP_DIR}/${BIN_NAME}"; then
+if ! download_verified_file "${DOWNLOAD_BIN_URL}" "${TMP_DIR}/${BIN_NAME}"; then
   echo "[!] Failed to download binary from: ${DOWNLOAD_BIN_URL}" >&2
   exit 1
 fi
 chmod +x "${TMP_DIR}/${BIN_NAME}"
 
 echo "[*] Downloading tray UI binary (${APP_NAME})..."
-if ! download_file "${DOWNLOAD_APP_URL}" "${TMP_DIR}/${APP_NAME}"; then
+if ! download_verified_file "${DOWNLOAD_APP_URL}" "${TMP_DIR}/${APP_NAME}"; then
   echo "[!] Failed to download tray UI binary from: ${DOWNLOAD_APP_URL}" >&2
   exit 1
 fi
 chmod +x "${TMP_DIR}/${APP_NAME}"
 
 echo "[*] Downloading modern UI bundle (portmaster.zip)..."
-if ! download_file "${DOWNLOAD_UI_URL}" "${TMP_DIR}/portmaster.zip"; then
+if ! download_verified_file "${DOWNLOAD_UI_URL}" "${TMP_DIR}/portmaster.zip"; then
   echo "[!] Failed to download UI bundle from: ${DOWNLOAD_UI_URL}" >&2
   exit 1
 fi
 
 echo "[*] Downloading UI static assets (assets.zip)..."
-download_file "${DOWNLOAD_ASSETS_URL}" "${TMP_DIR}/assets.zip" || {
+download_verified_file "${DOWNLOAD_ASSETS_URL}" "${TMP_DIR}/assets.zip" || {
   echo "[*] Notice: assets.zip not found in release ${TAG}, keeping existing if any."
 }
 
 echo "[*] Downloading Rust WASM UI bundle (rust-ui.zip)..."
-download_file "${DOWNLOAD_RUST_UI_URL}" "${TMP_DIR}/rust-ui.zip" || {
+download_verified_file "${DOWNLOAD_RUST_UI_URL}" "${TMP_DIR}/rust-ui.zip" || {
   echo "[*] Notice: rust-ui.zip not found in release ${TAG}, continuing."
 }
 
 echo "[*] Downloading Rust Pilot UI bundle (pilot-web.zip)..."
-download_file "${DOWNLOAD_PILOT_URL}" "${TMP_DIR}/pilot-web.zip" || {
+download_verified_file "${DOWNLOAD_PILOT_URL}" "${TMP_DIR}/pilot-web.zip" || {
   echo "[*] Notice: pilot-web.zip download failed or not found, continuing."
 }
 
 echo "[*] Downloading Qt 6 Native UI binary (portmaster-qt-linux-amd64)..."
-if download_file "${DOWNLOAD_QT_URL}" "${TMP_DIR}/portmaster-qt-linux-amd64"; then
+if download_verified_file "${DOWNLOAD_QT_URL}" "${TMP_DIR}/portmaster-qt-linux-amd64"; then
   chmod +x "${TMP_DIR}/portmaster-qt-linux-amd64"
 else
   echo "[*] Notice: portmaster-qt-linux-amd64 not found in release ${TAG}, continuing."
@@ -304,7 +350,7 @@ PrivateTmp=yes
 Environment=LOGLEVEL=info
 Environment=MALLOC_ARENA_MAX=2
 ProtectSystem=true
-ReadWritePaths=${INSTALL_DIR}
+ReadWritePaths=${INSTALL_DIR} ${DATA_DIR}
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 RestrictNamespaces=yes
 ProtectHome=read-only
@@ -316,7 +362,7 @@ AmbientCapabilities=cap_chown cap_kill cap_net_admin cap_net_bind_service cap_ne
 CapabilityBoundingSet=cap_chown cap_kill cap_net_admin cap_net_bind_service cap_net_broadcast cap_net_raw cap_sys_module cap_sys_ptrace cap_dac_override cap_fowner cap_fsetid cap_sys_resource cap_bpf cap_perfmon
 StateDirectory=portmaster
 WorkingDirectory=${DATA_DIR}
-ExecStart=${INSTALL_DIR}/portmaster-core --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log
+ExecStart=${INSTALL_DIR}/portmaster-core --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log
 ExecStopPost=-${INSTALL_DIR}/portmaster-core --recover-iptables
 
 [Install]
@@ -363,7 +409,8 @@ if [[ "${TARGET_CORE}" == "rs" ]]; then
     cat > "${DROPIN_DIR}/50-rust-core.conf" <<EOF
 [Service]
 ExecStart=
-ExecStart=${TARGET_BIN_PATH}
+ExecStart=${TARGET_BIN_PATH} --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log-dir=${DATA_DIR}/log
+ReadWritePaths=${INSTALL_DIR} ${DATA_DIR}
 Environment=MALLOC_ARENA_MAX=2
 ProtectKernelTunables=no
 RestartForceExitStatus=23
@@ -401,22 +448,18 @@ ln -sf "${INSTALL_DIR}/portmaster" "/usr/bin/portmaster" || true
 # Clear WebKit/Tauri HTTP cache so UI reloads fresh assets immediately
 rm -rf /home/*/.cache/io.safing.portmaster /home/*/.cache/portmaster /root/.cache/io.safing.portmaster 2>/dev/null || true
 
-# Update Web UI archive (read directly by pm-core UiArchives) and extracted dirs
-echo "[*] Updating Web UI archive (portmaster.zip)..."
+# Update Web UI archive (read directly by pm-core UiArchives from INSTALL_DIR only)
+echo "[*] Updating Web UI archive (portmaster.zip) in ${INSTALL_DIR}..."
 cp -af "${TMP_DIR}/portmaster.zip" "${INSTALL_DIR}/portmaster.zip"
 chmod 644 "${INSTALL_DIR}/portmaster.zip"
-cp -af "${TMP_DIR}/portmaster.zip" "${DATA_DIR}/portmaster.zip"
-chmod 644 "${DATA_DIR}/portmaster.zip"
 
 if [[ -f "${TMP_DIR}/assets.zip" ]]; then
   echo "[*] Installing UI assets archive (assets.zip)..."
   cp -af "${TMP_DIR}/assets.zip" "${INSTALL_DIR}/assets.zip"
   chmod 644 "${INSTALL_DIR}/assets.zip"
-  cp -af "${TMP_DIR}/assets.zip" "${DATA_DIR}/assets.zip"
-  chmod 644 "${DATA_DIR}/assets.zip"
 fi
 
-if command -v unzip >/dev/null 2>&1; then
+if [[ "${TARGET_CORE}" == "go" ]] && command -v unzip >/dev/null 2>&1; then
   UI_DEST="${DATA_DIR}/ui/modules/portmaster"
   rm -rf "${UI_DEST}"
   mkdir -p "${UI_DEST}"
@@ -442,26 +485,35 @@ if [[ -f "${TMP_DIR}/portmaster-qt-linux-amd64" ]]; then
   fi
 fi
 
-# Unpack Rust WASM UI bundle if present
+# Unpack Rust WASM UI bundle into trusted INSTALL_DIR if present
 if [[ -f "${TMP_DIR}/rust-ui.zip" ]] && command -v unzip >/dev/null 2>&1; then
-  echo "[*] Updating Rust WASM UI..."
-  RUST_UI_DEST="${DATA_DIR}/rust-ui"
+  echo "[*] Updating Rust WASM UI in ${INSTALL_DIR}/rust-ui..."
+  RUST_UI_DEST="${INSTALL_DIR}/rust-ui"
   rm -rf "${RUST_UI_DEST}"
   mkdir -p "${RUST_UI_DEST}"
   if ! unzip -q -o "${TMP_DIR}/rust-ui.zip" -d "${RUST_UI_DEST}"; then
     echo "[!] Warning: failed to unpack rust-ui.zip to ${RUST_UI_DEST}" >&2
   fi
+  chmod -R a+rX "${RUST_UI_DEST}"
 fi
 
-# Unpack Rust Pilot UI bundle if present
+# Unpack Rust Pilot UI bundle into trusted INSTALL_DIR if present
 if [[ -f "${TMP_DIR}/pilot-web.zip" ]] && command -v unzip >/dev/null 2>&1; then
-  echo "[*] Updating Rust Pilot UI..."
-  PILOT_DEST="${DATA_DIR}/pilot-web"
+  echo "[*] Updating Rust Pilot UI in ${INSTALL_DIR}/pilot-web..."
+  PILOT_DEST="${INSTALL_DIR}/pilot-web"
+  rm -rf "${PILOT_DEST}"
   mkdir -p "${PILOT_DEST}"
   if ! unzip -q -o "${TMP_DIR}/pilot-web.zip" -d "${PILOT_DEST}"; then
     echo "[!] Warning: failed to unpack pilot-web.zip to ${PILOT_DEST}" >&2
   fi
+  chmod -R a+rX "${PILOT_DEST}"
 fi
+
+# Clean legacy UI bundles from mutable DATA_DIR and lock directory permissions.
+rm -rf "${DATA_DIR}/portmaster.zip" "${DATA_DIR}/assets.zip" "${DATA_DIR}/rust-ui" "${DATA_DIR}/pilot-web"
+chmod 755 "${INSTALL_DIR}" "${DATA_DIR}"
+mkdir -p "${DATA_DIR}/databases" "${DATA_DIR}/log" "${DATA_DIR}/xray"
+chmod 700 "${DATA_DIR}/databases" "${DATA_DIR}/log" "${DATA_DIR}/xray"
 
 # Sanitize configuration only for the known old default. Do not silently
 # rewrite a custom listen address or turn off the user's internet blocking.

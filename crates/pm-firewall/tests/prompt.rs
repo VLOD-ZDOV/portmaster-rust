@@ -156,6 +156,15 @@ fn endpoint_rules_match_go() {
         endpoint_rule(domain, ip, "nope").unwrap_err(),
         "unknown prompt response: nope"
     );
+    // Reject wildcard, leading-dot, empty, whitespace, or malformed domains.
+    for bad in ["*.com", ".com", "", "evil com", "a..b", "-bad.com", "a/b.com"] {
+        assert!(endpoint_rule(bad, ip, ALLOW_DOMAIN_ALL).is_err(), "{bad}");
+        assert!(endpoint_rule(bad, ip, "allow-domain-distinct").is_err(), "{bad}");
+    }
+    assert_eq!(
+        endpoint_rule("sub.example.com.", ip, ALLOW_DOMAIN_ALL).unwrap(),
+        ("+ .sub.example.com".to_string(), false)
+    );
 }
 
 #[test]

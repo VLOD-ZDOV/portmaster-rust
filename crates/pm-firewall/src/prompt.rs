@@ -348,6 +348,29 @@ impl PromptProfile {
     }
 }
 
+fn validate_prompt_domain(domain: &str) -> Result<&str, String> {
+    let clean = domain.strip_suffix('.').unwrap_or(domain);
+    if clean.is_empty() || clean.len() > 253 {
+        return Err(format!("invalid domain for prompt rule: {domain}"));
+    }
+    if clean.starts_with('.') || clean.ends_with('.') || clean.contains("..") {
+        return Err(format!("invalid domain for prompt rule: {domain}"));
+    }
+    for label in clean.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!("invalid domain for prompt rule: {domain}"));
+        }
+    }
+    Ok(clean)
+}
+
 /// Returns the endpoint rule for a prompt answer and whether it is a service
 /// (inbound) rule.
 ///
@@ -363,10 +386,10 @@ pub fn endpoint_rule(
         .ok_or_else(|| "entity has no IP".to_string())?;
 
     Ok(match action {
-        ALLOW_DOMAIN_ALL => (format!("+ .{domain}"), false),
-        ALLOW_DOMAIN_DISTINCT => (format!("+ {domain}"), false),
-        BLOCK_DOMAIN_ALL => (format!("- .{domain}"), false),
-        BLOCK_DOMAIN_DISTINCT => (format!("- {domain}"), false),
+        ALLOW_DOMAIN_ALL => (format!("+ .{}", validate_prompt_domain(domain)?), false),
+        ALLOW_DOMAIN_DISTINCT => (format!("+ {}", validate_prompt_domain(domain)?), false),
+        BLOCK_DOMAIN_ALL => (format!("- .{}", validate_prompt_domain(domain)?), false),
+        BLOCK_DOMAIN_DISTINCT => (format!("- {}", validate_prompt_domain(domain)?), false),
         ALLOW_IP => (format!("+ {ip}"), false),
         ALLOW_SERVING_IP => (format!("+ {ip}"), true),
         BLOCK_IP => (format!("- {ip}"), false),

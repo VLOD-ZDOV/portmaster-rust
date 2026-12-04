@@ -411,6 +411,22 @@ fn cname_denied_by_endpoint_rule_blocks() {
     assert!(may_block_cnames(&mut guard, &fx.layered));
     assert_eq!(guard.verdict, Verdict::Block);
     assert_eq!(guard.reason.option_key, "filter/includeCNAMEs");
+
+    // Mixed-case CNAME records in DNS responses normalize to lowercase and still block.
+    let q = Query::new("www.example.com.", RecordType::A);
+    let rr = response(
+        "www.example.com.",
+        IpScope::Global,
+        vec![Record::from_rdata(
+            hickory_proto::rr::Name::from_ascii("WWW.Example.COM.").unwrap(),
+            60,
+            hickory_proto::rr::RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                hickory_proto::rr::Name::from_ascii("Tracker.Example.").unwrap(),
+            )),
+        )],
+    );
+    let (_ips, resolved) = pm_firewall::dns_filter::collect_ips_and_cnames(&q, &rr);
+    assert_eq!(resolved.cnames.as_deref(), Some(&["tracker.example.".to_string()][..]));
 }
 
 #[test]

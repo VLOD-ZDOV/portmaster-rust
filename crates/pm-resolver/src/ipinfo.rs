@@ -79,18 +79,28 @@ pub struct ResolvedDomain {
 
 impl ResolvedDomain {
     /// Adds all CNAMEs from the map that are related to the domain, following
-    /// the chain for up to 50 layers.
+    /// the chain for up to 50 layers (case-insensitively, stored lowercase).
     pub fn add_cnames(&mut self, cnames: &HashMap<String, String>) {
-        let mut domain = self.domain.clone();
+        let mut domain = self.domain.to_ascii_lowercase();
+        let origin = domain.clone();
         for _ in 0..50 {
-            let Some(next) = cnames.get(&domain) else {
+            let next = cnames.get(&domain).or_else(|| {
+                cnames
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&domain))
+                    .map(|(_, v)| v)
+            });
+            let Some(next) = next else {
                 break;
             };
-            if *next == self.domain || *next == domain {
+            let next_lower = next.to_ascii_lowercase();
+            if next_lower == origin || next_lower == domain {
                 break;
             }
-            self.cnames.get_or_insert_with(Vec::new).push(next.clone());
-            domain = next.clone();
+            self.cnames
+                .get_or_insert_with(Vec::new)
+                .push(next_lower.clone());
+            domain = next_lower;
         }
     }
 }
@@ -290,5 +300,17 @@ mod tests {
         };
         none.add_cnames(&map);
         assert_eq!(none.cnames, None);
+    }
+
+    #[test]
+    fn cname_chain_normalizes_mixed_case() {
+        let mut map = HashMap::new();
+        map.insert("WWW.Example.COM.".to_string(), "Tracker.Example.COM.".to_string());
+        let mut r = ResolvedDomain {
+            domain: "www.example.com.".into(),
+            ..ResolvedDomain::default()
+        };
+        r.add_cnames(&map);
+        assert_eq!(r.cnames, Some(vec!["tracker.example.com.".into()]));
     }
 }

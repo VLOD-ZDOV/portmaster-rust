@@ -2286,6 +2286,7 @@ dependencies = [
  "h2",
  "hex",
  "http",
+ "nix 0.31.3",
  "pm-api",
  "pm-config",
  "pm-database",

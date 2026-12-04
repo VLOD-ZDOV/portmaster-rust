@@ -24,6 +24,7 @@ pub mod stats;
 pub mod subscription;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -86,8 +87,8 @@ fn xray_binary_options() -> Vec<pm_config::PossibleValue> {
     {
         vec![
             pm_config::PossibleValue {
-                name: "Auto-detect (%ProgramFiles%\\Portmaster, %ProgramData%\\Portmaster\\xray, PATH)".to_string(),
-                description: "Автоматический поиск бинарника xray-rust.exe / xray.exe в каталоге Portmaster, стандартных путях Windows и PATH".to_string(),
+                name: "Auto-detect (%ProgramFiles%\\Portmaster, %ProgramFiles%, PATH)".to_string(),
+                description: "Автоматический поиск бинарника xray-rust.exe / xray.exe в каталоге Portmaster, Program Files и PATH".to_string(),
                 value: Value::String(String::new()),
             },
             pm_config::PossibleValue {
@@ -334,60 +335,170 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
     Ok(())
 }
 
-fn exists_in_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|directory| {
-                if directory.join(name).is_file() {
-                    return true;
-                }
-                #[cfg(windows)]
-                {
-                    if !name.to_lowercase().ends_with(".exe")
-                        && directory.join(format!("{name}.exe")).is_file()
-                    {
-                        return true;
-                    }
-                }
-                false
-            })
-        })
-        .unwrap_or(false)
+/// Returns true if the filename stem is `xray` or `xray-rust`.
+pub fn is_allowed_xray_binary_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        matches!(stem, "xray" | "xray-rust")
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(name, "xray" | "xray-rust")
+    }
 }
 
-/// Resolves the Xray binary path: explicit config, then standard locations, then PATH.
-/// On Windows, checks .exe extensions and standard installation directories.
-/// Returns `None` when nothing is found.
-pub fn xray_binary_path(configured: &str, data_dir: &Path, bin_dir: &Path) -> Option<String> {
-    if !configured.is_empty() {
-        let path = Path::new(configured);
-        if path.is_file() {
-            return Some(configured.to_string());
+/// Resolves a bare executable name in `PATH` to an existing file path.
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&paths) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
         }
         #[cfg(windows)]
         {
-            if !configured.to_lowercase().ends_with(".exe") {
-                let with_exe = format!("{configured}.exe");
-                let path_exe = Path::new(&with_exe);
-                if path_exe.is_file() {
-                    return Some(with_exe);
+            if !name.to_ascii_lowercase().ends_with(".exe") {
+                let candidate_exe = directory.join(format!("{name}.exe"));
+                if candidate_exe.is_file() {
+                    return Some(candidate_exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn trusted_windows_xray_roots(bin_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(c) = std::fs::canonicalize(bin_dir) {
+        roots.push(c);
+    }
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(val) = std::env::var_os(var) {
+            if let Ok(c) = std::fs::canonicalize(PathBuf::from(val)) {
+                if !roots.contains(&c) {
+                    roots.push(c);
+                }
+            }
+        }
+    }
+    if roots.len() <= 1 {
+        if let Ok(c) = std::fs::canonicalize(Path::new(r"C:\Program Files")) {
+            if !roots.contains(&c) {
+                roots.push(c);
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(windows)]
+fn path_starts_with_root_ci(canon: &Path, root: &Path) -> bool {
+    let c = canon.to_string_lossy().to_ascii_lowercase();
+    let r = root
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    c == r || c.starts_with(&format!("{r}\\"))
+}
+
+/// Validates that `path` points to a real `xray`/`xray-rust` binary located in a
+/// trusted directory with safe filesystem permissions/ownership.
+pub fn validate_xray_binary_path(path: &Path, _bin_dir: &Path) -> std::result::Result<PathBuf, String> {
+    if !path.is_file() {
+        return Err(format!("xray binary does not exist: {}", path.display()));
+    }
+    if !is_allowed_xray_binary_name(path) {
+        return Err(format!("untrusted xray binary name: {}", path.display()));
+    }
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("failed to canonicalize xray binary {}: {e}", path.display()))?;
+    if !is_allowed_xray_binary_name(&canon) {
+        return Err(format!(
+            "untrusted xray symlink target: {}",
+            canon.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file_meta = std::fs::metadata(&canon)
+            .map_err(|e| format!("failed to stat {}: {e}", canon.display()))?;
+        if file_meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "refusing group/world-writable xray binary: {}",
+                canon.display()
+            ));
+        }
+        let parent = canon
+            .parent()
+            .ok_or_else(|| format!("xray binary has no parent dir: {}", canon.display()))?;
+        let parent_meta = std::fs::metadata(parent)
+            .map_err(|e| format!("failed to stat parent {}: {e}", parent.display()))?;
+        if parent_meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "refusing xray binary in group/world-writable dir: {}",
+                parent.display()
+            ));
+        }
+        if nix::unistd::geteuid().is_root() && (file_meta.uid() != 0 || parent_meta.uid() != 0) {
+            return Err(format!(
+                "refusing non-root xray binary or parent dir: {}",
+                canon.display()
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let roots = trusted_windows_xray_roots(_bin_dir);
+        if !roots.iter().any(|root| path_starts_with_root_ci(&canon, root)) {
+            return Err(format!(
+                "refusing xray binary outside trusted bin/Program Files directories: {}",
+                canon.display()
+            ));
+        }
+    }
+
+    Ok(canon)
+}
+
+/// Resolves and validates the Xray binary path: explicit config, then `bin_dir` /
+/// system directories, then `PATH`. Never loads binaries from mutable `data_dir`.
+/// Returns `None` when nothing valid is found.
+pub fn xray_binary_path(configured: &str, _data_dir: &Path, bin_dir: &Path) -> Option<String> {
+    let try_validate = |candidate: &Path| -> Option<String> {
+        validate_xray_binary_path(candidate, bin_dir)
+            .ok()
+            .map(|canon| canon.to_string_lossy().into_owned())
+    };
+
+    if !configured.is_empty() {
+        let path = Path::new(configured);
+        if let Some(valid) = try_validate(path) {
+            return Some(valid);
+        }
+        #[cfg(windows)]
+        {
+            if !configured.to_ascii_lowercase().ends_with(".exe") {
+                let with_exe = PathBuf::from(format!("{configured}.exe"));
+                if let Some(valid) = try_validate(&with_exe) {
+                    return Some(valid);
                 }
             }
         }
         if path.is_absolute() || configured.contains('/') || configured.contains('\\') {
             return None;
         }
-        if exists_in_path(configured) {
-            return Some(configured.to_string());
-        }
-        #[cfg(windows)]
-        {
-            if !configured.to_lowercase().ends_with(".exe") {
-                let with_exe = format!("{configured}.exe");
-                if exists_in_path(&with_exe) {
-                    return Some(with_exe);
-                }
-            }
+        if let Some(resolved) = find_in_path(configured) {
+            return try_validate(&resolved);
         }
         return None;
     }
@@ -402,42 +513,21 @@ pub fn xray_binary_path(configured: &str, data_dir: &Path, bin_dir: &Path) -> Op
             bin_dir.join("xray"),
         ];
         for c in &candidates_bin {
-            if c.is_file() {
-                return Some(c.to_string_lossy().into_owned());
+            if let Some(valid) = try_validate(c) {
+                return Some(valid);
             }
         }
 
-        // 2. data_dir/xray (xray-rust.exe, xray.exe, xray-rust, xray)
-        let xray_dir = data_dir.join("xray");
-        let candidates_data = [
-            xray_dir.join(format!("{XRAY_BINARY_NAME}.exe")),
-            xray_dir.join("xray.exe"),
-            xray_dir.join(XRAY_BINARY_NAME),
-            xray_dir.join("xray"),
-        ];
-        for c in &candidates_data {
-            if c.is_file() {
-                return Some(c.to_string_lossy().into_owned());
-            }
-        }
-
-        // 3. %ProgramFiles%\Portmaster\xray-rust.exe and xray.exe
+        // 2. %ProgramFiles%\Portmaster\xray-rust.exe and xray.exe
         //    %ProgramFiles%\v2rayN\bin\xray\xray.exe
         //    %ProgramFiles%\Xray\xray.exe
         let mut program_files_dirs = Vec::new();
-        if let Some(pf) = std::env::var_os("ProgramFiles") {
-            program_files_dirs.push(PathBuf::from(pf));
-        }
-        if let Some(pf) = std::env::var_os("ProgramW6432") {
-            let p = PathBuf::from(pf);
-            if !program_files_dirs.contains(&p) {
-                program_files_dirs.push(p);
-            }
-        }
-        if let Some(pf) = std::env::var_os("ProgramFiles(x86)") {
-            let p = PathBuf::from(pf);
-            if !program_files_dirs.contains(&p) {
-                program_files_dirs.push(p);
+        for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Some(pf) = std::env::var_os(var) {
+                let p = PathBuf::from(pf);
+                if !program_files_dirs.contains(&p) {
+                    program_files_dirs.push(p);
+                }
             }
         }
         if program_files_dirs.is_empty() {
@@ -452,67 +542,28 @@ pub fn xray_binary_path(configured: &str, data_dir: &Path, bin_dir: &Path) -> Op
                 pf.join("Xray").join("xray.exe"),
             ];
             for c in &candidates {
-                if c.is_file() {
-                    return Some(c.to_string_lossy().into_owned());
+                if let Some(valid) = try_validate(c) {
+                    return Some(valid);
                 }
             }
         }
 
-        // 4. %ProgramData%\Portmaster\xray\xray-rust.exe and xray.exe
-        let mut program_data_dirs = Vec::new();
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            program_data_dirs.push(PathBuf::from(pd));
-        }
-        if program_data_dirs.is_empty() {
-            program_data_dirs.push(PathBuf::from(r"C:\ProgramData"));
-        }
-
-        for pd in &program_data_dirs {
-            let candidates = [
-                pd.join("Portmaster").join("xray").join(format!("{XRAY_BINARY_NAME}.exe")),
-                pd.join("Portmaster").join("xray").join("xray.exe"),
-                pd.join("Portmaster").join(format!("{XRAY_BINARY_NAME}.exe")),
-                pd.join("Portmaster").join("xray.exe"),
-            ];
-            for c in &candidates {
-                if c.is_file() {
-                    return Some(c.to_string_lossy().into_owned());
+        // 3. PATH check (must resolve to bin_dir or Program Files)
+        for name in [XRAY_BINARY_NAME, "xray"] {
+            if let Some(resolved) = find_in_path(name) {
+                if let Some(valid) = try_validate(&resolved) {
+                    return Some(valid);
                 }
-            }
-        }
-
-        // 5. PATH check with .exe
-        let exe_names = [
-            format!("{XRAY_BINARY_NAME}.exe"),
-            "xray.exe".to_string(),
-            XRAY_BINARY_NAME.to_string(),
-            "xray".to_string(),
-        ];
-        for name in &exe_names {
-            if exists_in_path(name) {
-                return Some(name.clone());
             }
         }
     }
 
     #[cfg(not(windows))]
     {
-        let xray_dir = data_dir.join("xray");
-        let candidate_in_xray = xray_dir.join(XRAY_BINARY_NAME);
-        if candidate_in_xray.is_file() {
-            return Some(candidate_in_xray.to_string_lossy().into_owned());
-        }
-        let candidate_xray_in_xray = xray_dir.join("xray");
-        if candidate_xray_in_xray.is_file() {
-            return Some(candidate_xray_in_xray.to_string_lossy().into_owned());
-        }
-        let candidate = bin_dir.join(XRAY_BINARY_NAME);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-        let candidate_xray = bin_dir.join("xray");
-        if candidate_xray.is_file() {
-            return Some(candidate_xray.to_string_lossy().into_owned());
+        for c in [bin_dir.join(XRAY_BINARY_NAME), bin_dir.join("xray")] {
+            if let Some(valid) = try_validate(&c) {
+                return Some(valid);
+            }
         }
         const KNOWN_PATHS: &[&str] = &[
             "/opt/v2rayn-bin/bin/xray/xray",
@@ -523,15 +574,16 @@ pub fn xray_binary_path(configured: &str, data_dir: &Path, bin_dir: &Path) -> Op
             "/usr/local/bin/xray-rust",
         ];
         for &known in KNOWN_PATHS {
-            if Path::new(known).is_file() {
-                return Some(known.to_string());
+            if let Some(valid) = try_validate(Path::new(known)) {
+                return Some(valid);
             }
         }
-        if exists_in_path("xray") {
-            return Some("xray".to_string());
-        }
-        if exists_in_path(XRAY_BINARY_NAME) {
-            return Some(XRAY_BINARY_NAME.to_string());
+        for name in ["xray", XRAY_BINARY_NAME] {
+            if let Some(resolved) = find_in_path(name) {
+                if let Some(valid) = try_validate(&resolved) {
+                    return Some(valid);
+                }
+            }
         }
     }
 
@@ -624,7 +676,7 @@ fn select_xray_asset_for(
 /// Runs `<binary> version` with a three-second budget and extracts the first
 /// dotted numeric version from its output. Used as a fallback when no install
 /// stamp exists (manual or legacy installs).
-fn installed_binary_version(binary: &str) -> Option<String> {
+fn installed_binary_version(binary: &str, bin_dir: &Path) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -632,7 +684,15 @@ fn installed_binary_version(binary: &str) -> Option<String> {
     if binary.is_empty() {
         return None;
     }
-    let mut child = Command::new(binary)
+    let resolved = if Path::new(binary).is_file() {
+        PathBuf::from(binary)
+    } else if !binary.contains('/') && !binary.contains('\\') {
+        find_in_path(binary)?
+    } else {
+        return None;
+    };
+    let validated = validate_xray_binary_path(&resolved, bin_dir).ok()?;
+    let mut child = Command::new(&validated)
         .arg("version")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -721,6 +781,25 @@ impl Xray {
         data_dir: PathBuf,
         bin_dir: PathBuf,
     ) -> Arc<Xray> {
+        Self::new_with_pid(
+            config,
+            databases,
+            geoip,
+            data_dir,
+            bin_dir,
+            Arc::new(AtomicU32::new(0)),
+        )
+    }
+
+    /// Creates the Xray service sharing a caller-owned `active_pid` atomic slot.
+    pub fn new_with_pid(
+        config: &Arc<Config>,
+        databases: &Arc<Databases>,
+        geoip: Arc<GeoIp>,
+        data_dir: PathBuf,
+        bin_dir: PathBuf,
+        active_pid: Arc<AtomicU32>,
+    ) -> Arc<Xray> {
         let configured_binary = {
             let b = config.get_as_string(CFG_XRAY_BINARY_NAMESPACED, "")();
             if b.is_empty() {
@@ -743,13 +822,24 @@ impl Xray {
             config: Arc::clone(config),
             store: SubscriptionStore::new(databases)
                 .expect("register xray database"),
-            manager: XrayManager::system_with_stats_port(binary, data_dir.clone(), stats_port),
+            manager: XrayManager::system_in_bin_dir(
+                binary,
+                data_dir.clone(),
+                bin_dir.clone(),
+                stats_port,
+                active_pid,
+            ),
             geoip,
             stats,
             data_dir,
             bin_dir,
             update_cache: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Shared lock-free atomic holding the active Xray child PID (`0` when stopped).
+    pub fn active_pid_atomic(&self) -> Arc<AtomicU32> {
+        self.manager.active_pid_atomic()
     }
 
     /// Creates a service with an injectable process adapter, for tests.
@@ -973,7 +1063,16 @@ impl Xray {
             payload
         };
 
-        // Determine destination: consolidate everything into data_dir/xray
+        // Install the Xray binary into trusted `bin_dir` and keep mutable geodata/configs in `data_dir/xray`.
+        std::fs::create_dir_all(&self.bin_dir).map_err(|e| {
+            Error::Process(format!("failed to create bin dir {}: {e}", self.bin_dir.display()))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.bin_dir, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| Error::Process(format!("failed to secure bin dir: {e}")))?;
+        }
         let xray_dir = self.data_dir.join("xray");
         std::fs::create_dir_all(&xray_dir)
             .map_err(|e| Error::Process(format!("failed to create dir {}: {e}", xray_dir.display())))?;
@@ -984,8 +1083,8 @@ impl Xray {
                 .map_err(|e| Error::Process(format!("failed to secure xray dir: {e}")))?;
         }
 
-        let final_path = xray_dir.join(target_binary_name);
-        let tmp_path = xray_dir.join(format!("{target_binary_name}.tmp"));
+        let final_path = self.bin_dir.join(target_binary_name);
+        let tmp_path = self.bin_dir.join(format!("{target_binary_name}.tmp"));
         std::fs::write(&tmp_path, &binary_data)
             .map_err(|e| Error::Process(format!("failed to write binary {}: {e}", tmp_path.display())))?;
         #[cfg(unix)]
@@ -1014,6 +1113,11 @@ impl Xray {
                     final_path.display()
                 )));
             }
+        }
+        // Clean legacy binary from mutable data_dir/xray if an older version placed it there.
+        let legacy_binary = xray_dir.join(target_binary_name);
+        if legacy_binary.exists() {
+            let _ = std::fs::remove_file(&legacy_binary);
         }
 
         if let Some(geoip) = geoip_bytes {
@@ -1327,7 +1431,7 @@ impl Xray {
                                     // No matching install stamp (manual install or repo changed):
                                     // fall back to comparing `<binary> version` against the release tag.
                                     let local_version =
-                                        installed_binary_version(&self.manager.binary());
+                                        installed_binary_version(&self.manager.binary(), &self.bin_dir);
                                     let repo_changed = stamp.as_ref().is_some_and(|s| {
                                         s.get("repo")
                                             .and_then(|v| v.as_str())
@@ -2216,35 +2320,85 @@ mod tests {
 
     #[test]
     fn resolves_explicit_and_missing_binary() {
-        let temp = std::env::temp_dir();
-        assert!(xray_binary_path("/non/existent/path/xray", &temp, &temp).is_none());
+        let temp = std::env::temp_dir().join(format!("xray-explicit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let safe_dir = temp.join("bin");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(xray_binary_path("/non/existent/path/xray", &temp, &safe_dir).is_none());
 
-        let dummy_exe = temp.join(format!("dummy-test-{}.exe", std::process::id()));
-        std::fs::write(&dummy_exe, b"").unwrap();
-        let path_str = dummy_exe.to_string_lossy().into_owned();
+        let target_name = if cfg!(windows) { "xray-rust.exe" } else { "xray-rust" };
+        let valid_bin = safe_dir.join(target_name);
+        std::fs::write(&valid_bin, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&valid_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_str = valid_bin.to_string_lossy().into_owned();
+        let resolved = xray_binary_path(&path_str, &temp, &safe_dir).unwrap();
         assert_eq!(
-            xray_binary_path(&path_str, &temp, &temp),
-            Some(path_str.clone())
+            Path::new(&resolved),
+            std::fs::canonicalize(&valid_bin).unwrap().as_path()
         );
-        let _ = std::fs::remove_file(&dummy_exe);
+
+        // Arbitrary binary names must be rejected even if they exist.
+        let evil_bin = safe_dir.join(if cfg!(windows) { "evil.exe" } else { "sh" });
+        std::fs::write(&evil_bin, b"").unwrap();
+        assert!(xray_binary_path(&evil_bin.to_string_lossy(), &temp, &safe_dir).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // World-writable binary must be rejected.
+            std::fs::set_permissions(&valid_bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(xray_binary_path(&path_str, &temp, &safe_dir).is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]
     fn resolves_binary_in_data_or_bin_dir() {
         let temp = std::env::temp_dir().join(format!("xray-find-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
         let bin_dir = temp.join("bin");
         let data_dir = temp.join("data");
         let xray_data = data_dir.join("xray");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&xray_data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let target_name = if cfg!(windows) { "xray-rust.exe" } else { "xray-rust" };
-        let dummy = xray_data.join(target_name);
-        std::fs::write(&dummy, b"").unwrap();
+        // Binary placed in mutable data_dir/xray must NEVER be selected.
+        std::fs::write(xray_data.join(target_name), b"").unwrap();
+        let data_canon = std::fs::canonicalize(&data_dir).unwrap();
+        if let Some(found) = xray_binary_path("", &data_dir, &bin_dir) {
+            assert!(
+                !Path::new(&found).starts_with(&data_canon),
+                "unexpectedly resolved binary from mutable data_dir: {found}"
+            );
+        }
 
-        let found = xray_binary_path("", &data_dir, &bin_dir);
-        assert!(found.is_some());
-        assert!(found.unwrap().ends_with(target_name));
+        // Binary placed in trusted bin_dir resolves cleanly.
+        let trusted = bin_dir.join(target_name);
+        std::fs::write(&trusted, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = xray_binary_path("", &data_dir, &bin_dir).unwrap();
+        assert!(Path::new(&found).starts_with(std::fs::canonicalize(&bin_dir).unwrap()));
+        assert!(found.ends_with(target_name));
 
         let _ = std::fs::remove_dir_all(&temp);
     }

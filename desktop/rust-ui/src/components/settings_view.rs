@@ -241,29 +241,58 @@ pub fn SettingsView() -> impl IntoView {
                                             </div>
                                             <div class="text-[10px] text-[#888888]">{f.kind}</div>
                                             <div class="flex items-center gap-1.5 pt-1">
-                                                <button
-                                                    disabled=f.active || !f.installed
-                                                    on:click=move |_| sf2.switch_ui_flavor(fid.clone())
-                                                    class=if f.active {
-                                                        "btn-pm !bg-[#143d24] text-[#1de966] text-[10px] cursor-default"
-                                                    } else if !f.installed {
-                                                        "btn-pm !bg-[#222222] text-[#666666] text-[10px] cursor-not-allowed"
-                                                    } else {
-                                                        "btn-pm !bg-[#4e97fa] text-white text-[10px]"
-                                                    }
-                                                >
-                                                    {if f.active {
-                                                        t(l, "set.active")
-                                                    } else if f.installed {
-                                                        t(l, "set.activate")
-                                                    } else {
-                                                        t(l, "set.not_installed")
-                                                    }}
-                                                </button>
+                                                {if !f.installed && f.id != "qt" {
+                                                    let sf_dl = sf2.clone();
+                                                    let fid_dl = fid.clone();
+                                                    view! {
+                                                        <button
+                                                            on:click=move |_| sf_dl.install_ui_flavor(fid_dl.clone())
+                                                            class="btn-pm !bg-[#4e97fa] text-white text-[10px]"
+                                                        >
+                                                            {t(l, "set.download")}
+                                                        </button>
+                                                    }.into_any()
+                                                } else {
+                                                    let sf_sw = sf2.clone();
+                                                    let fid_sw = fid.clone();
+                                                    view! {
+                                                        <button
+                                                            disabled=f.active || !f.installed
+                                                            on:click=move |_| sf_sw.switch_ui_flavor(fid_sw.clone())
+                                                            class=if f.active {
+                                                                "btn-pm !bg-[#143d24] text-[#1de966] text-[10px] cursor-default"
+                                                            } else if !f.installed {
+                                                                "btn-pm !bg-[#222222] text-[#666666] text-[10px] cursor-not-allowed"
+                                                            } else {
+                                                                "btn-pm !bg-[#4e97fa] text-white text-[10px]"
+                                                            }
+                                                        >
+                                                            {if f.active {
+                                                                t(l, "set.active")
+                                                            } else if f.installed {
+                                                                t(l, "set.activate")
+                                                            } else {
+                                                                t(l, "set.not_installed")
+                                                            }}
+                                                        </button>
+                                                    }.into_any()
+                                                }}
                                                 {f.url.filter(|_| f.installed).map(|u| view! {
                                                     <a href=u class="btn-pm !bg-[#222222] text-[#ababab] hover:text-white text-[10px]">
                                                         "Open"
                                                     </a>
+                                                })}
+                                                {(f.installed && f.id != "qt" && !f.active).then(|| {
+                                                    let sf_rm = sf2.clone();
+                                                    let fid_rm = fid.clone();
+                                                    view! {
+                                                        <button
+                                                            on:click=move |_| sf_rm.uninstall_ui_flavor(fid_rm.clone())
+                                                            class="btn-pm !bg-[#2e1818] text-[#ff8f8f] text-[10px]"
+                                                        >
+                                                            {t(l, "set.remove")}
+                                                        </button>
+                                                    }
                                                 })}
                                             </div>
                                         </div>

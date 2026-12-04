@@ -7,7 +7,8 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use crate::config::{write_config_full, InboundProtocol};
@@ -27,8 +28,16 @@ pub trait ProcessAdapter: Send + Sync {
     fn spawn(&self, binary: &str, config: &Path) -> std::result::Result<Box<dyn ChildHandle>, String>;
 }
 
-/// Adapter that actually starts the Xray binary.
-pub struct SystemProcessAdapter;
+/// Adapter that actually starts the Xray binary after validating its path and permissions.
+pub struct SystemProcessAdapter {
+    bin_dir: PathBuf,
+}
+
+impl SystemProcessAdapter {
+    pub fn new(bin_dir: PathBuf) -> Self {
+        Self { bin_dir }
+    }
+}
 
 struct SystemChild {
     child: Child,
@@ -73,18 +82,27 @@ impl ChildHandle for SystemChild {
 impl ProcessAdapter for SystemProcessAdapter {
     fn spawn(&self, binary: &str, config: &Path) -> std::result::Result<Box<dyn ChildHandle>, String> {
         let asset_dir = config.parent().unwrap_or_else(|| Path::new("."));
-        #[allow(unused_mut)]
-        let mut cmd_binary = binary.to_string();
+        let mut candidate = PathBuf::from(binary);
         #[cfg(windows)]
         {
-            if !cmd_binary.to_lowercase().ends_with(".exe") && !Path::new(&cmd_binary).is_file() {
-                let with_exe = format!("{cmd_binary}.exe");
-                if Path::new(&with_exe).is_file() {
-                    cmd_binary = with_exe;
+            if !candidate.is_file() && !binary.to_ascii_lowercase().ends_with(".exe") {
+                let with_exe = PathBuf::from(format!("{binary}.exe"));
+                if with_exe.is_file() {
+                    candidate = with_exe;
                 }
             }
         }
-        let mut child = Command::new(&cmd_binary)
+        if !candidate.is_file()
+            && !binary.contains('/')
+            && !binary.contains('\\')
+        {
+            if let Some(resolved) = crate::find_in_path(binary) {
+                candidate = resolved;
+            }
+        }
+        let validated = crate::validate_xray_binary_path(&candidate, &self.bin_dir)?;
+        let cmd_binary = validated.to_string_lossy().into_owned();
+        let mut child = Command::new(&validated)
             .arg("run")
             .arg("-config")
             .arg(config)
@@ -115,6 +133,7 @@ impl ProcessAdapter for SystemProcessAdapter {
 /// Kills the child if the manager is dropped without an explicit disconnect.
 struct ChildGuard {
     child: Option<Box<dyn ChildHandle>>,
+    active_pid: Arc<AtomicU32>,
 }
 
 impl Drop for ChildGuard {
@@ -123,6 +142,7 @@ impl Drop for ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.active_pid.store(0, Ordering::Release);
     }
 }
 
@@ -130,6 +150,7 @@ struct ManagerState {
     state: ProcessState,
     node: Option<XrayNode>,
     child: Option<ChildGuard>,
+    active_pid: Arc<AtomicU32>,
     error: Option<String>,
     inbound_port: u16,
     inbound: InboundProtocol,
@@ -148,6 +169,7 @@ impl ManagerState {
                 let _ = child.wait();
             }
         }
+        self.active_pid.store(0, Ordering::Release);
     }
 }
 
@@ -157,6 +179,7 @@ pub struct XrayManager {
     data_dir: PathBuf,
     /// Port of the gRPC API inbound added to generated configs; 0 disables it.
     stats_port: u16,
+    active_pid: Arc<AtomicU32>,
     inner: Mutex<ManagerState>,
     /// Serializes process replacement; connect fields and the child must not
     /// be written by two callers at once.
@@ -175,14 +198,32 @@ impl XrayManager {
         adapter: Box<dyn ProcessAdapter>,
         stats_port: u16,
     ) -> XrayManager {
+        Self::with_stats_port_and_pid(
+            binary,
+            data_dir,
+            adapter,
+            stats_port,
+            Arc::new(AtomicU32::new(0)),
+        )
+    }
+
+    pub fn with_stats_port_and_pid(
+        binary: String,
+        data_dir: PathBuf,
+        adapter: Box<dyn ProcessAdapter>,
+        stats_port: u16,
+        active_pid: Arc<AtomicU32>,
+    ) -> XrayManager {
         XrayManager {
             binary: RwLock::new(binary),
             data_dir,
             stats_port,
+            active_pid: Arc::clone(&active_pid),
             inner: Mutex::new(ManagerState {
                 state: ProcessState::Stopped,
                 node: None,
                 child: None,
+                active_pid,
                 error: None,
                 inbound_port: 1080,
                 inbound: InboundProtocol::Socks,
@@ -207,7 +248,35 @@ impl XrayManager {
         data_dir: PathBuf,
         stats_port: u16,
     ) -> XrayManager {
-        Self::with_stats_port(binary, data_dir, Box::new(SystemProcessAdapter), stats_port)
+        let bin_dir = data_dir.join("bin");
+        Self::system_in_bin_dir(
+            binary,
+            data_dir,
+            bin_dir,
+            stats_port,
+            Arc::new(AtomicU32::new(0)),
+        )
+    }
+
+    pub fn system_in_bin_dir(
+        binary: String,
+        data_dir: PathBuf,
+        bin_dir: PathBuf,
+        stats_port: u16,
+        active_pid: Arc<AtomicU32>,
+    ) -> XrayManager {
+        Self::with_stats_port_and_pid(
+            binary,
+            data_dir,
+            Box::new(SystemProcessAdapter::new(bin_dir)),
+            stats_port,
+            active_pid,
+        )
+    }
+
+    /// Shared lock-free atomic holding the active Xray child PID (`0` when stopped).
+    pub fn active_pid_atomic(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.active_pid)
     }
 
     pub fn binary(&self) -> String {
@@ -269,9 +338,13 @@ impl XrayManager {
 
         match self.adapter.spawn(&binary_path, &config) {
             Ok(mut child) => {
+                // Record the child PID immediately before any startup wait so the
+                // firewall never misclassifies its initial handshake connections.
+                self.active_pid.store(child.id(), Ordering::Release);
                 // If child process exits immediately (e.g. invalid config or port conflict), catch it early without holding the lock
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 if let Ok(Some(exit_status)) = child.try_wait() {
+                    self.active_pid.store(0, Ordering::Release);
                     let err = format!("xray process exited immediately with status {exit_status}");
                     tracing::error!(%err, "xray: startup failed");
                     let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -281,7 +354,10 @@ impl XrayManager {
                 }
                 tracing::info!(pid = child.id(), config = %config.display(), "xray: process started");
                 let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-                state.child = Some(ChildGuard { child: Some(child) });
+                state.child = Some(ChildGuard {
+                    child: Some(child),
+                    active_pid: Arc::clone(&self.active_pid),
+                });
                 state.state = ProcessState::Running;
                 state.inbound_address = Some(format!("127.0.0.1:{inbound_port}"));
                 Ok(())
@@ -347,6 +423,7 @@ impl XrayManager {
                 }
             }
             if let Some(error) = exited {
+                self.active_pid.store(0, Ordering::Release);
                 state.state = ProcessState::Failed;
                 state.error = Some(error);
                 state.child = None;

@@ -175,6 +175,16 @@ fn run_powershell(script: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Formats the `Get-DnsClient` PowerShell command only when `interface_index`
+/// parses strictly as an unsigned integer (preventing shell/command injection).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dns_client_script(interface_index: &str) -> Option<String> {
+    let idx: u32 = interface_index.trim().parse().ok()?;
+    Some(format!(
+        "Get-DnsClient -InterfaceIndex {idx} | ConvertTo-Json -Depth 1"
+    ))
+}
+
 /// Queries and parses the current default interface.
 #[cfg(windows)]
 fn default_interface() -> Result<DefaultNetInterface, String> {
@@ -183,15 +193,13 @@ fn default_interface() -> Result<DefaultNetInterface, String> {
 
     let output = run_powershell(INTERFACE_SCRIPT)?;
     let mut default_if = parse_interface_list(&output);
-    if default_if.interface_index.is_empty() {
-        tracing::warn!("netenv: could not get dns server config: default interface index is missing");
+    let Some(script) = dns_client_script(&default_if.interface_index) else {
+        tracing::warn!(
+            index = %default_if.interface_index,
+            "netenv: invalid or missing default interface index"
+        );
         return Ok(default_if);
-    }
-
-    let script = format!(
-        "Get-DnsClient -InterfaceIndex {} | ConvertTo-Json -Depth 1",
-        default_if.interface_index
-    );
+    };
     match run_powershell(&script) {
         Ok(json) => default_if.dns_config = Some(parse_dns_config(&json)),
         Err(error) => tracing::warn!("netenv: failed to get dns server config: {error}"),
@@ -269,5 +277,21 @@ DNSServer          : 192.168.1.1\r
         assert_eq!(gateways[0].interface, "12");
         assert_eq!(gateways[0].mask, "0.0.0.0/0");
         assert_eq!(gateways[1].mask, "::/0");
+    }
+
+    #[test]
+    fn validates_numeric_interface_index_for_powershell() {
+        assert_eq!(
+            dns_client_script("12").as_deref(),
+            Some("Get-DnsClient -InterfaceIndex 12 | ConvertTo-Json -Depth 1")
+        );
+        assert_eq!(
+            dns_client_script(" 7 ").as_deref(),
+            Some("Get-DnsClient -InterfaceIndex 7 | ConvertTo-Json -Depth 1")
+        );
+        assert_eq!(dns_client_script(""), None);
+        assert_eq!(dns_client_script("-1"), None);
+        assert_eq!(dns_client_script("1; calc.exe"), None);
+        assert_eq!(dns_client_script("abc"), None);
     }
 }

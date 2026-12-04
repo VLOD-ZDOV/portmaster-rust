@@ -229,4 +229,38 @@ export class SettingsComponent implements OnInit, OnDestroy {
       window.location.href = flavor.url;
     }
   }
+
+  installUiFlavor(flavorId: string): void {
+    this.uiBusy = true;
+    const sub = this.http
+      .post<UiFlavorsReport>(`${this.httpAPI}/v1/ui/install`, { flavor: flavorId })
+      .subscribe({
+        next: report => {
+          this.uiReport = report;
+          this.uiBusy = false;
+        },
+        error: err => {
+          this.uiBusy = false;
+          this.actionIndicator.error('Failed to download UI flavor', err);
+        },
+      });
+    this.subscription.add(sub);
+  }
+
+  uninstallUiFlavor(flavorId: string): void {
+    this.uiBusy = true;
+    const sub = this.http
+      .post<UiFlavorsReport>(`${this.httpAPI}/v1/ui/uninstall`, { flavor: flavorId })
+      .subscribe({
+        next: report => {
+          this.uiReport = report;
+          this.uiBusy = false;
+        },
+        error: err => {
+          this.uiBusy = false;
+          this.actionIndicator.error('Failed to uninstall UI flavor', err);
+        },
+      });
+    this.subscription.add(sub);
+  }
 }

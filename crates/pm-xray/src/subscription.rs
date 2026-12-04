@@ -13,6 +13,7 @@ use pm_database::{DatabaseInfo, Databases, Interface, Key, Meta, Options, Query,
 use pm_geoip::GeoIp;
 use sha2::{Digest, Sha256};
 
+use crate::config::is_safe_node_id;
 use crate::model::{AddSubscriptionRequest, Subscription, UpdateSubscriptionRequest, XrayNode};
 use crate::parser::{node_id, parse_profile, percent_decode};
 use crate::{Error, Result};
@@ -1017,6 +1018,9 @@ impl SubscriptionStore {
 
     /// Saves or updates a single node in persistent storage without altering siblings.
     pub fn save_node(&self, node: &XrayNode) -> Result<()> {
+        if !is_safe_node_id(&node.id) {
+            return Err(Error::Config(format!("invalid node id: {}", node.id)));
+        }
         let key = Key::new(XRAY_DB, &node_key(&node.subscription_id, &node.id));
         let record = Record::from_typed(key, Meta::default(), node)?;
         Ok(self.db.put(record)?)
@@ -1054,6 +1058,9 @@ impl SubscriptionStore {
             .map(|record| record.key.key)
             .collect();
         for node in nodes {
+            if !is_safe_node_id(&node.id) {
+                return Err(Error::Config(format!("invalid node id: {}", node.id)));
+            }
             let mut node = node.clone();
             if node.routing_rules.is_empty() && node.rule_preset.is_empty() {
                 if let Some((rules, preset)) = existing_rules.get(&node.id) {

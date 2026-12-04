@@ -1051,4 +1051,6 @@ export const ru: Record<string, string> = {
   "ui.switcher.active": "Активен",
   "ui.switcher.openWeb": "Открыть здесь",
   "ui.switcher.notInstalled": "Не установлен",
+  "ui.switcher.download": "Скачать",
+  "ui.switcher.remove": "Удалить",
 };

@@ -339,9 +339,9 @@ fn svcb_hints(svcb: &SVCB, ips: &mut Vec<IpAddr>) {
 
 fn svcb_target(rr: &Record, svcb: &SVCB, cnames: &mut HashMap<String, String>) {
     // Ignore "" and ".".
-    let target = format_name(&svcb.target_name);
+    let target = format_name(&svcb.target_name).to_ascii_lowercase();
     if target.len() >= 2 {
-        cnames.insert(format_name(&rr.name), target);
+        cnames.insert(format_name(&rr.name).to_ascii_lowercase(), target);
     }
 }
 
@@ -354,7 +354,10 @@ pub fn collect_ips_and_cnames(q: &Query, rr: &RRCache) -> (Vec<IpAddr>, Resolved
     for record in rr.answer.iter().chain(rr.extra.iter()) {
         match &record.data {
             RData::CNAME(target) => {
-                cnames.insert(format_name(&record.name), format_name(&target.0));
+                cnames.insert(
+                    format_name(&record.name).to_ascii_lowercase(),
+                    format_name(&target.0).to_ascii_lowercase(),
+                );
             }
             RData::A(a) => ips.push(IpAddr::V4(a.0)),
             RData::AAAA(aaaa) => ips.push(IpAddr::V6(aaaa.0)),

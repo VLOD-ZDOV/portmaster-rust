@@ -3259,6 +3259,11 @@ void PortmasterBackend::uninstallUiFlavor(const QString& flavorId) {
         if (code == 200) {
             m_uiReportMap = QJsonDocument::fromJson(resp).object().toVariantMap();
             emit toastMessage(QStringLiteral("UI"), m_ru ? (flavorId + QStringLiteral(" удалён.")) : (flavorId + QStringLiteral(" uninstalled.")), false);
+        } else {
+            const QString msg = QString::fromUtf8(resp).trimmed();
+            emit toastMessage(QStringLiteral("UI"),
+                msg.isEmpty() ? (m_ru ? QStringLiteral("Ошибка удаления UI") : QStringLiteral("Failed to uninstall UI")) : msg,
+                true);
         }
         emit uiReportChanged();
     });

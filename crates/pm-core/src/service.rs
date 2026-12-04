@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.44";
+pub const PORTMASTER_VERSION: &str = "2.2.45";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -129,6 +129,21 @@ impl Service {
         let databases_dir = data_dir.join("databases");
         pm_database::ensure_directory(&databases_dir)?;
         pm_database::ensure_directory(&options.log_dir)?;
+        #[cfg(windows)]
+        {
+            let xray_dir = data_dir.join("xray");
+            let _ = pm_database::ensure_directory(&xray_dir);
+            for (dir, admin_only) in [
+                (&data_dir, false),
+                (&databases_dir, true),
+                (&options.log_dir, true),
+                (&xray_dir, true),
+            ] {
+                if let Err(error) = pm_winplatform::acl::lock_directory(dir, admin_only) {
+                    tracing::warn!(%error, path = %dir.display(), "acl: failed to lock Windows directory permissions");
+                }
+            }
+        }
 
         // Databases: the same two the Go core registers.
         let databases = Arc::new(Databases::new(&databases_dir)?);
@@ -573,10 +588,12 @@ impl Service {
         sync.register_api(&api)
             .map_err(|error| anyhow::anyhow!("register sync api: {error}"))?;
         sync.start();
+        let xray_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let profiles = Arc::new(crate::firewall::CoreProfiles::new(
             Arc::clone(&config),
             Arc::clone(&profile_config),
             profile_store,
+            Arc::clone(&xray_pid),
         )
         .map_err(|error| anyhow::anyhow!("load local profiles: {error}"))?);
 
@@ -811,12 +828,13 @@ impl Service {
 
         // Xray: subscriptions, node discovery and the child process.
         // In strictly ordered startup: databases -> config -> notifications -> status -> dns -> api -> firewall -> xray.
-        let xray = pm_xray::Xray::new(
+        let xray = pm_xray::Xray::new_with_pid(
             &config,
             &databases,
             Arc::clone(&geoip),
             data_dir.clone(),
             options.bin_dir.clone(),
+            xray_pid,
         );
         xray.register_api(&api)
             .map_err(|error| anyhow::anyhow!("register xray api: {error}"))?;
@@ -1039,7 +1057,7 @@ impl Service {
             sync,
             metrics,
             xray,
-            os_integration: Mutex::new(crate::win_integration::initialize(&data_dir)),
+            os_integration: Mutex::new(crate::win_integration::initialize(&options.bin_dir)),
             profile_changes: Mutex::new(Some(profile_changes)),
             local_addr,
             listener: Mutex::new(initial_listener),
@@ -2000,13 +2018,14 @@ fn register_options(config: &Config, options: &Options) -> anyhow::Result<()> {
         .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("Development")),
     )?;
 
+    let default_ui_flavor = if cfg!(windows) { "angular" } else { "qt" };
     config.register(
         ConfigOption::new(
             "User Interface",
             CFG_UI_FLAVOR,
             "Select which graphical interface Portmaster uses: angular (Classic Web), rust-wasm (Lightweight Rust WASM), or qt (Native C++/Qt Desktop).",
             pm_config::OPT_TYPE_STRING,
-            Value::String("qt".to_string()),
+            Value::String(default_ui_flavor.to_string()),
         )
         .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(516))

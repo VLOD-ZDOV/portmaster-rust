@@ -1584,6 +1584,46 @@ impl AppState {
         });
     }
 
+    pub fn install_ui_flavor(&self, flavor: String) {
+        let set_ui = self.set_ui_report;
+        let url = format!("{}/api/v1/ui/install", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).json(&serde_json::json!({ "flavor": flavor })) {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        if let Ok(report) = resp.json::<UiFlavorsReport>().await {
+                            set_ui.set(Some(report));
+                            state.notify_local("UI", "UI bundle downloaded.", "info");
+                            return;
+                        }
+                    }
+                }
+            }
+            state.notify_local("UI", "Failed to download UI flavor.", "error");
+        });
+    }
+
+    pub fn uninstall_ui_flavor(&self, flavor: String) {
+        let set_ui = self.set_ui_report;
+        let url = format!("{}/api/v1/ui/uninstall", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).json(&serde_json::json!({ "flavor": flavor })) {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        if let Ok(report) = resp.json::<UiFlavorsReport>().await {
+                            set_ui.set(Some(report));
+                            state.notify_local("UI", "UI bundle removed.", "info");
+                            return;
+                        }
+                    }
+                }
+            }
+            state.notify_local("UI", "Failed to remove UI flavor.", "error");
+        });
+    }
+
     pub fn toggle_keep_api_port(&self, keep_open: bool) {
         let url = format!("{}/api/v1/core/api-port", api_base_url());
         let state = self.clone();

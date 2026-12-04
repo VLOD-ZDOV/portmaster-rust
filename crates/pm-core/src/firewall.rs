@@ -7,7 +7,7 @@
 //! still builds and tests unprivileged.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -45,21 +45,10 @@ use pm_resolver::ResolverService;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// True when the process is Xray itself, so its own proxy connections are not
-/// rerouted again (self-loop prevention).
-fn is_xray_process(process: &Process) -> bool {
-    let base = process
-        .path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default();
-    [process.exec_name.as_str(), process.name.as_str(), base]
-        .iter()
-        .any(|name| {
-            let name = name.strip_suffix(".exe").unwrap_or(*name);
-            name.eq_ignore_ascii_case("xray") || name.eq_ignore_ascii_case("xray-rust")
-        })
-        || process.path.to_ascii_lowercase().contains("xray")
+/// True only when `process.pid` matches the actively tracked Xray child PID.
+fn is_active_xray_pid(pid_slot: &AtomicU32, process: &Process) -> bool {
+    let pid = pid_slot.load(Ordering::Acquire);
+    pid != 0 && process.pid == pid as i32
 }
 
 /// Returns the fixed profile ID for special processes, like Go
@@ -145,6 +134,7 @@ pub struct CoreProfiles {
     profiles: RwLock<Vec<Profile>>,
     layered: RwLock<std::collections::HashMap<String, Arc<LayeredProfile>>>,
     process_cache: RwLock<Option<Arc<ProcessCache>>>,
+    xray_pid: Arc<AtomicU32>,
 }
 
 impl CoreProfiles {
@@ -153,6 +143,7 @@ impl CoreProfiles {
         config: Arc<Config>,
         global: Arc<GlobalProfileConfig>,
         store: ProfileStore,
+        xray_pid: Arc<AtomicU32>,
     ) -> Result<CoreProfiles, String> {
         if let Ok(migrated) = store.migrate_legacy_configs() {
             if migrated > 0 {
@@ -167,7 +158,13 @@ impl CoreProfiles {
             profiles: RwLock::new(profiles),
             layered: RwLock::new(std::collections::HashMap::new()),
             process_cache: RwLock::new(None),
+            xray_pid,
         })
+    }
+
+    /// Exposes the tracked active Xray child PID slot (for tests & firewall checks).
+    pub fn xray_pid_slot(&self) -> &Arc<AtomicU32> {
+        &self.xray_pid
     }
 
     /// Reloads the profiles and drops the layered views.
@@ -476,7 +473,7 @@ impl SplitTunnelProfiles for CoreProfiles {
     }
 
     fn use_split_tun(&self, process: &Process) -> bool {
-        if is_xray_process(process) {
+        if is_active_xray_pid(&self.xray_pid, process) {
             return false;
         }
 
@@ -798,7 +795,7 @@ impl PacketEnv for CoreFirewallEnv {
             );
             return;
         };
-        if is_xray_process(process) {
+        if is_active_xray_pid(self.profiles.xray_pid_slot(), process) {
             return;
         }
 
@@ -959,6 +956,37 @@ impl PacketEnv for CoreFirewallEnv {
     }
 
     fn external_verdict(&self, conn: &pm_network::Connection) -> Option<ExternalVerdict> {
+        // Protect internal Xray SOCKS/HTTP and gRPC stats ports from direct access by
+        // local processes (only the Portmaster core itself may connect upstream).
+        if !conn.inbound && conn.pid != self.own_pid {
+            if let Some(entity) = conn.entity.as_ref() {
+                if entity.ip.is_some_and(|ip| ip.is_loopback()) && entity.port > 0 {
+                    let xray_active = self.profiles.xray_pid_slot().load(Ordering::Acquire) != 0
+                        || (self.config.get_as_bool("spn/enable", false)()
+                            && self.tunnel_adapter.is_ready());
+                    if xray_active {
+                        let inbound_port = self
+                            .config
+                            .get_as_int("xray/inboundPort", 1080)()
+                            .clamp(0, i64::from(u16::MAX)) as u16;
+                        let stats_port = self
+                            .config
+                            .get_as_int("xray/statsPort", 10085)()
+                            .clamp(0, i64::from(u16::MAX)) as u16;
+                        if (inbound_port > 0 && entity.port == inbound_port)
+                            || (stats_port > 0 && entity.port == stats_port)
+                        {
+                            return Some(ExternalVerdict {
+                                verdict: pm_network::Verdict::Block,
+                                reason: "blocked direct access to internal Xray port".into(),
+                                skip_tunnel: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         if !self.verdict_enabled.load(Ordering::SeqCst) {
             return None;
         }
@@ -1224,16 +1252,7 @@ impl Firewall {
             #[cfg(windows)]
             winkext: Mutex::new(None),
             #[cfg(windows)]
-            winkext_path: {
-                // Go loads the driver from the binary updates directory.
-                // Fall back to data_dir for older layouts that keep it there.
-                let from_bin = bin_dir.join("portmaster-kext.sys");
-                if from_bin.exists() {
-                    from_bin
-                } else {
-                    data_dir.join("portmaster-kext.sys")
-                }
-            },
+            winkext_path: bin_dir.join("portmaster-kext.sys"),
             subscription: Mutex::new(Some(
                 databases
                     .interface(pm_database::Options {
@@ -2050,7 +2069,7 @@ impl pm_firewall::packet::QueuedPacket for WinPacket {
 impl Drop for WinPacket {
     fn drop(&mut self) {
         if !self.verdict_set.load(Ordering::Acquire) {
-            let _ = self.set_verdict(pm_interception::Verdict::Accept);
+            let _ = self.set_verdict(pm_interception::Verdict::Block);
         }
     }
 }

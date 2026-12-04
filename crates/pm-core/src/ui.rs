@@ -46,17 +46,16 @@ pub struct UiState {
 #[derive(Clone, Debug)]
 pub struct PilotDir(pub PathBuf);
 
-/// Finds the active Rust WASM asset directory, preferring `<data-dir>/rust-ui`,
-/// `<bin-dir>/rust-ui`, system installs, and repo `desktop/rust-ui/dist`, falling
-/// back to legacy `pilot-web` locations only when `rust-ui` is absent.
-pub fn find_rust_ui_dir(data_dir: &Path, bin_dir: &Path) -> PathBuf {
-    let rust_candidates = [
-        data_dir.join(RUST_UI_ASSET_DIR),
-        bin_dir.join(RUST_UI_ASSET_DIR),
-        PathBuf::from("/usr/lib/portmaster").join(RUST_UI_ASSET_DIR),
-        PathBuf::from("desktop/rust-ui/dist"),
-        PathBuf::from("../desktop/rust-ui/dist"),
-    ];
+/// Finds the active Rust WASM asset directory in the trusted `bin_dir`
+/// (preferring `<bin-dir>/rust-ui`, then system `/usr/lib/portmaster/rust-ui`
+/// on Unix, and legacy `<bin-dir>/pilot-web` only when `rust-ui` is absent).
+pub fn find_rust_ui_dir(_data_dir: &Path, bin_dir: &Path) -> PathBuf {
+    let mut rust_candidates = vec![bin_dir.join(RUST_UI_ASSET_DIR)];
+    #[cfg(not(windows))]
+    {
+        rust_candidates.push(PathBuf::from("/usr/lib/portmaster").join(RUST_UI_ASSET_DIR));
+        rust_candidates.push(PathBuf::from("/opt/safing/portmaster").join(RUST_UI_ASSET_DIR));
+    }
     if let Some(found) = rust_candidates
         .iter()
         .find(|p| p.is_dir() && p.join("index.html").is_file())
@@ -64,13 +63,12 @@ pub fn find_rust_ui_dir(data_dir: &Path, bin_dir: &Path) -> PathBuf {
         return found.clone();
     }
 
-    let pilot_candidates = [
-        data_dir.join(PILOT_ASSET_DIR),
-        bin_dir.join(PILOT_ASSET_DIR),
-        PathBuf::from("/usr/lib/portmaster").join(PILOT_ASSET_DIR),
-        PathBuf::from("pilot/leptos/web"),
-        PathBuf::from("../pilot/leptos/web"),
-    ];
+    let mut pilot_candidates = vec![bin_dir.join(PILOT_ASSET_DIR)];
+    #[cfg(not(windows))]
+    {
+        pilot_candidates.push(PathBuf::from("/usr/lib/portmaster").join(PILOT_ASSET_DIR));
+        pilot_candidates.push(PathBuf::from("/opt/safing/portmaster").join(PILOT_ASSET_DIR));
+    }
     if let Some(found) = pilot_candidates
         .iter()
         .find(|p| p.is_dir() && p.join("index.html").is_file())
@@ -78,12 +76,13 @@ pub fn find_rust_ui_dir(data_dir: &Path, bin_dir: &Path) -> PathBuf {
         return found.clone();
     }
 
-    data_dir.join(RUST_UI_ASSET_DIR)
+    bin_dir.join(RUST_UI_ASSET_DIR)
 }
 
-/// Finds an installed native Qt desktop GUI binary (`portmaster-qt`), if available.
-pub fn find_qt_binary(bin_dir: &Path, data_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![bin_dir.join(QT_BIN_NAME), data_dir.join(QT_BIN_NAME)];
+/// Finds an installed native Qt desktop GUI binary (`portmaster-qt`) in `bin_dir`
+/// or trusted system directories.
+pub fn find_qt_binary(bin_dir: &Path, _data_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![bin_dir.join(QT_BIN_NAME)];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             candidates.push(parent.join(QT_BIN_NAME));
@@ -96,9 +95,6 @@ pub fn find_qt_binary(bin_dir: &Path, data_dir: &Path) -> Option<PathBuf> {
         candidates.push(PathBuf::from("/usr/local/bin/portmaster-qt"));
         candidates.push(PathBuf::from("/usr/bin/portmaster-qt"));
     }
-    candidates.push(PathBuf::from("desktop/qt-ui/build").join(QT_BIN_NAME));
-    candidates.push(PathBuf::from("../desktop/qt-ui/build").join(QT_BIN_NAME));
-    candidates.push(PathBuf::from("/tmp/pm-qt-build").join(QT_BIN_NAME));
 
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -236,7 +232,8 @@ async fn serve_root(Extension(state): Extension<UiState>) -> AxumResponse {
         std::env::var("PORTMASTER_UI_TYPE").as_deref(),
         Ok("rust") | Ok("rust-wasm")
     );
-    let cfg_flavor = state.config.get_as_string(CFG_UI_FLAVOR, "qt")();
+    let default_flavor = if cfg!(windows) { "angular" } else { "qt" };
+    let cfg_flavor = state.config.get_as_string(CFG_UI_FLAVOR, default_flavor)();
     if env_rust || cfg_flavor == "rust-wasm" {
         let dir = find_rust_ui_dir(&state.data_dir, &state.bin_dir);
         if dir.is_dir() && dir.join("index.html").is_file() {
@@ -492,6 +489,7 @@ pub fn bind_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::n
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
     socket.set_nonblocking(true)?;
+    #[cfg(not(windows))]
     let _ = socket.set_reuse_address(true);
     #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
     let _ = socket.set_reuse_port(true);

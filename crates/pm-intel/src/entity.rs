@@ -426,9 +426,9 @@ impl Entity {
         }
         self.domain_list_attempted = true;
 
-        let mut domains_to_inspect = vec![domain];
+        let mut domains_to_inspect = vec![domain.to_ascii_lowercase()];
         if self.check_cnames && !self.cname.is_empty() {
-            domains_to_inspect.extend(self.cname.iter().cloned());
+            domains_to_inspect.extend(self.cname.iter().map(|c| c.to_ascii_lowercase()));
         }
 
         let mut domains = Vec::new();

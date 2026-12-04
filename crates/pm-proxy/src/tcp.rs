@@ -51,6 +51,7 @@ impl TcpProxy {
         };
         let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
         socket.set_nonblocking(true)?;
+        #[cfg(not(windows))]
         let _ = socket.set_reuse_address(true);
         #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
         let _ = socket.set_reuse_port(true);

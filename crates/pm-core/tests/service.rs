@@ -1012,12 +1012,21 @@ async fn unix_request(path: &std::path::Path, method: &str, uri: &str, body: &st
 #[tokio::test]
 async fn ui_flavors_dynamic_port_and_unix_socket() {
     let data_dir = temp_dir("ui-flavors-port");
-    // Provision minimal rust-ui dist bundle inside data_dir to verify dynamic routing.
-    let rust_dir = data_dir.join("rust-ui");
+    let options = test_options(&data_dir);
+    // Provision minimal rust-ui dist bundle and Angular zip inside trusted bin_dir.
+    let rust_dir = options.bin_dir.join("rust-ui");
     std::fs::create_dir_all(&rust_dir).unwrap();
     std::fs::write(rust_dir.join("index.html"), "<html>rust-wasm-ui</html>").unwrap();
+    {
+        use std::io::Write;
+        let zip_file = std::fs::File::create(options.bin_dir.join("portmaster.zip")).unwrap();
+        let mut writer = zip::ZipWriter::new(zip_file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("index.html", opts).unwrap();
+        writer.write_all(b"<html>angular-ui</html>").unwrap();
+        writer.finish().unwrap();
+    }
 
-    let options = test_options(&data_dir);
     let service = Arc::new(Service::start(&options).await.unwrap());
     let address = service.local_addr();
     #[cfg(unix)]
@@ -1065,6 +1074,22 @@ async fn ui_flavors_dynamic_port_and_unix_socket() {
     let bad_resp = http_post(address, "/api/v1/ui/flavor", r#"{"flavor":"invalid"}"#).await;
     assert!(bad_resp.starts_with("HTTP/1.1 400"), "{bad_resp}");
 
+    // 2b. Switching to angular serves portmaster.zip from bin_dir, and uninstalling removes it and falls back.
+    let ang_switch = http_post(address, "/api/v1/ui/flavor", r#"{"flavor":"angular"}"#).await;
+    assert!(ang_switch.starts_with("HTTP/1.1 200"), "{ang_switch}");
+    let ang_page = http_get(address, "/ui/modules/portmaster/", "").await;
+    assert!(ang_page.starts_with("HTTP/1.1 200"), "{ang_page}");
+    assert!(ang_page.contains("angular-ui"), "{ang_page}");
+
+    let uninstall_ang = http_post(address, "/api/v1/ui/uninstall", r#"{"flavor":"angular"}"#).await;
+    assert!(uninstall_ang.starts_with("HTTP/1.1 200"), "{uninstall_ang}");
+    assert!(!options.bin_dir.join("portmaster.zip").exists());
+    let flavors_after = http_get(address, "/api/v1/ui/flavors", "").await;
+    assert!(flavors_after.starts_with("HTTP/1.1 200"), "{flavors_after}");
+    let after_json: serde_json::Value =
+        serde_json::from_str(flavors_after.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(after_json["activeFlavor"] != "angular", "{after_json}");
+
     // 3. Disabling keepOpen closes TCP listener while Unix socket continues answering requests.
     #[cfg(unix)]
     {
@@ -1109,6 +1134,156 @@ async fn ui_flavors_dynamic_port_and_unix_socket() {
     }
 
     server.abort();
+    service.tunnel_proxies.stop();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn spoofed_origin_cannot_access_admin_api() {
+    let data_dir = temp_dir("spoofed-origin");
+    let mut options = test_options(&data_dir);
+    options.dev_mode = false;
+    std::fs::create_dir_all(&options.bin_dir).unwrap();
+    let service = Arc::new(Service::start(&options).await.unwrap());
+    let address = service.local_addr();
+    let server = tokio::spawn(Arc::clone(&service).run());
+
+    // Public ping still succeeds without auth.
+    let ping = http_get(address, "/api/v1/ping", "").await;
+    assert!(ping.starts_with("HTTP/1.1 200"), "{ping}");
+
+    // Spoofed local dashboard Origin must NOT authorize admin endpoints.
+    let spoof_local = http_request(
+        "POST",
+        address,
+        "/api/v1/core/restart",
+        "Origin: http://127.0.0.1:817\r\nContent-Length: 0\r\n",
+    )
+    .await;
+    assert!(
+        spoof_local.starts_with("HTTP/1.1 401") || spoof_local.starts_with("HTTP/1.1 403"),
+        "{spoof_local}"
+    );
+
+    // Spoofed chrome-extension Origin must NOT authorize admin endpoints.
+    let spoof_ext = http_request(
+        "POST",
+        address,
+        "/api/v1/core/restart",
+        "Origin: chrome-extension://abcdef\r\nContent-Length: 0\r\n",
+    )
+    .await;
+    assert!(
+        spoof_ext.starts_with("HTTP/1.1 401") || spoof_ext.starts_with("HTTP/1.1 403"),
+        "{spoof_ext}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::Ordering;
+    use pm_firewall::packet::PacketEnv;
+    use pm_intel::{Entity, FilterLists, StaticLocations};
+    use pm_network::{Connection, Verdict};
+    use pm_process::Process;
+    use pm_splittun::SplitTunnelProfiles;
+
+    let data_dir = temp_dir("xray-firewall-isolation");
+    let options = test_options(&data_dir);
+    let service = Arc::new(Service::start(&options).await.unwrap());
+
+    // Configure split-tunnel global flags and simulate active Xray PID 42424.
+    service
+        .config
+        .set_config_option("splittun/enable", serde_json::Value::Bool(true))
+        .unwrap();
+    service
+        .config
+        .set_config_option("splittun/use", serde_json::Value::Bool(true))
+        .unwrap();
+    service
+        .config
+        .set_config_option("xray/statsPort", serde_json::Value::from(10085))
+        .unwrap();
+    service.firewall.profiles.refresh().unwrap();
+    service
+        .firewall
+        .profiles
+        .xray_pid_slot()
+        .store(42424, Ordering::Release);
+
+    // 1. A process pretending to be "xray" (by name/path) with a different PID must NOT be exempt.
+    let mut spoofed = Process::empty("spoof-key");
+    spoofed.pid = 99999;
+    spoofed.name = "xray".to_string();
+    spoofed.exec_name = "xray-rust".to_string();
+    spoofed.path = "/tmp/xray-folder/xray.exe".to_string();
+    spoofed.matching_path = spoofed.path.clone();
+    assert!(
+        service.firewall.profiles.use_split_tun(&spoofed),
+        "spoofed process with 'xray' path/name and non-matching PID must not be exempted"
+    );
+
+    // Meanwhile the actual tracked Xray PID is always exempted from split-tunneling.
+    let mut real_xray = Process::empty("real-xray-key");
+    real_xray.pid = 42424;
+    real_xray.path = "/usr/bin/xray-rust".to_string();
+    assert!(
+        !service.firewall.profiles.use_split_tun(&real_xray),
+        "real tracked Xray PID must be exempted"
+    );
+
+    // 2. External PIDs must be blocked from directly connecting to Xray's internal loopback ports.
+    let make_loopback_conn = |pid: i32, port: u16| -> Connection {
+        let mut entity = Entity::new(
+            Arc::new(FilterLists::new(pm_intel::cache_interface(&service.databases))),
+            Arc::new(StaticLocations::new()),
+        );
+        entity.ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        entity.port = port;
+        Connection {
+            inbound: false,
+            pid,
+            entity: Some(entity),
+            ..Connection::default()
+        }
+    };
+
+    let blocked_inbound = service
+        .firewall
+        .env
+        .external_verdict(&make_loopback_conn(99999, 1080))
+        .expect("external PID targeting xray inboundPort must be blocked");
+    assert_eq!(blocked_inbound.verdict, Verdict::Block);
+
+    let blocked_stats = service
+        .firewall
+        .env
+        .external_verdict(&make_loopback_conn(99999, 10085))
+        .expect("external PID targeting xray statsPort must be blocked");
+    assert_eq!(blocked_stats.verdict, Verdict::Block);
+
+    // Core's own PID is permitted to talk to Xray's internal ports.
+    assert!(
+        service
+            .firewall
+            .env
+            .external_verdict(&make_loopback_conn(std::process::id() as i32, 1080))
+            .is_none()
+    );
+    // Unrelated localhost ports remain unaffected.
+    assert!(
+        service
+            .firewall
+            .env
+            .external_verdict(&make_loopback_conn(99999, 8080))
+            .is_none()
+    );
+
     service.tunnel_proxies.stop();
     let _ = std::fs::remove_dir_all(&data_dir);
 }

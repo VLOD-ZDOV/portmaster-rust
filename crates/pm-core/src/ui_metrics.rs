@@ -247,12 +247,11 @@ pub fn build_flavors_report(
     port_ctrl: &ApiPortController,
     unix_socket_path: Option<&PathBuf>,
 ) -> UiFlavorsReport {
-    let active_flavor = config.get_as_string(CFG_UI_FLAVOR, "qt")();
+    let default_flavor = if cfg!(windows) { "angular" } else { "qt" };
+    let active_flavor = config.get_as_string(CFG_UI_FLAVOR, default_flavor)();
     let keep_api_port_open = config.get_as_bool(CFG_KEEP_API_PORT_OPEN, true)();
 
-    let angular_installed = bin_dir.join("portmaster.zip").is_file()
-        || data_dir.join("portmaster.zip").is_file()
-        || data_dir.join("ui/modules/portmaster/index.html").is_file();
+    let angular_installed = bin_dir.join("portmaster.zip").is_file();
 
     let rust_dir = find_rust_ui_dir(data_dir, bin_dir);
     let rust_installed = rust_dir.join("index.html").is_file();
@@ -486,8 +485,7 @@ pub fn register_ui_control_api(
                 });
             }
             let repo = cfg_inst.get_as_string(CFG_GITHUB_RELEASE_REPO, "VLOD-ZDOV/portmaster-rust")();
-            let asset_name = if flavor == "angular" { "portmaster.zip" } else { "rust-ui.zip" };
-            install_ui_bundle_from_github(&repo, asset_name, flavor, &data_inst, &bin_inst)
+            install_ui_bundle_from_github(&repo, flavor, &data_inst, &bin_inst)
                 .map_err(|msg| pm_api::ApiError::Message(msg).with_status(502))?;
             if let Some(arch) = &archives_inst {
                 arch.close_archives();
@@ -507,7 +505,7 @@ pub fn register_ui_control_api(
         Endpoint::new(
             "ui/uninstall",
             "Remove Optional UI Bundle",
-            "Deletes downloaded optional Angular or Rust WASM UI files and falls back to Qt if active.",
+            "Deletes downloaded optional Angular or Rust WASM UI files and falls back to an installed flavor if active.",
         )
         .with_write(PERMIT_ADMIN)
         .with_write_method("POST")
@@ -518,7 +516,8 @@ pub fn register_ui_control_api(
                 "angular" => {
                     for p in [bin_uninst.join("portmaster.zip"), data_uninst.join("portmaster.zip")] {
                         if p.is_file() {
-                            let _ = std::fs::remove_file(&p);
+                            std::fs::remove_file(&p)
+                                .map_err(|e| pm_api::ApiError::Message(format!("failed to remove {}: {e}", p.display())).with_status(500))?;
                         }
                     }
                     let extracted = data_uninst.join("ui/modules/portmaster");
@@ -530,9 +529,10 @@ pub fn register_ui_control_api(
                     }
                 }
                 "rust-wasm" => {
-                    for dir in [data_uninst.join(RUST_UI_ASSET_DIR), bin_uninst.join(RUST_UI_ASSET_DIR)] {
+                    for dir in [bin_uninst.join(RUST_UI_ASSET_DIR), data_uninst.join(RUST_UI_ASSET_DIR)] {
                         if dir.is_dir() {
-                            let _ = std::fs::remove_dir_all(&dir);
+                            std::fs::remove_dir_all(&dir)
+                                .map_err(|e| pm_api::ApiError::Message(format!("failed to remove {}: {e}", dir.display())).with_status(500))?;
                         }
                     }
                 }
@@ -543,8 +543,18 @@ pub fn register_ui_control_api(
                     });
                 }
             }
-            if cfg_uninst.get_as_string(CFG_UI_FLAVOR, "qt")() == flavor {
-                let _ = cfg_uninst.set_config_option(CFG_UI_FLAVOR, json!("qt"));
+            let default_flavor = if cfg!(windows) { "angular" } else { "qt" };
+            if cfg_uninst.get_as_string(CFG_UI_FLAVOR, default_flavor)() == flavor {
+                let fallback = if find_qt_binary(&bin_uninst, &data_uninst).is_some() {
+                    "qt"
+                } else if bin_uninst.join("portmaster.zip").is_file() {
+                    "angular"
+                } else if find_rust_ui_dir(&data_uninst, &bin_uninst).join("index.html").is_file() {
+                    "rust-wasm"
+                } else {
+                    default_flavor
+                };
+                let _ = cfg_uninst.set_config_option(CFG_UI_FLAVOR, json!(fallback));
             }
             let report = build_flavors_report(&cfg_uninst, &data_uninst, &bin_uninst, &ctrl_uninst, sock_uninst.as_ref());
             serde_json::to_value(report).map_err(pm_api::ApiError::Json)
@@ -554,91 +564,204 @@ pub fn register_ui_control_api(
     Ok(())
 }
 
+fn is_valid_github_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let valid_seg = |seg: &str| {
+        seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    valid_seg(owner) && valid_seg(name)
+}
+
+fn download_verified_release_asset(
+    client: &pm_updates::HttpsClient,
+    repo: &str,
+    tag: &str,
+    assets: &[serde_json::Value],
+    asset_name: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    use pm_updates::HttpClient;
+    use sha2::{Digest, Sha256};
+
+    let asset = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset_name))
+        .ok_or_else(|| format!("asset {asset_name} not found in release {tag}"))?;
+    let dl_url = format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}");
+    let bytes = client.get(&dl_url)?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(format!(
+            "downloaded {asset_name} size {} is out of range",
+            bytes.len()
+        ));
+    }
+
+    let expected_sha = if let Some(digest) = asset
+        .get("digest")
+        .and_then(|d| d.as_str())
+        .and_then(|d| d.strip_prefix("sha256:"))
+    {
+        digest.trim().to_string()
+    } else {
+        // Fall back to the release's `<asset>.sha256` sidecar file; never accept unverified bytes.
+        let sha_name = format!("{asset_name}.sha256");
+        let sha_exists = assets
+            .iter()
+            .any(|a| a.get("name").and_then(|n| n.as_str()) == Some(sha_name.as_str()));
+        if !sha_exists {
+            return Err(format!("missing SHA-256 digest for {asset_name} in release {tag}"));
+        }
+        let sha_url = format!("https://github.com/{repo}/releases/download/{tag}/{sha_name}");
+        let sha_raw = client.get(&sha_url)?;
+        let sha_text = String::from_utf8_lossy(&sha_raw);
+        let token = sha_text
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid SHA-256 sidecar format for {asset_name}"));
+        }
+        token
+    };
+
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(&expected_sha) {
+        return Err(format!("SHA-256 checksum mismatch for {asset_name}"));
+    }
+    Ok(bytes)
+}
+
 fn install_ui_bundle_from_github(
     repo: &str,
-    asset_name: &str,
     flavor: &str,
     data_dir: &Path,
     bin_dir: &Path,
 ) -> std::result::Result<(), String> {
     use pm_updates::HttpClient;
-    use sha2::{Digest, Sha256};
     use std::io::{Cursor, Read};
 
-    let repo = repo.trim().trim_matches('/');
-    if repo.is_empty() {
-        return Err("empty core/githubRepo".to_string());
+    let repo = repo.trim();
+    if !is_valid_github_repo(repo) {
+        return Err("invalid core/updates/githubRepo".to_string());
     }
     let client = pm_updates::HttpsClient::new();
     let release_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let raw_meta = client.get(&release_url)?;
     let release: serde_json::Value = serde_json::from_slice(&raw_meta)
         .map_err(|e| format!("invalid GitHub release metadata: {e}"))?;
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.contains('/') && *t != "." && *t != "..")
+        .ok_or_else(|| "release metadata missing tag_name".to_string())?;
     let assets = release
         .get("assets")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "release contains no assets".to_string())?;
-    let asset = assets
-        .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset_name))
-        .ok_or_else(|| format!("asset {asset_name} not found in latest release"))?;
-    let dl_url = asset
-        .get("browser_download_url")
-        .and_then(|u| u.as_str())
-        .filter(|u| u.starts_with("https://"))
-        .ok_or_else(|| format!("missing HTTPS download URL for {asset_name}"))?;
 
-    let bytes = client.get(dl_url)?;
-    if bytes.is_empty() || bytes.len() > 96 * 1024 * 1024 {
-        return Err(format!("downloaded {asset_name} size {} is out of range", bytes.len()));
-    }
-    if let Some(digest) = asset.get("digest").and_then(|d| d.as_str()) {
-        if let Some(expected) = digest.strip_prefix("sha256:") {
-            let actual = hex::encode(Sha256::digest(&bytes));
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
-                return Err(format!("SHA-256 checksum mismatch for {asset_name}"));
-            }
-        }
-    }
+    std::fs::create_dir_all(bin_dir).map_err(|e| format!("create bin_dir: {e}"))?;
 
     if flavor == "angular" {
+        let bytes = download_verified_release_asset(
+            &client,
+            repo,
+            tag,
+            assets,
+            "portmaster.zip",
+            96 * 1024 * 1024,
+        )?;
         let mut archive = zip::ZipArchive::new(Cursor::new(&bytes))
             .map_err(|e| format!("downloaded portmaster.zip is invalid: {e}"))?;
         if archive.by_name("index.html").is_err() {
             return Err("portmaster.zip is missing index.html".to_string());
         }
-        let target_dir = if std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(bin_dir.join(".write-probe"))
-            .is_ok()
+        let final_path = bin_dir.join("portmaster.zip");
+        let tmp_path = bin_dir.join("portmaster.zip.tmp");
+        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("write portmaster.zip: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("install portmaster.zip: {e}"));
+        }
+
+        // Also install assets.zip alongside portmaster.zip if missing and present in release.
+        if !bin_dir.join("assets.zip").is_file()
+            && assets
+                .iter()
+                .any(|a| a.get("name").and_then(|n| n.as_str()) == Some("assets.zip"))
         {
-            let _ = std::fs::remove_file(bin_dir.join(".write-probe"));
-            bin_dir
-        } else {
-            data_dir
-        };
-        let final_path = target_dir.join("portmaster.zip");
-        let tmp_path = target_dir.join("portmaster.zip.tmp");
-        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("write {asset_name}: {e}"))?;
-        std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("install {asset_name}: {e}"))?;
+            let assets_bytes = download_verified_release_asset(
+                &client,
+                repo,
+                tag,
+                assets,
+                "assets.zip",
+                64 * 1024 * 1024,
+            )?;
+            let assets_tmp = bin_dir.join("assets.zip.tmp");
+            let assets_final = bin_dir.join("assets.zip");
+            std::fs::write(&assets_tmp, &assets_bytes)
+                .map_err(|e| format!("write assets.zip: {e}"))?;
+            if let Err(e) = std::fs::rename(&assets_tmp, &assets_final) {
+                let _ = std::fs::remove_file(&assets_tmp);
+                return Err(format!("install assets.zip: {e}"));
+            }
+        }
+
+        // Clean up any legacy copies in data_dir so bin_dir stays the single source of truth.
+        let legacy_zip = data_dir.join("portmaster.zip");
+        if legacy_zip.is_file() {
+            let _ = std::fs::remove_file(&legacy_zip);
+        }
+        let legacy_ui = data_dir.join("ui/modules/portmaster");
+        if legacy_ui.is_dir() {
+            let _ = std::fs::remove_dir_all(&legacy_ui);
+        }
         return Ok(());
     }
 
+    let bytes = download_verified_release_asset(
+        &client,
+        repo,
+        tag,
+        assets,
+        "rust-ui.zip",
+        96 * 1024 * 1024,
+    )?;
     let mut archive = zip::ZipArchive::new(Cursor::new(&bytes))
         .map_err(|e| format!("downloaded rust-ui.zip is invalid: {e}"))?;
-    let dest = data_dir.join(RUST_UI_ASSET_DIR);
-    let tmp_dest = data_dir.join(format!("{RUST_UI_ASSET_DIR}.tmp"));
+    if archive.len() > 5000 {
+        return Err("rust-ui.zip contains too many entries".to_string());
+    }
+    let dest = bin_dir.join(RUST_UI_ASSET_DIR);
+    let tmp_dest = bin_dir.join(format!("{RUST_UI_ASSET_DIR}.tmp"));
     if tmp_dest.exists() {
         let _ = std::fs::remove_dir_all(&tmp_dest);
     }
     std::fs::create_dir_all(&tmp_dest).map_err(|e| format!("create tmp dir: {e}"))?;
+    let mut total_uncompressed: u64 = 0;
+    const MAX_TOTAL_UNCOMPRESSED: u64 = 128 * 1024 * 1024;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("read zip entry: {e}"))?;
+        let entry = archive.by_index(i).map_err(|e| format!("read zip entry: {e}"))?;
         let Some(rel) = entry.enclosed_name() else {
             continue;
         };
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED {
+            let _ = std::fs::remove_dir_all(&tmp_dest);
+            return Err("rust-ui.zip uncompressed size exceeds limit".to_string());
+        }
         let out_path = tmp_dest.join(rel);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path).map_err(|e| format!("mkdir: {e}"))?;
@@ -646,8 +769,15 @@ fn install_ui_bundle_from_github(
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("mkdir parent: {e}"))?;
             }
-            let mut file_bytes = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut file_bytes).map_err(|e| format!("extract file: {e}"))?;
+            let mut file_bytes = Vec::new();
+            entry
+                .take(MAX_TOTAL_UNCOMPRESSED + 1)
+                .read_to_end(&mut file_bytes)
+                .map_err(|e| format!("extract file: {e}"))?;
+            if file_bytes.len() as u64 > MAX_TOTAL_UNCOMPRESSED {
+                let _ = std::fs::remove_dir_all(&tmp_dest);
+                return Err("rust-ui.zip entry size exceeds limit".to_string());
+            }
             std::fs::write(&out_path, &file_bytes).map_err(|e| format!("write file: {e}"))?;
         }
     }
@@ -656,8 +786,15 @@ fn install_ui_bundle_from_github(
         return Err("rust-ui.zip did not extract index.html".to_string());
     }
     if dest.exists() {
-        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::remove_dir_all(&dest).map_err(|e| format!("remove previous rust-ui: {e}"))?;
     }
-    std::fs::rename(&tmp_dest, &dest).map_err(|e| format!("install rust-ui: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp_dest, &dest) {
+        let _ = std::fs::remove_dir_all(&tmp_dest);
+        return Err(format!("install rust-ui: {e}"));
+    }
+    let legacy_rust = data_dir.join(RUST_UI_ASSET_DIR);
+    if legacy_rust.is_dir() {
+        let _ = std::fs::remove_dir_all(&legacy_rust);
+    }
     Ok(())
 }

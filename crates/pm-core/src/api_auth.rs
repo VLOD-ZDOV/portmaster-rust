@@ -1,14 +1,10 @@
 //! Authentication of local API clients by the requesting process.
 //!
-//! Port of Go `service/firewall/api.go`: normally the process that owns the
-//! client end of the TCP connection is looked up and access is granted when the
-//! process (or one of its two parents) is a trusted binary.
-//!
-//! Known local-UI exception: a loopback request with a trusted `Origin` is
-//! granted `PERMIT_SELF` without process lookup, and on Windows a loopback
-//! request without `Origin` is granted as well. This keeps the browser/Tauri UI
-//! working but means local processes can access the API. Do not treat this as
-//! process-based authentication on those paths.
+//! Port of Go `service/firewall/api.go`: the process that owns the client end
+//! of the TCP connection (or the Unix socket peer via `SO_PEERCRED`) is looked
+//! up and access is granted only when the process (or one of its two parents)
+//! is a trusted binary in `bin_dir` or `allowed_clients`. The HTTP `Origin`
+//! header is never treated as proof of identity.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -115,13 +111,100 @@ impl ApiAuthenticator {
         self
     }
 
+    fn is_trusted_process_chain(
+        &self,
+        first_pid: i32,
+        real_root: &Path,
+        checked: &mut Vec<String>,
+    ) -> Result<AuthProcess, i32> {
+        let Some(first) = self.lookup.process(first_pid) else {
+            tracing::debug!("api auth: failed to get process of api request");
+            return Err(UNIDENTIFIED_PROCESS_ID);
+        };
+        let original_pid = first.pid;
+        let original_path = first.path.clone();
+        let mut proc = first;
+
+        // Check the process and its parents for up to two levels.
+        for level in 0..=CHECK_LEVELS {
+            if proc.pid == UNIDENTIFIED_PROCESS_ID || proc.pid == SYSTEM_PROCESS_ID {
+                break;
+            }
+
+            if let Ok(real_path) = std::fs::canonicalize(&proc.path) {
+                let allowed = self.allowed_clients.iter().any(|c| {
+                    std::fs::canonicalize(c)
+                        .map(|allowed| allowed == real_path)
+                        .unwrap_or(false)
+                }) || real_path.starts_with(real_root);
+                if allowed {
+                    return Ok(AuthProcess {
+                        pid: original_pid,
+                        path: original_path,
+                    });
+                }
+            }
+            checked.push(proc.path.clone());
+
+            if level < CHECK_LEVELS {
+                let previous_pid = proc.pid;
+                match self.lookup.process(proc.parent_pid) {
+                    Some(parent) => proc = parent,
+                    None => {
+                        tracing::debug!("api auth: failed to get parent process");
+                        break;
+                    }
+                }
+                if proc.pid == previous_pid {
+                    break;
+                }
+            }
+        }
+        Err(original_pid)
+    }
+
+    #[cfg(unix)]
+    fn authenticate_unix_peer(&self, rest: &str, euid: u32) -> Result<Option<AuthToken>, AuthError> {
+        let mut uid: Option<u32> = None;
+        let mut pid: Option<i32> = None;
+        for part in rest.split(':') {
+            if let Some(v) = part.strip_prefix("uid=") {
+                uid = v.parse::<u32>().ok();
+            } else if let Some(v) = part.strip_prefix("pid=") {
+                pid = v.parse::<i32>().ok();
+            }
+        }
+        if let Some(peer_pid) = pid.filter(|&p| p > 0) {
+            if let Ok(real_root) = std::fs::canonicalize(&self.bin_dir) {
+                let mut checked = Vec::new();
+                if let Ok(auth_proc) =
+                    self.is_trusted_process_chain(peer_pid, &real_root, &mut checked)
+                {
+                    return Ok(Some(
+                        AuthToken::new(PERMIT_SELF, PERMIT_SELF).with_process(auth_proc),
+                    ));
+                }
+            }
+        }
+        let same_uid_allowed = uid == Some(0) || (euid != 0 && uid == Some(euid));
+        if same_uid_allowed {
+            let mut token = AuthToken::new(PERMIT_SELF, PERMIT_SELF);
+            if let Some(info) = pid.and_then(|p| self.lookup.process(p)) {
+                token = token.with_process(AuthProcess {
+                    pid: info.pid,
+                    path: info.path,
+                });
+            }
+            return Ok(Some(token));
+        }
+        Err(AuthError::Denied("Unauthorized Unix socket peer.".to_string()))
+    }
+
     fn authenticate_process(&self, client: SocketAddr) -> Result<AuthProcess, Denial> {
         let denied = |message: &str, retry: bool| Denial {
             message: message.to_string(),
             retry,
         };
-
-        let mut checked: Vec<String> = Vec::new();
 
         // Get the authenticated path.
         if self.bin_dir.as_os_str().is_empty() {
@@ -129,9 +212,6 @@ impl ApiAuthenticator {
         }
         let real_root = std::fs::canonicalize(&self.bin_dir)
             .map_err(|_| denied(DENIED_MSG_UNIDENTIFIED, false))?;
-        // Keep the directory as a Path: on Windows the separator is `\`,
-        // not `/`, and component-aware starts_with is the correct check.
-        let root = real_root.clone();
 
         // Get the process of the request.
         let pid = self.lookup.pid_of_connection(client, self.server_addr);
@@ -139,54 +219,11 @@ impl ApiAuthenticator {
             return Err(denied(DENIED_MSG_UNIDENTIFIED, false));
         }
 
-        let original_pid;
-        match self.lookup.process(pid) {
-            None => {
-                tracing::debug!("api auth: failed to get process of api request");
-                original_pid = UNIDENTIFIED_PROCESS_ID;
-            }
-            Some(first) => {
-                original_pid = first.pid;
-                let original_path = first.path.clone();
-                let mut proc = first;
-                // Check the process and its parents for up to two levels.
-                for level in 0..=CHECK_LEVELS {
-                    if proc.pid == UNIDENTIFIED_PROCESS_ID || proc.pid == SYSTEM_PROCESS_ID {
-                        break;
-                    }
-
-                    if let Ok(real_path) = std::fs::canonicalize(&proc.path) {
-                        let allowed = self.allowed_clients.iter().any(|c| {
-                            std::fs::canonicalize(c)
-                                .map(|allowed| allowed == real_path)
-                                .unwrap_or(false)
-                        }) || real_path.starts_with(&root);
-                        if allowed {
-                            return Ok(AuthProcess {
-                                pid: original_pid,
-                                path: original_path,
-                            });
-                        }
-                    }
-                    checked.push(proc.path.clone());
-
-                    if level < CHECK_LEVELS {
-                        let previous_pid = proc.pid;
-                        match self.lookup.process(proc.parent_pid) {
-                            Some(parent) => proc = parent,
-                            None => {
-                                tracing::debug!("api auth: failed to get parent process");
-                                break;
-                            }
-                        }
-                        // Abort if we are looping.
-                        if proc.pid == previous_pid {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let mut checked: Vec<String> = Vec::new();
+        let original_pid = match self.is_trusted_process_chain(pid, &real_root, &mut checked) {
+            Ok(auth_proc) => return Ok(auth_proc),
+            Err(orig_pid) => orig_pid,
+        };
 
         match original_pid {
             UNIDENTIFIED_PROCESS_ID => {
@@ -198,7 +235,7 @@ impl ApiAuthenticator {
                 Err(denied(DENIED_MSG_SYSTEM, false))
             }
             _ => {
-                let root_display = root.to_string_lossy();
+                let root_display = real_root.to_string_lossy();
                 let root_label = if root_display.ends_with(std::path::MAIN_SEPARATOR) {
                     root_display.into_owned()
                 } else {
@@ -219,62 +256,18 @@ impl ApiAuthenticator {
 
 impl Authenticator for ApiAuthenticator {
     fn authenticate(&self, request: &Request) -> Result<Option<AuthToken>, AuthError> {
+        if let Some(origin) = request.header("origin") {
+            if !pm_api::origin_allowed(origin, &request.host, false) {
+                return Err(AuthError::Denied("Cross-Origin Request Denied.".to_string()));
+            }
+        }
+
         // Local Unix Domain Socket peer authentication (Linux):
-        // browsers cannot connect to unix:// sockets, so peer_cred PID/UID gives
-        // strong OS-verified local attribution without needing an open TCP port.
+        // peer_cred PID/UID gives OS-verified local attribution.
         #[cfg(unix)]
         if let Some(rest) = request.remote_addr.strip_prefix("unix:") {
-            if let Some(origin) = request.header("origin") {
-                if !pm_api::origin_allowed(origin, &request.host, false) {
-                    return Err(AuthError::Denied("Cross-Origin Request Denied.".to_string()));
-                }
-            }
-            let mut uid: Option<u32> = None;
-            let mut pid: Option<i32> = None;
-            for part in rest.split(':') {
-                if let Some(v) = part.strip_prefix("uid=") {
-                    uid = v.parse::<u32>().ok();
-                } else if let Some(v) = part.strip_prefix("pid=") {
-                    pid = v.parse::<i32>().ok();
-                }
-            }
             let euid = nix::unistd::Uid::current().as_raw();
-            let auth_proc = pid.and_then(|p| {
-                self.lookup.process(p).map(|info| AuthProcess {
-                    pid: info.pid,
-                    path: info.path,
-                })
-            });
-            if let Some(ref proc_info) = auth_proc {
-                if let Ok(real_root) = std::fs::canonicalize(&self.bin_dir) {
-                    if let Ok(real_path) = std::fs::canonicalize(&proc_info.path) {
-                        let trusted_bin = real_path.starts_with(&real_root)
-                            || self.allowed_clients.iter().any(|c| {
-                                std::fs::canonicalize(c)
-                                    .map(|allowed| allowed == real_path)
-                                    .unwrap_or(false)
-                            })
-                            || real_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n == "portmaster-qt" || n == "portmaster");
-                        if trusted_bin {
-                            return Ok(Some(
-                                AuthToken::new(PERMIT_SELF, PERMIT_SELF)
-                                    .with_process(proc_info.clone()),
-                            ));
-                        }
-                    }
-                }
-            }
-            if uid == Some(euid) || (euid == 0 && uid.is_some()) {
-                let mut token = AuthToken::new(PERMIT_SELF, PERMIT_SELF);
-                if let Some(proc_info) = auth_proc {
-                    token = token.with_process(proc_info);
-                }
-                return Ok(Some(token));
-            }
-            return Err(AuthError::Denied("Unauthorized Unix socket peer.".to_string()));
+            return self.authenticate_unix_peer(rest, euid);
         }
 
         let client: SocketAddr = request
@@ -286,25 +279,6 @@ impl Authenticator for ApiAuthenticator {
         if self.lookup.is_my_ip(client.ip()) == Some(false) {
             // Return to the caller that the request was not handled.
             return Ok(None);
-        }
-
-        // Loopback clients (Angular Web UI, browser, or Tauri app):
-        // Allow full access so the WebSocket API and dashboard load without authentication errors.
-        if client.ip().is_loopback() {
-            if let Some(origin) = request.header("origin") {
-                if pm_api::origin_allowed(origin, &request.host, false) {
-                    return Ok(Some(AuthToken::new(PERMIT_SELF, PERMIT_SELF)));
-                }
-                return Err(AuthError::Denied("Cross-Origin Request Denied.".to_string()));
-            }
-
-            #[cfg(windows)]
-            {
-                // On Windows, /proc process attribution is unavailable. Loopback requests
-                // without an untrusted Origin (native portmaster.exe Tauri UI, PowerShell,
-                // same-origin browser GET requests) are granted PERMIT_SELF.
-                return Ok(Some(AuthToken::new(PERMIT_SELF, PERMIT_SELF)));
-            }
         }
 
         // It is important that this works: up to 5 attempts, 500 ms after each
@@ -697,6 +671,48 @@ For production use please create an API key in the settings.",
         let message = denied_message(auth.authenticate(&request()));
         assert_eq!(message, DENIED_MSG_UNIDENTIFIED);
         assert_eq!(*lookup.pid_calls.lock().unwrap(), AUTH_TRIES);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn spoofed_origin_does_not_bypass_process_auth() {
+        let e = env("origin-spoof");
+        let lookup = FakeLookup::new(100, vec![proc(100, 1, &e.outside)]);
+        let (auth, _) = authenticator(lookup, &e, vec![]);
+
+        let mut req_local_origin = request();
+        req_local_origin.host = "127.0.0.1:817".to_string();
+        req_local_origin
+            .header
+            .insert("origin", "http://127.0.0.1:817".parse().unwrap());
+        denied_message(auth.authenticate(&req_local_origin));
+
+        let mut req_ext_origin = request();
+        req_ext_origin.host = "127.0.0.1:817".to_string();
+        req_ext_origin
+            .header
+            .insert("origin", "chrome-extension://abcdef".parse().unwrap());
+        denied_message(auth.authenticate(&req_ext_origin));
+
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_denies_unprivileged_untrusted_peer_when_root() {
+        let e = env("unix-root");
+        let lookup = FakeLookup::new(100, vec![proc(100, 1, &e.outside)]);
+        let (auth, _) = authenticator(lookup, &e, vec![]);
+
+        // Unprivileged UID (1000) running an untrusted binary must be denied when euid == 0.
+        let denied = auth.authenticate_unix_peer("uid=1000:pid=100", 0);
+        assert!(matches!(denied, Err(AuthError::Denied(_))));
+
+        // Trusted binary inside bin_dir is allowed even when uid=1000 and euid=0.
+        let lookup_ok = FakeLookup::new(100, vec![proc(100, 1, &e.inside)]);
+        let (auth_ok, _) = authenticator(lookup_ok, &e, vec![]);
+        assert!(auth_ok.authenticate_unix_peer("uid=1000:pid=100", 0).unwrap().is_some());
+
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

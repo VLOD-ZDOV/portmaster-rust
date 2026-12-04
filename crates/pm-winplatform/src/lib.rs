@@ -26,6 +26,7 @@
 //! `unsafe_code = "deny"` itself; only the small `extern` blocks under
 //! `#[cfg(windows)]` carry a scoped `#[allow(unsafe_code)]`.
 
+pub mod acl;
 pub mod binmeta;
 pub mod integration;
 pub mod iphelper;

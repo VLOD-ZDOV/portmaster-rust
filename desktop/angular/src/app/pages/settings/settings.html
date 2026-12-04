@@ -63,13 +63,19 @@
       </div>
       <div class="ui-flavor-kind">{{ f.kind }}</div>
       <div class="ui-flavor-actions">
-        <button type="button" class="ui-btn" [disabled]="uiBusy || !f.installed || f.active" (click)="selectUiFlavor(f.id)">
+        <button type="button" class="ui-btn" *ngIf="f.installed || f.id === 'qt'" [disabled]="uiBusy || !f.installed || f.active" (click)="selectUiFlavor(f.id)">
           <ng-container *ngIf="f.active">{{ 'ui.switcher.active' | t: undefined : ('' | i18nVersion) }}</ng-container>
           <ng-container *ngIf="!f.active && f.installed">{{ 'ui.switcher.activate' | t: undefined : ('' | i18nVersion) }}</ng-container>
           <ng-container *ngIf="!f.installed">{{ 'ui.switcher.notInstalled' | t: undefined : ('' | i18nVersion) }}</ng-container>
         </button>
+        <button type="button" class="ui-btn" *ngIf="!f.installed && f.id !== 'qt'" [disabled]="uiBusy" (click)="installUiFlavor(f.id)">
+          {{ 'ui.switcher.download' | t: undefined : ('' | i18nVersion) }}
+        </button>
         <button type="button" class="ui-btn secondary" *ngIf="f.url && f.installed" (click)="openWebFlavor(f)">
           {{ 'ui.switcher.openWeb' | t: undefined : ('' | i18nVersion) }}
+        </button>
+        <button type="button" class="ui-btn secondary" *ngIf="f.installed && f.id !== 'qt' && !f.active" [disabled]="uiBusy" (click)="uninstallUiFlavor(f.id)">
+          {{ 'ui.switcher.remove' | t: undefined : ('' | i18nVersion) }}
         </button>
       </div>
     </div>

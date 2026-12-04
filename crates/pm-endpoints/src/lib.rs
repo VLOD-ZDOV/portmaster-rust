@@ -121,14 +121,13 @@ impl Endpoints {
     }
 
     /// Returns whether the first matching rule explicitly permits `entity` via a
-    /// specific non-wildcard endpoint (domain, IP, CIDR, etc.), excluding `*`
-    /// and scope rules so global scope blocks cannot be bypassed by wildcards.
+    /// narrow, specific endpoint (exact/zone domain with a parent label, single IP,
+    /// or small CIDR >= /24 IPv4 / >= /64 IPv6), rejecting broad/wildcard/scope rules.
     pub fn match_specific_permit(&self, entity: &mut Entity) -> bool {
         for ep in &self.0 {
             let (result, _) = ep.matches(entity);
             if result != EpResult::NoMatch {
-                return result == EpResult::Permitted
-                    && !matches!(ep.kind, EndpointKind::Any | EndpointKind::Scope(_));
+                return result == EpResult::Permitted && is_specific_endpoint_kind(&ep.kind);
             }
         }
         false
@@ -159,5 +158,75 @@ impl fmt::Display for Endpoints {
             write!(f, "{ep}")?;
         }
         f.write_str("]")
+    }
+}
+
+fn is_specific_endpoint_kind(kind: &EndpointKind) -> bool {
+    match kind {
+        EndpointKind::Ip(_) => true,
+        EndpointKind::IpRange(net) => {
+            (net.network.is_ipv4() && net.prefix >= 24)
+                || (net.network.is_ipv6() && net.prefix >= 64)
+        }
+        EndpointKind::Domain {
+            match_type: DomainMatchType::Exact,
+            ..
+        } => true,
+        EndpointKind::Domain {
+            match_type: DomainMatchType::Zone,
+            domain,
+            ..
+        } => domain.trim_matches('.').contains('.'),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use pm_database::Databases;
+    use pm_intel::{Entity, FilterLists, StaticLocations};
+
+    fn test_entity(domain: &str, ip: &str) -> Entity {
+        let dbs = Arc::new(Databases::without_disk());
+        let mut e = Entity::new(
+            Arc::new(FilterLists::new(pm_intel::cache_interface(&dbs))),
+            Arc::new(StaticLocations::new()),
+        );
+        e.domain = domain.to_string();
+        e.ip = Some(ip.parse().unwrap());
+        e
+    }
+
+    #[test]
+    fn match_specific_permit_rejects_broad_rules_and_allows_specific_ones() {
+        let make = |rules: &[&str]| -> Endpoints {
+            let eps = rules
+                .iter()
+                .map(|r| parse_endpoint(r).unwrap())
+                .collect();
+            Endpoints(eps)
+        };
+
+        // Specific rules pass.
+        assert!(make(&["+ example.com"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(make(&["+ .example.com"]).match_specific_permit(&mut test_entity("sub.example.com.", "93.184.216.34")));
+        assert!(make(&["+ 93.184.216.34"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(make(&["+ 93.184.216.0/24"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(make(&["+ 2001:db8:1:2::/64"]).match_specific_permit(&mut test_entity("example.com.", "2001:db8:1:2::1")));
+
+        // Broad / wildcard / TLD / scope rules are rejected.
+        assert!(!make(&["+ *"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(!make(&["+ .com"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(!make(&["+ *example*"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(!make(&["+ *example.com"]).match_specific_permit(&mut test_entity("subexample.com.", "93.184.216.34")));
+        assert!(!make(&["+ 0.0.0.0/0"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(!make(&["+ 93.184.0.0/16"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+        assert!(!make(&["+ 2001:db8::/32"]).match_specific_permit(&mut test_entity("example.com.", "2001:db8:1:2::1")));
+        assert!(!make(&["+ Global"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
+
+        // Explicit block before permit also returns false.
+        assert!(!make(&["- example.com", "+ example.com"]).match_specific_permit(&mut test_entity("example.com.", "93.184.216.34")));
     }
 }

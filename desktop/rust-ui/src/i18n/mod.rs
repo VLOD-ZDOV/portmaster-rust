@@ -186,6 +186,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "set.activate" => "Сделать основным",
             "set.active" => "Основной",
             "set.not_installed" => "Не установлен",
+            "set.download" => "Скачать",
+            "set.remove" => "Удалить",
             _ => key,
         },
         Lang::En => match key {
@@ -332,6 +334,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "set.activate" => "Set Default",
             "set.active" => "Active",
             "set.not_installed" => "Not Installed",
+            "set.download" => "Download",
+            "set.remove" => "Remove",
             _ => key,
         },
     }

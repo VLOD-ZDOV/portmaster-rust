@@ -612,6 +612,15 @@ pub fn write_config(
     write_config_with_stats(data_dir, node, inbound_port, inbound, 0)
 }
 
+/// Returns true if a node ID can be safely embedded into a config filename (`xray-<id>.json`).
+pub fn is_safe_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Writes a generated config with custom routing rules into `data_dir/xray/xray-<node id>.json`
 pub fn write_config_full(
     data_dir: &Path,
@@ -621,6 +630,9 @@ pub fn write_config_full(
     stats_port: u16,
     rules: Option<&[String]>,
 ) -> Result<PathBuf> {
+    if !is_safe_node_id(&node.id) {
+        return Err(Error::Config(format!("invalid node id: {}", node.id)));
+    }
     let directory = data_dir.join(CONFIG_DIR);
     std::fs::create_dir_all(&directory).map_err(|error| Error::Config(error.to_string()))?;
     #[cfg(unix)]
@@ -781,6 +793,19 @@ mod tests {
         let written2: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path2).unwrap()).unwrap();
         assert_eq!(written2["routing"]["rules"].as_array().unwrap().len(), 4);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_path_traversal_node_id() {
+        let dir = std::env::temp_dir().join(format!("pm-xray-traversal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for bad in ["../../etc/evil", "../a", "a/b", r"a\b", "", "node.json"] {
+            let mut n = node("vless://00010203-0405-0607-0809-0a0b0c0d0e0f@example.com:443");
+            n.id = bad.into();
+            let err = write_config_full(&dir, &n, 1080, InboundProtocol::Socks, 0, None).unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{bad}: {err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
