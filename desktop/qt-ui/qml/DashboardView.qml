@@ -9,6 +9,7 @@ Item {
     signal openApp(string key)
     signal openXray()
     signal openSettingSub(string sub)
+    signal openChartDetail(string title)
 
     property string hoveredCountry: ""
     property var cachedWorld: []
@@ -359,7 +360,7 @@ Item {
                         showAxes: true
                         dataMode: pm.chartDataMode
                         bins: pm.connChartBins
-                        onChartClicked: root.openMonitorPreset(pm.dashboardChartInternetOnly, "all", "")
+                        onChartClicked: root.openChartDetail(pm.isRu ? "Обзор — детализация графика" : "Dashboard — Chart Details")
                     }
                 }
             }

@@ -15,7 +15,7 @@ use crate::error::ResolveError;
 use crate::model::{
     IpScope, Resolver, ResolverInfo, Scope, SERVER_SOURCE_CONFIGURED, SERVER_SOURCE_ENV,
     SERVER_SOURCE_MDNS, SERVER_SOURCE_OPERATING_SYSTEM, SERVER_TYPE_DNS, SERVER_TYPE_DOH,
-    SERVER_TYPE_DOT, SERVER_TYPE_ENV, SERVER_TYPE_MDNS, SERVER_TYPE_TCP,
+    SERVER_TYPE_DOQ, SERVER_TYPE_DOT, SERVER_TYPE_ENV, SERVER_TYPE_MDNS, SERVER_TYPE_TCP,
 };
 use crate::namerecord::NameRecordStore;
 use crate::query_error::QueryError;
@@ -505,7 +505,7 @@ impl ResolverService {
                 new_resolvers.retain(|r| {
                     matches!(
                         r.info.r#type.as_str(),
-                        SERVER_TYPE_DOT | SERVER_TYPE_DOH | SERVER_TYPE_ENV
+                        SERVER_TYPE_DOT | SERVER_TYPE_DOH | SERVER_TYPE_DOQ | SERVER_TYPE_ENV
                     )
                 });
             }
@@ -826,7 +826,7 @@ impl ResolverService {
         if settings.no_insecure_protocols() {
             match resolver.info.r#type.as_str() {
                 // Compliant. The environment is sourced from the local network only.
-                SERVER_TYPE_DOT | SERVER_TYPE_DOH | SERVER_TYPE_ENV => {}
+                SERVER_TYPE_DOT | SERVER_TYPE_DOH | SERVER_TYPE_DOQ | SERVER_TYPE_ENV => {}
                 SERVER_TYPE_DNS | SERVER_TYPE_TCP => return Err(ComplianceError::InsecureProtocol),
                 _ => return Err(ComplianceError::InsecureProtocol),
             }
@@ -886,6 +886,119 @@ impl ResolverService {
     }
 }
 
+/// Result of testing a single upstream DNS resolver against a target domain.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsTestResult {
+    pub name: String,
+    pub url: String,
+    pub protocol: String,
+    pub server_ip: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub ips: Vec<String>,
+    pub error: String,
+}
+
+impl ResolverService {
+    /// Probes every active global resolver concurrently for `domain` and reports
+    /// resolution latency and returned IPs.
+    pub async fn test_resolvers(&self, domain: &str) -> Vec<DnsTestResult> {
+        use hickory_proto::rr::RData;
+        use std::time::{Duration, Instant};
+
+        let clean = domain.trim().trim_end_matches('.');
+        let target = if clean.is_empty() { "google.com" } else { clean };
+        let resolvers = self.global_resolvers();
+        let mut set = tokio::task::JoinSet::new();
+
+        for (idx, resolver) in resolvers.into_iter().enumerate() {
+            let mut q = Query::a(target);
+            q.no_caching = true;
+            q.ignore_failing = true;
+            set.spawn(async move {
+                let name = if !resolver.info.name.is_empty() {
+                    resolver.info.name.clone()
+                } else if !resolver.info.domain.is_empty() {
+                    resolver.info.domain.clone()
+                } else {
+                    resolver.server_address.clone()
+                };
+                let url = resolver.config_url.clone();
+                let protocol = resolver.info.r#type.to_uppercase();
+                let server_ip = resolver.info.ip_string();
+
+                let Some(conn) = resolver.conn.as_ref() else {
+                    return (
+                        idx,
+                        DnsTestResult {
+                            name,
+                            url,
+                            protocol,
+                            server_ip,
+                            ok: false,
+                            latency_ms: 0,
+                            ips: Vec::new(),
+                            error: "no active transport".to_string(),
+                        },
+                    );
+                };
+
+                let started = Instant::now();
+                let res = tokio::time::timeout(Duration::from_secs(5), conn.query(q)).await;
+                let latency_ms = started.elapsed().as_millis() as u64;
+
+                let (ok, ips, error) = match res {
+                    Ok(Ok(msg)) => {
+                        let mut out_ips = Vec::new();
+                        for ans in &msg.answers {
+                            match &ans.data {
+                                RData::A(a) => out_ips.push(a.0.to_string()),
+                                RData::AAAA(aaaa) => out_ips.push(aaaa.0.to_string()),
+                                _ => {}
+                            }
+                        }
+                        if out_ips.is_empty() {
+                            (
+                                false,
+                                out_ips,
+                                format!("no A records (rcode: {:?})", msg.metadata.response_code),
+                            )
+                        } else {
+                            (true, out_ips, String::new())
+                        }
+                    }
+                    Ok(Err(err)) => (false, Vec::new(), err.to_string()),
+                    Err(_) => (false, Vec::new(), "timeout (5000 ms)".to_string()),
+                };
+
+                (
+                    idx,
+                    DnsTestResult {
+                        name,
+                        url,
+                        protocol,
+                        server_ip,
+                        ok,
+                        latency_ms,
+                        ips,
+                        error,
+                    },
+                )
+            });
+        }
+
+        let mut indexed = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(item) = res {
+                indexed.push(item);
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, r)| r).collect()
+    }
+}
+
 /// Returns the FQDN with a leading dot, like Go `dotPrefixedFQDN`.
 pub fn dot_prefixed_fqdn(fqdn: &str) -> String {
     if fqdn == "." {
@@ -912,7 +1025,12 @@ fn all_configured_failing(state: &State) -> bool {
 fn init_domains(resolvers: &[Arc<Resolver>]) -> HashSet<String> {
     resolvers
         .iter()
-        .filter(|r| matches!(r.info.r#type.as_str(), SERVER_TYPE_DOT | SERVER_TYPE_DOH))
+        .filter(|r| {
+            matches!(
+                r.info.r#type.as_str(),
+                SERVER_TYPE_DOT | SERVER_TYPE_DOH | SERVER_TYPE_DOQ
+            )
+        })
         .filter(|r| host_is_domain(&r.config_url))
         .map(|r| fqdn(&r.info.domain))
         .collect()

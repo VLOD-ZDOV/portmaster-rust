@@ -502,15 +502,19 @@ Rectangle {
                                     implicitWidth: wgJunkPresetLbl.implicitWidth + 14
                                     Label {
                                         id: wgJunkPresetLbl; anchors.centerIn: parent
-                                        text: pm.isRu ? "Мусор для обычного WG" : "Junk for plain WG"
+                                        text: pm.isRu ? "🎲 Случайный мусор (WG)" : "🎲 Random WG Junk"
                                         color: "#cfe4ff"; font.pixelSize: 10; font.bold: true
                                     }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         onClicked: {
-                                            modal.wgJcVal = "4"
-                                            modal.wgJminVal = "40"
-                                            modal.wgJmaxVal = "70"
+                                            function randInt(lo, hi) { return Math.floor(Math.random() * (hi - lo + 1)) + lo }
+                                            var jc = randInt(3, 8)
+                                            var jmin = randInt(30, 90)
+                                            var jmax = randInt(jmin + 25, Math.min(jmin + 120, 400))
+                                            modal.wgJcVal = String(jc)
+                                            modal.wgJminVal = String(jmin)
+                                            modal.wgJmaxVal = String(jmax)
                                             modal.wgS1Val = ""
                                             modal.wgS2Val = ""
                                             modal.wgS3Val = ""

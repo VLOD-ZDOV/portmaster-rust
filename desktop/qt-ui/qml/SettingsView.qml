@@ -8,9 +8,37 @@ Item {
 
     property string searchQuery: ""
     property string selectedSub: "all"
-    property int maxExpertise: 2 // 0=Simple, 1=Advanced, 2=Developer
+    property int maxExpertise: pm.settingsExpertise // 0=Simple, 1=Advanced, 2=Developer
     property bool appendDns: true
     property bool showImportDrawer: false
+
+    function refreshSettingsModel(resetScroll) {
+        if (!settingsListView) return
+        var prevY = settingsListView.contentY
+        settingsListView.model = root.filteredSettings()
+        if (resetScroll) {
+            settingsListView.positionViewAtBeginning()
+        } else {
+            var restore = function() {
+                if (!settingsListView) return
+                var oY = settingsListView.originY || 0
+                var maxY = oY + Math.max(0, settingsListView.contentHeight - settingsListView.height)
+                settingsListView.contentY = Math.max(oY, Math.min(maxY, prevY))
+            }
+            restore()
+            Qt.callLater(restore)
+        }
+    }
+
+    onSearchQueryChanged: refreshSettingsModel(true)
+    onSelectedSubChanged: refreshSettingsModel(true)
+
+    Connections {
+        target: pm
+        function onSettingsChanged() { root.refreshSettingsModel(false) }
+        function onLangChanged() { root.refreshSettingsModel(false) }
+        function onSettingsExpertiseChanged() { root.refreshSettingsModel(true) }
+    }
 
     // pm-config OptType values:
     // 1 = String, 2 = StringArray, 3 = Int, 4 = Bool
@@ -85,10 +113,10 @@ Item {
                     delegate: Rectangle {
                         height: 30; radius: 4
                         implicitWidth: expLvlLbl.implicitWidth + 14
-                        color: root.maxExpertise === modelData.lvl ? "#2c2f3a" : "#1c1c1e"
-                        border.color: root.maxExpertise === modelData.lvl ? "#4e97fa" : "#2a2a2e"
+                        color: pm.settingsExpertise === modelData.lvl ? "#2c2f3a" : "#1c1c1e"
+                        border.color: pm.settingsExpertise === modelData.lvl ? "#4e97fa" : "#2a2a2e"
                         Label { id: expLvlLbl; anchors.centerIn: parent; text: modelData.label; color: "#ffffff"; font.pixelSize: 11 }
-                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.maxExpertise = modelData.lvl }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.setSettingsExpertise(modelData.lvl) }
                     }
                 }
             }
@@ -209,29 +237,9 @@ Item {
                 clip: true
                 cacheBuffer: 1200
                 spacing: 8
-                model: root.filteredSettings()
                 ScrollBar.vertical: PmScrollBar {}
-                PmWheelHelper {}
-                property bool userScrolled: false
-                onMovementStarted: userScrolled = true
-                onOriginYChanged: if (!userScrolled) positionViewAtBeginning()
-                onModelChanged: {
-                    userScrolled = false
-                    Qt.callLater(function() { settingsListView.positionViewAtBeginning() })
-                }
-                Connections {
-                    target: root
-                    function onVisibleChanged() {
-                        if (root.visible) {
-                            settingsListView.userScrolled = false
-                            Qt.callLater(function() { settingsListView.positionViewAtBeginning() })
-                        }
-                    }
-                    function onSelectedSubChanged() {
-                        settingsListView.userScrolled = false
-                        Qt.callLater(function() { settingsListView.positionViewAtBeginning() })
-                    }
-                }
+                PmWheelHelper { stepSize: 195 }
+                Component.onCompleted: root.refreshSettingsModel(true)
 
                 header: ColumnLayout {
                     width: settingsListView.width - 10
@@ -713,7 +721,7 @@ Item {
                                 TextField {
                                     id: quickDnsInput
                                     Layout.fillWidth: true
-                                    placeholderText: pm.isRu ? "Добавить DNS (dot://..., https://.../dns-query, 9.9.9.9)..." : "Add custom DNS (dot://..., https://..., 9.9.9.9)..."
+                                    placeholderText: pm.isRu ? "Добавить DNS (doq://..., dot://..., https://.../dns-query, 9.9.9.9)..." : "Add custom DNS (doq://..., dot://..., https://..., 9.9.9.9)..."
                                     placeholderTextColor: "#66666e"
                                     color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
                                     background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
@@ -740,6 +748,9 @@ Item {
                                     model: [
                                         { label: pm.cfgText("qs.dns.allDot"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare", "dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "dot://dns.google?ip=8.8.8.8&name=Google"] },
                                         { label: pm.cfgText("qs.dns.allDoh"), vals: ["https://cloudflare-dns.com/dns-query?ip=1.1.1.1&name=Cloudflare", "https://dns.quad9.net/dns-query?ip=9.9.9.9&name=Quad9&blockedif=empty", "https://dns.adguard-dns.com/dns-query?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "https://dns.google/dns-query?ip=8.8.8.8&name=Google"] },
+                                        { label: pm.cfgText("qs.dns.allDoq"), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad"] },
+                                        { label: pm.cfgText("qs.dns.adguardDoq"), vals: ["doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip", "doq://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip"] },
+                                        { label: pm.cfgText("qs.dns.mullvadDoq"), vals: ["doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad", "doq://dns.mullvad.net?ip=194.242.2.4&name=Mullvad"] },
                                         { label: pm.cfgText("qs.dns.cloudflareMalwareDot"), vals: ["dot://cloudflare-dns.com?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "dot://cloudflare-dns.com?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
                                         { label: pm.cfgText("qs.dns.cloudflareMalwareDoh"), vals: ["https://security.cloudflare-dns.com/dns-query?ip=1.1.1.2&name=Cloudflare&blockedif=zeroip", "https://security.cloudflare-dns.com/dns-query?ip=1.0.0.2&name=Cloudflare&blockedif=zeroip"] },
                                         { label: pm.cfgText("qs.dns.quad9Dot"), vals: ["dot://dns.quad9.net?ip=9.9.9.9&name=Quad9&blockedif=empty", "dot://dns.quad9.net?ip=149.112.112.112&name=Quad9&blockedif=empty"] },
@@ -769,13 +780,93 @@ Item {
                                 }
                             }
 
+                            // DNS Latency & Resolution Tester
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label { text: pm.isRu ? "Тест DNS:" : "DNS Test:"; color: "#b6bac6"; font.pixelSize: 11; font.bold: true }
+                                TextField {
+                                    id: dnsTestDomainField
+                                    Layout.fillWidth: true
+                                    text: "google.com"
+                                    placeholderText: "google.com"
+                                    placeholderTextColor: "#66666e"
+                                    color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                                    background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
+                                    onAccepted: pm.testDnsServers(text)
+                                }
+                                Rectangle {
+                                    height: 28; radius: 4
+                                    color: pm.dnsTestRunning ? "#222634" : "#1d385c"
+                                    border.color: "#4e97fa"
+                                    implicitWidth: dtBtnLbl.implicitWidth + 16
+                                    Label {
+                                        id: dtBtnLbl; anchors.centerIn: parent
+                                        text: pm.dnsTestRunning
+                                              ? (pm.isRu ? "Проверка..." : "Testing...")
+                                              : (pm.isRu ? "Проверить DNS" : "Test DNS")
+                                        color: "#cfe4ff"; font.pixelSize: 11; font.bold: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        enabled: !pm.dnsTestRunning
+                                        onClicked: pm.testDnsServers(dnsTestDomainField.text)
+                                    }
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                visible: (pm.dnsTestResults || []).length > 0
+                                spacing: 4
+                                Repeater {
+                                    model: pm.dnsTestResults || []
+                                    delegate: Rectangle {
+                                        Layout.fillWidth: true
+                                        height: 26; radius: 4
+                                        color: "#191b22"
+                                        border.color: modelData.ok ? "#263b30" : "#4a2326"
+                                        RowLayout {
+                                            anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 8
+                                            Rectangle {
+                                                height: 16; radius: 3; color: "#212736"
+                                                implicitWidth: pTag.implicitWidth + 10
+                                                Label { id: pTag; anchors.centerIn: parent; text: modelData.protocol || "DNS"; color: "#89b7ff"; font.pixelSize: 9; font.bold: true }
+                                            }
+                                            Label {
+                                                text: modelData.name || modelData.url || "-"
+                                                color: "#e6e8ef"; font.pixelSize: 10; font.bold: true
+                                                Layout.preferredWidth: 130; elide: Text.ElideRight
+                                            }
+                                            Label {
+                                                text: modelData.ok ? ((modelData.ips || []).join(", ")) : (modelData.error || "error")
+                                                color: modelData.ok ? "#a8d8b9" : "#ff8888"
+                                                font.pixelSize: 10; font.family: "monospace"
+                                                Layout.fillWidth: true; elide: Text.ElideRight
+                                            }
+                                            Rectangle {
+                                                height: 18; radius: 3
+                                                color: !modelData.ok ? "#3d1818" : ((modelData.latencyMs || 0) < 60 ? "#133622" : ((modelData.latencyMs || 0) < 160 ? "#382f14" : "#3d1f18"))
+                                                implicitWidth: msLbl.implicitWidth + 10
+                                                Label {
+                                                    id: msLbl; anchors.centerIn: parent
+                                                    text: modelData.ok ? ((modelData.latencyMs || 0) + " ms") : "ERR"
+                                                    color: !modelData.ok ? "#ff8888" : ((modelData.latencyMs || 0) < 60 ? "#1de966" : ((modelData.latencyMs || 0) < 160 ? "#facc15" : "#ff8888"))
+                                                    font.pixelSize: 9; font.bold: true; font.family: "monospace"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             Flow {
                                 Layout.fillWidth: true
                                 spacing: 14
                                 RowLayout {
                                     spacing: 8
                                     PmSwitch { checked: pm.dnsNoInsecure; onToggled: pm.updateSetting("dns/noInsecureProtocols", checked) }
-                                    Label { text: pm.isRu ? "Только защищенный DNS (DoT/DoH)" : "Secure DNS Only (DoT/DoH)"; color: "#dcdce2"; font.pixelSize: 11 }
+                                    Label { text: pm.isRu ? "Только защищенный DNS (DoT/DoH/DoQ)" : "Secure DNS Only (DoT/DoH/DoQ)"; color: "#dcdce2"; font.pixelSize: 11 }
                                 }
                                 RowLayout {
                                     spacing: 8

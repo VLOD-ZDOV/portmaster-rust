@@ -479,6 +479,13 @@ pub fn check_bypass_prevention(
     if !p.prevent_bypassing() {
         return false;
     }
+    if conn
+        .process
+        .as_deref()
+        .is_some_and(|proc| env.is_internal_tunnel_process(proc))
+    {
+        return false;
+    }
     let (result, reason, responder) = prevent_bypassing(conn, env);
     let text = format!("bypass prevention: {reason}");
     match result {

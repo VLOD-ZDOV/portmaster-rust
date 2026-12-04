@@ -741,6 +741,9 @@ impl FirewallEnv for CoreFirewallEnv {
         let Some(process) = process else {
             return;
         };
+        if is_active_xray_pid(self.profiles.xray_pid_slot(), process) {
+            return;
+        }
         let Some(layered) = self.profiles.layered_for(process) else {
             return;
         };
@@ -789,6 +792,10 @@ impl FirewallEnv for CoreFirewallEnv {
         self.config.get_as_bool("xray/blockedAppsViaVpn", false)()
             && self.config.get_as_bool("spn/enable", false)()
             && self.tunnel_adapter.is_ready()
+    }
+
+    fn is_internal_tunnel_process(&self, process: &Process) -> bool {
+        is_active_xray_pid(self.profiles.xray_pid_slot(), process)
     }
 }
 

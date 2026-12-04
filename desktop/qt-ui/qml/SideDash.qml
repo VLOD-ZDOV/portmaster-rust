@@ -11,8 +11,89 @@ Rectangle {
     signal openMonitor()
     signal openXray()
     signal openNetworkSettings()
+    signal openChartDetail(string title)
 
     property string scoutSearch: ""
+    property string scoutFilter: "all" // "all" | "xray" | "direct" | "blocked"
+    property string scoutSort: "active" // "active" | "xray" | "direct" | "blocked" | "name" | "traffic"
+
+    function sortLabel() {
+        if (scoutSort === "xray") return "Xray"
+        if (scoutSort === "direct") return pm.isRu ? "Инет" : "Net"
+        if (scoutSort === "blocked") return pm.isRu ? "Блок" : "Blk"
+        if (scoutSort === "name") return pm.isRu ? "А–Я" : "A–Z"
+        if (scoutSort === "traffic") return pm.isRu ? "Трафик" : "Traffic"
+        return pm.isRu ? "Актив." : "Active"
+    }
+
+    function cycleSort() {
+        var order = ["active", "xray", "direct", "blocked", "name", "traffic"]
+        var idx = order.indexOf(scoutSort)
+        scoutSort = order[(idx + 1) % order.length]
+    }
+
+    function rebuildScoutModel(resetScroll) {
+        if (!activeAppsList) return
+        var prevY = activeAppsList.contentY
+        var q = root.scoutSearch
+        var flt = root.scoutFilter
+        var src = pm.activeApps || []
+        var out = []
+        for (var i = 0; i < src.length; i++) {
+            var a = src[i]
+            if (q !== "" && (a.name || "").toLowerCase().indexOf(q) < 0) continue
+            if (flt === "xray" && (a.xrayCount || 0) <= 0 && !a.effectiveVpn) continue
+            if (flt === "direct" && (a.directCount || 0) <= 0) continue
+            if (flt === "blocked" && (a.blockedCount || 0) <= 0 && !a.blockInternet && a.action !== "block") continue
+            out.push(a)
+        }
+        var srt = root.scoutSort
+        out.sort(function(a, b) {
+            if (srt === "xray") {
+                var dx = (b.xrayCount || 0) - (a.xrayCount || 0)
+                if (dx !== 0) return dx
+            } else if (srt === "direct") {
+                var dd = (b.directCount || 0) - (a.directCount || 0)
+                if (dd !== 0) return dd
+            } else if (srt === "blocked") {
+                var db = (b.blockedCount || 0) - (a.blockedCount || 0)
+                if (db !== 0) return db
+            } else if (srt === "traffic") {
+                var dt = ((b.rxBytes || 0) + (b.txBytes || 0)) - ((a.rxBytes || 0) + (a.txBytes || 0))
+                if (dt !== 0) return dt
+            } else if (srt === "name") {
+                return (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
+            } else {
+                var da = (b.alive || 0) - (a.alive || 0)
+                if (da !== 0) return da
+                var ds = (b.sessionConns || 0) - (a.sessionConns || 0)
+                if (ds !== 0) return ds
+            }
+            return (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
+        })
+        activeAppsList.model = out
+        if (resetScroll) {
+            activeAppsList.contentY = activeAppsList.originY
+        } else {
+            var restore = function() {
+                if (!activeAppsList) return
+                var oY = activeAppsList.originY || 0
+                var maxY = oY + Math.max(0, activeAppsList.contentHeight - activeAppsList.height)
+                activeAppsList.contentY = Math.max(oY, Math.min(maxY, prevY))
+            }
+            restore()
+            Qt.callLater(restore)
+        }
+    }
+
+    onScoutSearchChanged: rebuildScoutModel(true)
+    onScoutFilterChanged: rebuildScoutModel(true)
+    onScoutSortChanged: rebuildScoutModel(true)
+
+    Connections {
+        target: pm
+        function onAppsChanged() { root.rebuildScoutModel(false) }
+    }
 
     Rectangle {
         anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
@@ -174,7 +255,14 @@ Rectangle {
                         color: pm.chartDataMode ? "#4e97fa" : "#f03c3c"; font.pixelSize: 10; font.bold: true
                     }
                     Item { Layout.fillWidth: true }
-                    Label { text: pm.isRu ? "Трафик →" : "Monitor →"; color: "#767884"; font.pixelSize: 9 }
+                    Label {
+                        text: pm.isRu ? "Монитор →" : "Monitor →"
+                        color: "#767884"; font.pixelSize: 9
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: root.openMonitor()
+                        }
+                    }
                 }
 
                 ConnChartCanvas {
@@ -184,13 +272,13 @@ Rectangle {
                     showAxes: false
                     dataMode: pm.chartDataMode
                     bins: pm.connChartBins
+                    onChartClicked: root.openChartDetail(pm.isRu ? "График активности" : "Activity Graph")
                 }
             }
 
             MouseArea {
                 id: chartHoverMa
-                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                onClicked: root.openMonitor()
+                anchors.fill: parent; hoverEnabled: true; z: -1
             }
         }
 
@@ -288,16 +376,16 @@ Rectangle {
             }
         }
 
-        // 4. Network Scout (Session / Live Active Apps)
+        // 4. Network Scout (Session / Live Active Apps + Blue/Green/Red Counters & Filters)
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: 4
             Label { text: pm.t("apps.active").toUpperCase(); color: "#888888"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true }
             Rectangle {
                 height: 18; radius: 3
                 color: pm.onlyNowApps ? "#173252" : "#1d1d21"
                 border.color: pm.onlyNowApps ? "#4e97fa" : "#2f3038"
-                implicitWidth: sdNowLbl.implicitWidth + 10
+                implicitWidth: sdNowLbl.implicitWidth + 8
                 Label {
                     id: sdNowLbl; anchors.centerIn: parent
                     text: pm.isRu ? "Сейчас" : "Live"
@@ -309,7 +397,28 @@ Rectangle {
                     onClicked: pm.setOnlyNowApps(!pm.onlyNowApps)
                 }
             }
-            Label { text: pm.activeApps.length; color: "#1de966"; font.pixelSize: 10; font.bold: true }
+            Rectangle {
+                visible: pm.sideXrayTotal > 0
+                height: 18; radius: 3; color: "#15263c"; border.color: "#2b4d78"
+                implicitWidth: sxLbl.implicitWidth + 8
+                Label { id: sxLbl; anchors.centerIn: parent; text: pm.sideXrayTotal; color: "#4e97fa"; font.pixelSize: 9; font.bold: true }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scoutFilter = (root.scoutFilter === "xray" ? "all" : "xray") }
+            }
+            Rectangle {
+                visible: pm.sideDirectTotal > 0
+                height: 18; radius: 3; color: "#132c1d"; border.color: "#1f5a38"
+                implicitWidth: sdLbl.implicitWidth + 8
+                Label { id: sdLbl; anchors.centerIn: parent; text: pm.sideDirectTotal; color: "#1de966"; font.pixelSize: 9; font.bold: true }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scoutFilter = (root.scoutFilter === "direct" ? "all" : "direct") }
+            }
+            Rectangle {
+                visible: pm.sideBlockedTotal > 0
+                height: 18; radius: 3; color: "#321515"; border.color: "#6b2424"
+                implicitWidth: sbLbl.implicitWidth + 8
+                Label { id: sbLbl; anchors.centerIn: parent; text: pm.sideBlockedTotal; color: "#f03c3c"; font.pixelSize: 9; font.bold: true }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scoutFilter = (root.scoutFilter === "blocked" ? "all" : "blocked") }
+            }
+            Label { text: pm.activeApps.length; color: "#cacad4"; font.pixelSize: 10; font.bold: true }
         }
 
         TextField {
@@ -322,7 +431,41 @@ Rectangle {
             background: Rectangle { color: "#1b1b1b"; border.color: "#2c2c2c"; radius: 4 }
         }
 
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 4
+            Repeater {
+                model: [
+                    { id: "all",     label: pm.isRu ? "Все" : "All",   c: "#cacad4" },
+                    { id: "xray",    label: "Xray",                    c: "#4e97fa" },
+                    { id: "direct",  label: pm.isRu ? "Инет" : "Net",  c: "#1de966" },
+                    { id: "blocked", label: pm.isRu ? "Блок" : "Blk",  c: "#f03c3c" }
+                ]
+                delegate: Rectangle {
+                    height: 20; radius: 3
+                    implicitWidth: sfLbl.implicitWidth + 10
+                    color: root.scoutFilter === modelData.id ? "#252730" : "#18181b"
+                    border.color: root.scoutFilter === modelData.id ? modelData.c : "#2a2a2f"
+                    Label {
+                        id: sfLbl; anchors.centerIn: parent
+                        text: modelData.label
+                        color: root.scoutFilter === modelData.id ? modelData.c : "#888892"
+                        font.pixelSize: 9; font.bold: root.scoutFilter === modelData.id
+                    }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scoutFilter = modelData.id }
+                }
+            }
+            Item { Layout.fillWidth: true }
+            Rectangle {
+                height: 20; radius: 3; color: "#1d1e24"; border.color: "#2e313d"
+                implicitWidth: sortLbl.implicitWidth + 12
+                Label { id: sortLbl; anchors.centerIn: parent; text: "↕ " + root.sortLabel(); color: "#9eb8e2"; font.pixelSize: 9; font.bold: true }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.cycleSort() }
+            }
+        }
+
         ListView {
+            id: activeAppsList
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
@@ -330,22 +473,14 @@ Rectangle {
             spacing: 4
             ScrollBar.vertical: PmScrollBar {}
             PmWheelHelper {}
-            model: {
-                var q = root.scoutSearch
-                var out = []
-                for (var i = 0; i < pm.activeApps.length; i++) {
-                    var a = pm.activeApps[i]
-                    if (q === "" || a.name.toLowerCase().indexOf(q) >= 0) out.push(a)
-                }
-                return out
-            }
+            Component.onCompleted: root.rebuildScoutModel(true)
             delegate: Rectangle {
                 width: ListView.view.width
                 height: 38
                 radius: 4
                 color: appScoutMa.containsMouse ? "#292929" : "#202020"
                 RowLayout {
-                    anchors.fill: parent; anchors.margins: 7; spacing: 8
+                    anchors.fill: parent; anchors.margins: 7; spacing: 6
                     Rectangle {
                         width: 24; height: 24; radius: 6
                         property bool iconReady: scoutIconImg.status === Image.Ready && scoutIconImg.implicitWidth > 1
@@ -368,9 +503,31 @@ Rectangle {
                         Label { text: modelData.name; color: "#f0f0f5"; font.pixelSize: 11; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
                         Label { text: modelData.effectiveVpn ? "Xray" : ((modelData.blockInternet || modelData.action === "block") ? (pm.isRu ? "Блок" : "Blocked") : (pm.isRu ? "Прямо" : "Direct")); color: (modelData.blockInternet || modelData.action === "block") ? "#e01d1d" : (modelData.effectiveVpn ? "#4e97fa" : "#1de966"); font.pixelSize: 9 }
                     }
-                    Rectangle {
-                        width: 24; height: 18; radius: 3; color: "#2c2c2c"
-                        Label { anchors.centerIn: parent; text: modelData.alive; color: "#ababab"; font.pixelSize: 10; font.family: "monospace" }
+                    Row {
+                        spacing: 3
+                        Rectangle {
+                            visible: (modelData.xrayCount || 0) > 0
+                            height: 18; radius: 3; color: "#15263c"; border.color: "#294c7a"
+                            implicitWidth: xcLbl.implicitWidth + 7
+                            Label { id: xcLbl; anchors.centerIn: parent; text: modelData.xrayCount; color: "#4e97fa"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
+                        }
+                        Rectangle {
+                            visible: (modelData.directCount || 0) > 0
+                            height: 18; radius: 3; color: "#132c1d"; border.color: "#1e5938"
+                            implicitWidth: dcLbl.implicitWidth + 7
+                            Label { id: dcLbl; anchors.centerIn: parent; text: modelData.directCount; color: "#1de966"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
+                        }
+                        Rectangle {
+                            visible: (modelData.blockedCount || 0) > 0
+                            height: 18; radius: 3; color: "#321515"; border.color: "#6b2424"
+                            implicitWidth: bcLbl.implicitWidth + 7
+                            Label { id: bcLbl; anchors.centerIn: parent; text: modelData.blockedCount; color: "#f03c3c"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
+                        }
+                        Rectangle {
+                            visible: (modelData.xrayCount || 0) === 0 && (modelData.directCount || 0) === 0 && (modelData.blockedCount || 0) === 0
+                            width: 22; height: 18; radius: 3; color: "#2c2c2c"
+                            Label { anchors.centerIn: parent; text: modelData.alive; color: "#ababab"; font.pixelSize: 9; font.family: "monospace" }
+                        }
                     }
                 }
                 MouseArea {

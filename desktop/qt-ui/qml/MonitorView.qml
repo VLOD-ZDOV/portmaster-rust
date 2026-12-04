@@ -5,10 +5,14 @@ import QtQuick.Layouts
 Item {
     id: root
     signal openApp(string key)
+    signal openChartDetail(string title)
 
     property string expandedId: ""
+    property real savedConnY: 0
+    property bool resetConnScroll: false
 
     function applySearch(q) {
+        root.resetConnScroll = true
         searchField.text = q || ""
         pm.connectionsModel.searchQuery = q || ""
     }
@@ -270,6 +274,7 @@ Item {
                     showAxes: true
                     dataMode: pm.chartDataMode
                     bins: pm.connChartBins
+                    onChartClicked: root.openChartDetail(pm.isRu ? "Монитор — детализация графика" : "Monitor — Chart Details")
                 }
             }
         }
@@ -308,6 +313,7 @@ Item {
                 }
 
                 ListView {
+                    id: connListView
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
@@ -316,6 +322,26 @@ Item {
                     model: pm.connectionsModel
                     ScrollBar.vertical: PmScrollBar {}
                     PmWheelHelper {}
+                    Connections {
+                        target: pm.connectionsModel
+                        function onModelAboutToBeReset() {
+                            if (!root.resetConnScroll) root.savedConnY = connListView.contentY
+                        }
+                        function onModelReset() {
+                            if (root.resetConnScroll) {
+                                root.resetConnScroll = false
+                                connListView.contentY = connListView.originY
+                            } else {
+                                var y = root.savedConnY
+                                Qt.callLater(function() {
+                                    if (!connListView) return
+                                    var oY = connListView.originY || 0
+                                    var maxY = oY + Math.max(0, connListView.contentHeight - connListView.height)
+                                    connListView.contentY = Math.max(oY, Math.min(maxY, y))
+                                })
+                            }
+                        }
+                    }
 
                     delegate: Rectangle {
                         id: rowItem

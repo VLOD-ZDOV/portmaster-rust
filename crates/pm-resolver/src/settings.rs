@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use crate::env::CONNECTIVITY_DOMAINS;
 use crate::model::{
-    HTTPS_PROTOCOL, SERVER_SOURCE_CONFIGURED, SERVER_TYPE_DNS, SERVER_TYPE_DOH, SERVER_TYPE_DOT,
-    SERVER_TYPE_TCP, TLS_PROTOCOL,
+    HTTPS_PROTOCOL, QUIC_PROTOCOL, SERVER_SOURCE_CONFIGURED, SERVER_TYPE_DNS, SERVER_TYPE_DOH,
+    SERVER_TYPE_DOQ, SERVER_TYPE_DOT, SERVER_TYPE_TCP, TLS_PROTOCOL,
 };
 use crate::option_texts::NAMESERVERS_HELP_RAW;
 use crate::scopes::{
@@ -86,6 +86,22 @@ fn quick_settings() -> Value {
             "Action": "replace",
         },
         {
+            "Name": "Set AdGuard (DoQ)",
+            "Value": [
+                "doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard&blockedif=zeroip",
+                "doq://dns.adguard-dns.com?ip=94.140.15.15&name=AdGuard&blockedif=zeroip",
+            ],
+            "Action": "replace",
+        },
+        {
+            "Name": "Set Mullvad (DoQ)",
+            "Value": [
+                "doq://dns.mullvad.net?ip=194.242.2.3&name=Mullvad",
+                "doq://dns.mullvad.net?ip=194.242.2.4&name=Mullvad",
+            ],
+            "Action": "replace",
+        },
+        {
             "Name": "Add Cloudflare (as fallback)",
             "Value": [
                 "dot://cloudflare-dns.com?ip=1.1.1.1&name=Cloudflare&blockedif=zeroip",
@@ -146,7 +162,7 @@ pub fn register_options(config: &Config) -> Result<(), pm_config::Error> {
     )
     .with_annotation("self:detail:connectivityDomains", strings(CONNECTIVITY_DOMAINS))
     .with_validation_regex(&format!(
-        "^({SERVER_TYPE_DOT}|{SERVER_TYPE_DOH}|{SERVER_TYPE_DNS}|{SERVER_TYPE_TCP}|{HTTPS_PROTOCOL}|{TLS_PROTOCOL})://.*"
+        "^({SERVER_TYPE_DOT}|{SERVER_TYPE_DOH}|{SERVER_TYPE_DOQ}|{SERVER_TYPE_DNS}|{SERVER_TYPE_TCP}|{HTTPS_PROTOCOL}|{TLS_PROTOCOL}|{QUIC_PROTOCOL})://.*"
     ))
     .with_validation_func(validate_nameservers);
     nameservers.help = NAMESERVERS_HELP_RAW.replace('"', "`");

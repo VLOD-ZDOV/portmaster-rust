@@ -155,6 +155,7 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QString transport READ transport NOTIFY connectionChanged)
     Q_PROPERTY(QString lang READ lang NOTIFY langChanged)
     Q_PROPERTY(bool isRu READ isRu NOTIFY langChanged)
+    Q_PROPERTY(int settingsExpertise READ settingsExpertise WRITE setSettingsExpertise NOTIFY settingsExpertiseChanged)
     Q_PROPERTY(bool globalVpn READ globalVpn NOTIFY settingsChanged)
     Q_PROPERTY(bool globalSplit READ globalSplit NOTIFY settingsChanged)
     Q_PROPERTY(bool autoConnectXray READ autoConnectXray NOTIFY settingsChanged)
@@ -174,6 +175,9 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QString pauseUntil READ pauseUntil NOTIFY notificationsChanged)
 
     Q_PROPERTY(QVariantList activeApps READ activeApps NOTIFY appsChanged)
+    Q_PROPERTY(int sideXrayTotal READ sideXrayTotal NOTIFY appsChanged)
+    Q_PROPERTY(int sideDirectTotal READ sideDirectTotal NOTIFY appsChanged)
+    Q_PROPERTY(int sideBlockedTotal READ sideBlockedTotal NOTIFY appsChanged)
     Q_PROPERTY(bool onlyNowApps READ onlyNowApps WRITE setOnlyNowApps NOTIFY appsChanged)
     Q_PROPERTY(QVariantList offlineApps READ offlineApps NOTIFY appsChanged)
     Q_PROPERTY(QVariantList allApps READ allApps NOTIFY appsChanged)
@@ -200,6 +204,11 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QVariantMap nodeSpeedTests READ nodeSpeedTests NOTIFY nodeSpeedChanged)
     Q_PROPERTY(QVariantMap speedTest READ speedTest NOTIFY speedTestChanged)
     Q_PROPERTY(bool xrayAutoUpdate READ xrayAutoUpdate NOTIFY settingsChanged)
+    Q_PROPERTY(QString xrayGeodataSource READ xrayGeodataSource NOTIFY settingsChanged)
+    Q_PROPERTY(QString xrayGeoipUrl READ xrayGeoipUrl NOTIFY settingsChanged)
+    Q_PROPERTY(QString xrayGeositeUrl READ xrayGeositeUrl NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList dnsTestResults READ dnsTestResults NOTIFY dnsTestChanged)
+    Q_PROPERTY(bool dnsTestRunning READ dnsTestRunning NOTIFY dnsTestChanged)
     Q_PROPERTY(QVariantList worldPolygons READ worldPolygons NOTIFY worldMapReady)
     Q_PROPERTY(QVariantList worldCountries READ worldCountries NOTIFY worldMapReady)
     Q_PROPERTY(QVariantList mapPins READ mapPins NOTIFY xrayChanged)
@@ -241,6 +250,8 @@ public:
     QString transport() const { return m_demoMode ? QStringLiteral("Demo Mode (Offline)") : m_api->transportLabel(); }
     QString lang() const { return m_ru ? QStringLiteral("ru") : QStringLiteral("en"); }
     bool isRu() const { return m_ru; }
+    int settingsExpertise() const { return m_settingsExpertise; }
+    Q_INVOKABLE void setSettingsExpertise(int level);
 
     bool globalVpn() const;
     bool globalSplit() const;
@@ -261,6 +272,9 @@ public:
     QString pauseUntil() const { return m_pauseUntil; }
 
     QVariantList activeApps() const { return m_activeAppsCache; }
+    int sideXrayTotal() const { return m_sideXrayTotal; }
+    int sideDirectTotal() const { return m_sideDirectTotal; }
+    int sideBlockedTotal() const { return m_sideBlockedTotal; }
     bool onlyNowApps() const { return m_onlyNowApps; }
     Q_INVOKABLE void setOnlyNowApps(bool onlyNow);
     QVariantList offlineApps() const { return m_offlineAppsCache; }
@@ -293,6 +307,12 @@ public:
     QVariantMap nodeSpeedTests() const { return m_nodeSpeedTests; }
     QVariantMap speedTest() const { return m_speedTestMap; }
     bool xrayAutoUpdate() const;
+    QString xrayGeodataSource() const;
+    QString xrayGeoipUrl() const;
+    QString xrayGeositeUrl() const;
+    QVariantList dnsTestResults() const { return m_dnsTestResults; }
+    bool dnsTestRunning() const { return m_dnsTestRunning; }
+    Q_INVOKABLE void testDnsServers(const QString& domain);
     QVariantList worldPolygons() const { return m_worldPolygons; }
     QVariantList worldCountries() const { return m_worldCountries; }
     QVariantList mapPins() const { return m_mapPinsCache; }
@@ -346,6 +366,7 @@ public:
     Q_INVOKABLE void removeAppRule(const QString& scopedKey, const QString& rule);
     Q_INVOKABLE void promoteRuleToGlobal(const QString& cfgKey, const QString& rule);
     Q_INVOKABLE QString testAppPath(const QString& scopedKey, const QString& testPath) const;
+    Q_INVOKABLE void updateAppPathPattern(const QString& scopedKey, const QString& newPath, bool asWildcard);
     Q_INVOKABLE void createProfile(const QString& name, const QString& path);
     Q_INVOKABLE void deleteProfile(const QString& scopedKey);
     Q_INVOKABLE void exportProfile(const QString& scopedKey);
@@ -365,9 +386,12 @@ public:
     Q_INVOKABLE void addSubscription(const QString& url);
     Q_INVOKABLE void addManualLink(const QString& links);
     Q_INVOKABLE void refreshSubscription(const QString& id);
+    Q_INVOKABLE void refreshAllSubscriptions();
+    Q_INVOKABLE void refreshNodeLocations();
     Q_INVOKABLE void deleteSubscription(const QString& id);
     Q_INVOKABLE void downloadXrayBinary();
     Q_INVOKABLE void downloadGeodata();
+    Q_INVOKABLE void downloadGeodataWithSource(const QString& source, const QString& geoipUrl, const QString& geositeUrl);
     Q_INVOKABLE void checkNodeSpeed(const QString& nodeId);
     Q_INVOKABLE void runSpeedTest();
     Q_INVOKABLE void refreshXrayUpdates();
@@ -411,6 +435,8 @@ public:
 signals:
     void connectionChanged();
     void langChanged();
+    void settingsExpertiseChanged();
+    void dnsTestChanged();
     void appsChanged();
     void selectedAppChanged();
     void connectionsChanged();
@@ -511,6 +537,7 @@ private:
     QTimer* m_chartTickTimer = nullptr;
     bool m_withTray = true;
     bool m_ru = true;
+    int m_settingsExpertise = 1;
     bool m_hwAccel = true;
     bool m_onlyNowApps = false;
     bool m_dashboardChartInternetOnly = true;
@@ -545,6 +572,9 @@ private:
     QString m_pauseUntil;
 
     QVariantList m_activeAppsCache;
+    int m_sideXrayTotal = 0;
+    int m_sideDirectTotal = 0;
+    int m_sideBlockedTotal = 0;
     QVariantList m_offlineAppsCache;
     QVariantList m_allAppsCache;
     QVariantMap m_selectedAppMap;
@@ -580,6 +610,8 @@ private:
     QVariantMap m_xrayUpdatesMap;
     QVariantMap m_nodeSpeedTests;
     QVariantMap m_speedTestMap;
+    QVariantList m_dnsTestResults;
+    bool m_dnsTestRunning = false;
     QVariantList m_worldPolygons;
     QVariantList m_worldCountries;
     QVariantList m_mapPinsCache;

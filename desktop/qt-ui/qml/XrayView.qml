@@ -8,10 +8,19 @@ Item {
 
     property bool showSubDrawer: false
     property bool showLinkDrawer: false
+    property bool showGeoDrawer: false
+    property string geoSourceDraft: pm.xrayGeodataSource || "loyalsoldier"
     property string nodeSearch: ""
     property string selectedCountry: "" // Clicking a country on map or sidebar opens its nodes + flag panel!
     property var cachedWorld: []
     property string lastWorldSig: ""
+
+    Connections {
+        target: pm
+        function onSettingsChanged() {
+            root.geoSourceDraft = pm.xrayGeodataSource || "loyalsoldier"
+        }
+    }
 
     function activeWin() { return !Window.window || Window.window.visible }
 
@@ -159,20 +168,30 @@ Item {
                     readonly property bool geoUpdate: !!(geoBtn.geoUpd.geodata &&
                         (((geoBtn.geoUpd.geodata.geoip || {}).updateAvailable) || ((geoBtn.geoUpd.geodata.geosite || {}).updateAvailable)))
                     implicitHeight: 28; Layout.preferredHeight: 28; radius: 4
-                    color: geoBtn.geoUpdate ? "#153020" : "#22242a"
-                    border.color: geoBtn.geoUpdate ? "#1de966" : "#363842"
+                    color: root.showGeoDrawer ? "#294670" : (geoBtn.geoUpdate ? "#153020" : "#22242a")
+                    border.color: root.showGeoDrawer ? "#4e97fa" : (geoBtn.geoUpdate ? "#1de966" : "#363842")
                     implicitWidth: geoLbl.implicitWidth + 10
                     Label {
                         id: geoLbl; anchors.centerIn: parent
                         text: (geoBtn.geoUpdate ? "↑ " : "") + (pm.isRu ? "Базы Geo" : "Geodata")
-                        color: geoBtn.geoUpdate ? "#1de966" : "#cacaca"; font.pixelSize: 10; font.bold: geoBtn.geoUpdate
+                        color: geoBtn.geoUpdate ? "#1de966" : "#ffffff"; font.pixelSize: 10; font.bold: geoBtn.geoUpdate || root.showGeoDrawer
                     }
                     ToolTip.visible: geoMa.containsMouse
                     ToolTip.text: geoBtn.geoUpdate
-                                  ? (pm.isRu ? "Доступно обновление гео-баз — нажмите для установки" : "Geodata update available — click to install")
-                                  : (pm.isRu ? "Скачать/обновить geoip.dat и geosite.dat" : "Download/update geoip.dat and geosite.dat")
+                                  ? (pm.isRu ? "Доступно обновление гео-баз — выбрать источник / скачать" : "Geodata update available — choose source / install")
+                                  : (pm.isRu ? "Выбрать источник geoip.dat/geosite.dat или указать свою ссылку" : "Select geoip.dat/geosite.dat source or enter custom URLs")
                     ToolTip.delay: 300
-                    MouseArea { id: geoMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.downloadGeodata() }
+                    MouseArea {
+                        id: geoMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.showGeoDrawer = !root.showGeoDrawer
+                            if (root.showGeoDrawer) {
+                                root.showSubDrawer = false
+                                root.showLinkDrawer = false
+                                root.geoSourceDraft = pm.xrayGeodataSource || "loyalsoldier"
+                            }
+                        }
+                    }
                 }
 
                 Rectangle {
@@ -202,7 +221,7 @@ Item {
                     Label { id: subBtnLbl; anchors.centerIn: parent; text: "+ " + pm.t("xray.addSub"); color: "#ffffff"; font.pixelSize: 10 }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: { root.showSubDrawer = !root.showSubDrawer; if (root.showSubDrawer) root.showLinkDrawer = false }
+                        onClicked: { root.showSubDrawer = !root.showSubDrawer; if (root.showSubDrawer) { root.showLinkDrawer = false; root.showGeoDrawer = false } }
                     }
                 }
 
@@ -212,7 +231,7 @@ Item {
                     Label { id: lnkBtnLbl; anchors.centerIn: parent; text: "+ " + pm.t("xray.addManual"); color: "#ffffff"; font.pixelSize: 10 }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: { root.showLinkDrawer = !root.showLinkDrawer; if (root.showLinkDrawer) root.showSubDrawer = false }
+                        onClicked: { root.showLinkDrawer = !root.showLinkDrawer; if (root.showLinkDrawer) { root.showSubDrawer = false; root.showGeoDrawer = false } }
                     }
                 }
             }
@@ -279,6 +298,79 @@ Item {
             }
         }
 
+        Rectangle {
+            visible: root.showGeoDrawer
+            Layout.fillWidth: true
+            implicitHeight: geoDrawCol.implicitHeight + 20
+            radius: 6; color: "#1d1e24"; border.color: "#4e97fa"
+            ColumnLayout {
+                id: geoDrawCol
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                anchors.margins: 10; spacing: 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Label {
+                        text: pm.isRu ? "Источник баз (geoip.dat / geosite.dat):" : "Geodata source (geoip.dat / geosite.dat):"
+                        color: "#cacad4"; font.pixelSize: 11; font.bold: true
+                    }
+                    Repeater {
+                        model: [
+                            { id: "loyalsoldier", label: pm.isRu ? "Loyalsoldier (по умолч.)" : "Loyalsoldier (Default)" },
+                            { id: "runetfreedom", label: "RunetFreedom (RU)" },
+                            { id: "v2fly",        label: "V2Fly" },
+                            { id: "metacubex",    label: "MetaCubeX" },
+                            { id: "custom",       label: pm.isRu ? "Свои ссылки" : "Custom URLs" }
+                        ]
+                        delegate: Rectangle {
+                            height: 24; radius: 4
+                            color: root.geoSourceDraft === modelData.id ? "#1f3c66" : "#15161b"
+                            border.color: root.geoSourceDraft === modelData.id ? "#4e97fa" : "#2f313b"
+                            implicitWidth: gsLbl.implicitWidth + 12
+                            Label { id: gsLbl; anchors.centerIn: parent; text: modelData.label; color: root.geoSourceDraft === modelData.id ? "#ffffff" : "#9e9ea8"; font.pixelSize: 10; font.bold: root.geoSourceDraft === modelData.id }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.geoSourceDraft = modelData.id }
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                    Rectangle {
+                        height: 26; radius: 4; color: "#1a6b3c"; border.color: "#1de966"
+                        implicitWidth: dlGeoNowLbl.implicitWidth + 16
+                        Label { id: dlGeoNowLbl; anchors.centerIn: parent; text: pm.isRu ? "Скачать / Обновить" : "Download / Update"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                pm.downloadGeodataWithSource(root.geoSourceDraft, geoipUrlField.text, geositeUrlField.text)
+                                root.showGeoDrawer = false
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.geoSourceDraft === "custom"
+                    spacing: 8
+                    TextField {
+                        id: geoipUrlField
+                        Layout.fillWidth: true
+                        text: pm.xrayGeoipUrl
+                        placeholderText: "https://.../geoip.dat"
+                        placeholderTextColor: "#66666e"; color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                        background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
+                    }
+                    TextField {
+                        id: geositeUrlField
+                        Layout.fillWidth: true
+                        text: pm.xrayGeositeUrl
+                        placeholderText: "https://.../geosite.dat"
+                        placeholderTextColor: "#66666e"; color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                        background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
+                    }
+                }
+            }
+        }
+
         // 2. Full-Height Split Layout: Interactive Map Left + Node/Sub Panel Right (1:1 Angular xray-page.html)
         RowLayout {
             Layout.fillWidth: true
@@ -298,14 +390,20 @@ Item {
                 property real zoomScale: 1.0
                 property real panX: 0.0
                 property real panY: 0.0
+                readonly property real oversample: 2.0
                 property string hoveredCode: ""
                 property string hoveredHitKey: ""
                 property string hoveredName: ""
                 property int hoveredNodes: 0
+                property real lastHoverMs: 0
+                property real lastHoverX: -1
+                property real lastHoverY: -1
 
                 function clampPan() {
-                    var minX = mapBox.width - mapViewport.width
-                    var minY = mapBox.height - mapViewport.height
+                    var scaledW = mapBox.width * mapBox.zoomScale
+                    var scaledH = mapBox.height * mapBox.zoomScale
+                    var minX = mapBox.width - scaledW
+                    var minY = mapBox.height - scaledH
                     panX = Math.max(minX, Math.min(0, panX))
                     panY = Math.max(minY, Math.min(0, panY))
                 }
@@ -319,7 +417,13 @@ Item {
                     panX = anchorX - relX * zoomScale
                     panY = anchorY - relY * zoomScale
                     clampPan()
+                    if (root.visible && root.activeWin() && (hoveredHitKey !== "" || root.selectedCountry !== "")) {
+                        hoverCanvas.requestPaint()
+                    }
                 }
+
+                onPanXChanged: if (root.visible && root.activeWin() && (hoveredHitKey !== "" || root.selectedCountry !== "")) hoverCanvas.requestPaint()
+                onPanYChanged: if (root.visible && root.activeWin() && (hoveredHitKey !== "" || root.selectedCountry !== "")) hoverCanvas.requestPaint()
 
                 function pinInfoFor(code) {
                     var pins = pm.mapPins || []
@@ -364,13 +468,21 @@ Item {
                     id: mapViewport
                     x: mapBox.panX
                     y: mapBox.panY
-                    width: mapBox.width * mapBox.zoomScale
-                    height: mapBox.height * mapBox.zoomScale
+                    width: mapBox.width * mapBox.oversample
+                    height: mapBox.height * mapBox.oversample
+                    transform: Scale {
+                        origin.x: 0
+                        origin.y: 0
+                        xScale: mapBox.zoomScale / mapBox.oversample
+                        yScale: mapBox.zoomScale / mapBox.oversample
+                    }
 
-                    // Static Base Layer: Countries WITHOUT nodes have NO borders (fill == stroke == #1e1e1e)!
+                    // Static Base Layer rendered once at 2x oversample — zoom/pan uses GPU Scale with zero Canvas repaint!
                     Canvas {
                         id: worldCanvas
                         anchors.fill: parent
+                        smooth: true
+                        antialiasing: true
                         onPaint: {
                             var ctx = getContext("2d")
                             ctx.clearRect(0, 0, width, height)
@@ -391,7 +503,7 @@ Item {
                             // 3-pass painting prevents adjacent borderless land fills from overdrawing active country borders
                             ctx.fillStyle = "#1e1e1e"
                             ctx.strokeStyle = "#1e1e1e"
-                            ctx.lineWidth = 1.6
+                            ctx.lineWidth = 1.6 * mapBox.oversample
                             for (var c0 = 0; c0 < countries.length; c0++) {
                                 var code0 = countries[c0].code || ""
                                 if (!nodeCountries[code0] && !activeCountries[code0]) {
@@ -401,7 +513,7 @@ Item {
 
                             ctx.fillStyle = "#2b2c32"
                             ctx.strokeStyle = "#3a3d48"
-                            ctx.lineWidth = 1.1
+                            ctx.lineWidth = 1.1 * mapBox.oversample
                             for (var c1 = 0; c1 < countries.length; c1++) {
                                 var code1 = countries[c1].code || ""
                                 if (nodeCountries[code1] && !activeCountries[code1]) {
@@ -411,7 +523,7 @@ Item {
 
                             ctx.fillStyle = "#175432"
                             ctx.strokeStyle = "#1de966"
-                            ctx.lineWidth = 1.3
+                            ctx.lineWidth = 1.3 * mapBox.oversample
                             for (var c2 = 0; c2 < countries.length; c2++) {
                                 var code2 = countries[c2].code || ""
                                 if (activeCountries[code2]) {
@@ -421,116 +533,150 @@ Item {
                         }
                         Component.onCompleted: requestPaint()
                     }
+                }
 
-                    // Dynamic Hover/Selected Overlay Layer: Borders appear ONLY on hovered or selected country!
-                    Canvas {
-                        id: hoverCanvas
-                        anchors.fill: parent
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            var cs = (root.cachedWorld && root.cachedWorld.length > 0) ? root.cachedWorld : (pm.worldCountries || [])
-                            if (cs.length === 0) return
-                            var hovKey = mapBox.hoveredHitKey
-                            var sel = root.selectedCountry
-                            if (hovKey === "" && sel === "") return
+                // Dynamic Hover/Selected Overlay Layer (viewport-sized, never 5x inflated!)
+                Canvas {
+                    id: hoverCanvas
+                    anchors.fill: parent
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        var cs = (root.cachedWorld && root.cachedWorld.length > 0) ? root.cachedWorld : (pm.worldCountries || [])
+                        if (cs.length === 0) return
+                        var hovKey = mapBox.hoveredHitKey
+                        var sel = root.selectedCountry
+                        if (hovKey === "" && sel === "") return
 
-                            for (var i = 0; i < cs.length; i++) {
-                                var c = cs[i]
-                                var code = c.code || ""
-                                var hKey = c.hitKey || code
-                                var isSel = (sel !== "" && code === sel)
-                                var isHov = (hovKey !== "" && hKey === hovKey)
-                                if (!isSel && !isHov) continue
+                        ctx.save()
+                        ctx.translate(mapBox.panX, mapBox.panY)
+                        ctx.scale(mapBox.zoomScale, mapBox.zoomScale)
+                        for (var i = 0; i < cs.length; i++) {
+                            var c = cs[i]
+                            var code = c.code || ""
+                            var hKey = c.hitKey || code
+                            var isSel = (sel !== "" && code === sel)
+                            var isHov = (hovKey !== "" && hKey === hovKey)
+                            if (!isSel && !isHov) continue
 
-                                ctx.fillStyle = isHov ? (mapBox.hoveredNodes > 0 ? "#315382" : "#3a3a40") : "#28364a"
-                                ctx.strokeStyle = isSel ? "#4e97fa" : "#85858e"
-                                ctx.lineWidth = isSel ? 1.8 : 1.4
-                                mapBox.drawCountryFlat(ctx, c, width, height)
-                            }
+                            ctx.fillStyle = isHov ? (mapBox.hoveredNodes > 0 ? "#315382" : "#3a3a40") : "#28364a"
+                            ctx.strokeStyle = isSel ? "#4e97fa" : "#85858e"
+                            ctx.lineWidth = (isSel ? 1.8 : 1.4) / mapBox.zoomScale
+                            mapBox.drawCountryFlat(ctx, c, mapBox.width, mapBox.height)
                         }
+                        ctx.restore()
                     }
+                }
 
-                    MouseArea {
-                        id: mapDragMa
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: mapBox.hoveredCode !== "" ? Qt.PointingHandCursor : Qt.OpenHandCursor
-                        property real dragStartX: 0
-                        property real dragStartY: 0
-                        property bool dragged: false
+                MouseArea {
+                    id: mapDragMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: mapBox.hoveredCode !== "" ? Qt.PointingHandCursor : Qt.OpenHandCursor
+                    property real dragStartX: 0
+                    property real dragStartY: 0
+                    property bool dragged: false
 
-                        onPressed: function(mouse) {
-                            var pt = mapToItem(mapBox, mouse.x, mouse.y)
-                            dragStartX = pt.x; dragStartY = pt.y; dragged = false
-                        }
-                        onPositionChanged: function(mouse) {
-                            if (pressed) {
-                                var pt = mapToItem(mapBox, mouse.x, mouse.y)
-                                var dx = pt.x - dragStartX; var dy = pt.y - dragStartY
-                                dragStartX = pt.x; dragStartY = pt.y
-                                if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragged = true
-                                mapBox.panX += dx; mapBox.panY += dy
-                                mapBox.clampPan()
-                            } else {
-                                var nx = mouse.x / mapViewport.width
-                                var ny = mouse.y / mapViewport.height
-                                var hit = mapBox.hitTestCountry(nx, ny)
-                                if (hit) {
-                                    mapBox.hoveredHitKey = hit.hitKey || hit.code || ""
-                                    mapBox.hoveredCode = hit.code || ""
-                                    mapBox.hoveredName = hit.name || hit.code || ""
-                                    var pin = mapBox.pinInfoFor(mapBox.hoveredCode)
-                                    mapBox.hoveredNodes = pin ? pin.count : 0
-                                } else {
-                                    mapBox.hoveredHitKey = ""; mapBox.hoveredCode = ""; mapBox.hoveredName = ""; mapBox.hoveredNodes = 0
-                                }
+                    onPressed: function(mouse) {
+                        dragStartX = mouse.x; dragStartY = mouse.y; dragged = false
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (pressed) {
+                            var dx = mouse.x - dragStartX; var dy = mouse.y - dragStartY
+                            dragStartX = mouse.x; dragStartY = mouse.y
+                            if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragged = true
+                            mapBox.panX += dx; mapBox.panY += dy
+                            mapBox.clampPan()
+                        } else {
+                            var nowMs = Date.now()
+                            if (nowMs - mapBox.lastHoverMs < 32 &&
+                                Math.abs(mouse.x - mapBox.lastHoverX) < 3 &&
+                                Math.abs(mouse.y - mapBox.lastHoverY) < 3) {
+                                return
                             }
-                        }
-                        onExited: { mapBox.hoveredHitKey = ""; mapBox.hoveredCode = ""; mapBox.hoveredName = ""; mapBox.hoveredNodes = 0 }
-                        onClicked: function(mouse) {
-                            if (dragged) return
-                            var nx = mouse.x / mapViewport.width
-                            var ny = mouse.y / mapViewport.height
+                            mapBox.lastHoverMs = nowMs
+                            mapBox.lastHoverX = mouse.x
+                            mapBox.lastHoverY = mouse.y
+                            var nx = (mouse.x - mapBox.panX) / Math.max(1, mapBox.width * mapBox.zoomScale)
+                            var ny = (mouse.y - mapBox.panY) / Math.max(1, mapBox.height * mapBox.zoomScale)
                             var hit = mapBox.hitTestCountry(nx, ny)
-                            if (hit && hit.code && hit.code !== "-99") {
-                                var cc = hit.code.toUpperCase()
-                                root.selectedCountry = (root.selectedCountry === cc) ? "" : cc
+                            if (hit) {
+                                mapBox.hoveredHitKey = hit.hitKey || hit.code || ""
+                                mapBox.hoveredCode = hit.code || ""
+                                mapBox.hoveredName = hit.name || hit.code || ""
+                                var pin = mapBox.pinInfoFor(mapBox.hoveredCode)
+                                mapBox.hoveredNodes = pin ? pin.count : 0
                             } else {
-                                root.selectedCountry = ""
+                                mapBox.hoveredHitKey = ""; mapBox.hoveredCode = ""; mapBox.hoveredName = ""; mapBox.hoveredNodes = 0
                             }
-                        }
-                        onWheel: function(wheel) {
-                            var factor = wheel.angleDelta.y > 0 ? 1.25 : 0.8
-                            var boxPt = mapToItem(mapBox, wheel.x, wheel.y)
-                            mapBox.setZoom(mapBox.zoomScale * factor, boxPt.x, boxPt.y)
-                            wheel.accepted = true
                         }
                     }
+                    onExited: { mapBox.hoveredHitKey = ""; mapBox.hoveredCode = ""; mapBox.hoveredName = ""; mapBox.hoveredNodes = 0 }
+                    onClicked: function(mouse) {
+                        if (dragged) return
+                        var nx = (mouse.x - mapBox.panX) / Math.max(1, mapBox.width * mapBox.zoomScale)
+                        var ny = (mouse.y - mapBox.panY) / Math.max(1, mapBox.height * mapBox.zoomScale)
+                        var hit = mapBox.hitTestCountry(nx, ny)
+                        if (hit && hit.code && hit.code !== "-99") {
+                            var cc = hit.code.toUpperCase()
+                            root.selectedCountry = (root.selectedCountry === cc) ? "" : cc
+                        } else {
+                            root.selectedCountry = ""
+                        }
+                    }
+                    onWheel: function(wheel) {
+                        var factor = wheel.angleDelta.y > 0 ? 1.25 : 0.8
+                        mapBox.setZoom(mapBox.zoomScale * factor, wheel.x, wheel.y)
+                        wheel.accepted = true
+                    }
+                }
 
-                    // Minimal Glowing Pins on Map
-                    Repeater {
-                        model: pm.mapPins || []
-                        delegate: Item {
-                            x: modelData.nx * worldCanvas.width - width / 2
-                            y: modelData.ny * worldCanvas.height - height / 2
-                            width: 18; height: 18
+                // Minimal Glowing Pins on Map (constant screen pixel size)
+                Repeater {
+                    model: pm.mapPins || []
+                    delegate: Item {
+                        x: mapBox.panX + modelData.nx * mapBox.width * mapBox.zoomScale - width / 2
+                        y: mapBox.panY + modelData.ny * mapBox.height * mapBox.zoomScale - height / 2
+                        width: 18; height: 18
 
-                            Rectangle {
-                                anchors.centerIn: parent
-                                width: modelData.active ? 16 : (pinMa.containsMouse ? 14 : 10)
-                                height: width; radius: width / 2
-                                color: modelData.active ? "#1de966" : (root.selectedCountry === modelData.country ? "#fde047" : "#4e97fa")
-                                border.color: "#111112"; border.width: 1.5
-                                ToolTip.visible: pinMa.containsMouse && Qt.application.arguments.indexOf("--screenshot") < 0
-                                ToolTip.text: pm.countryName(modelData.country) + " (" + modelData.count + ")"
-                                ToolTip.delay: 150
-                                MouseArea {
-                                    id: pinMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.selectedCountry = modelData.country
-                                }
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: modelData.active ? 16 : (pinMa.containsMouse ? 14 : 10)
+                            height: width; radius: width / 2
+                            color: modelData.active ? "#1de966" : (root.selectedCountry === modelData.country ? "#fde047" : "#4e97fa")
+                            border.color: "#111112"; border.width: 1.5
+                            ToolTip.visible: pinMa.containsMouse && Qt.application.arguments.indexOf("--screenshot") < 0
+                            ToolTip.text: pm.countryName(modelData.country) + " (" + modelData.count + ")"
+                            ToolTip.delay: 150
+                            MouseArea {
+                                id: pinMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: root.selectedCountry = modelData.country
                             }
                         }
+                    }
+                }
+
+                // Floating Top-Right Map Actions: Refresh Subscriptions & Refresh Node Locations
+                Row {
+                    anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12
+                    spacing: 6
+                    Rectangle {
+                        height: 28; radius: 4; color: subRefMa.containsMouse ? "#253042" : "#e01a1b1f"; border.color: "#363842"
+                        implicitWidth: subRefLbl.implicitWidth + 14
+                        Label { id: subRefLbl; anchors.centerIn: parent; text: pm.isRu ? "↻ Подписки" : "↻ Refresh Subs"; color: "#89b7ff"; font.pixelSize: 10; font.bold: true }
+                        ToolTip.visible: subRefMa.containsMouse
+                        ToolTip.text: pm.isRu ? "Обновить все активные подписки и список узлов" : "Refresh all enabled subscriptions and nodes"
+                        ToolTip.delay: 300
+                        MouseArea { id: subRefMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.refreshAllSubscriptions() }
+                    }
+                    Rectangle {
+                        height: 28; radius: 4; color: geoRefMa.containsMouse ? "#253042" : "#e01a1b1f"; border.color: "#363842"
+                        implicitWidth: geoRefLbl.implicitWidth + 14
+                        Label { id: geoRefLbl; anchors.centerIn: parent; text: pm.isRu ? "🌍 Локации" : "🌍 Locations"; color: "#1de966"; font.pixelSize: 10; font.bold: true }
+                        ToolTip.visible: geoRefMa.containsMouse
+                        ToolTip.text: pm.isRu ? "Переопределить страны и координаты всех узлов на карте" : "Re-resolve countries and coordinates for all nodes on the map"
+                        ToolTip.delay: 300
+                        MouseArea { id: geoRefMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.refreshNodeLocations() }
                     }
                 }
 

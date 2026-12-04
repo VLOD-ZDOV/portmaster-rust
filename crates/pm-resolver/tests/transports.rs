@@ -603,6 +603,139 @@ async fn test_doh_certificate_for_other_domain_is_rejected() {
     assert!(matches!(err, ResolveError::Http(_)), "{err:?}");
 }
 
+#[tokio::test]
+async fn test_doq_local_quic_server_roundtrip_and_cert_check() {
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer, ServerConfig};
+
+    let pki = test_pki("doq.example.test");
+    let mut server_tls_cfg = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![pki.cert_der.clone()],
+        PrivatePkcs8KeyDer::from(pki.key_der.clone()).into(),
+    )
+    .unwrap();
+    server_tls_cfg.alpn_protocols = vec![b"doq".to_vec()];
+    let quic_server_crypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_cfg).unwrap();
+    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_crypto));
+    let server_ep =
+        quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = server_ep.local_addr().unwrap().port();
+
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(incoming) = server_ep.accept().await {
+            let seen_tx = seen_tx.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut len_buf = [0u8; 2];
+                    if recv.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; len];
+                    if recv.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let q = Message::from_vec(&buf).unwrap();
+                    let _ = seen_tx.send(q.id);
+                    let resp = create_dns_response(&q, Ipv4Addr::new(9, 9, 9, 9))
+                        .to_vec()
+                        .unwrap();
+                    let _ = send.write_all(&(resp.len() as u16).to_be_bytes()).await;
+                    let _ = send.write_all(&resp).await;
+                    let _ = send.finish();
+                }
+            });
+        }
+    });
+
+    let url = format!("doq://127.0.0.1:{}?verify=doq.example.test", port);
+    let (res, _) = create_resolver(&url, SERVER_SOURCE_CONFIGURED).unwrap();
+    let resolver = res.unwrap();
+    assert_eq!(resolver.info.r#type, SERVER_TYPE_DOQ);
+
+    let conn = DoqResolver::new(resolver.clone())
+        .unwrap()
+        .with_tls_config(client_tls(&pki));
+    let reply = conn.query(Query::a("example.com")).await.unwrap();
+    assert_eq!(reply.answers.len(), 1);
+    assert_eq!(seen_rx.recv().await.unwrap(), 0);
+
+    // Compliance: DoQ is allowed when noInsecureProtocols is enabled.
+    let settings = Arc::new(StaticSettings::new(pm_resolver::settings::SettingValues {
+        no_insecure_protocols: true,
+        ..Default::default()
+    }));
+    let databases = Arc::new(pm_database::Databases::without_disk());
+    databases.register_injected("cache", "Cache database").unwrap();
+    databases
+        .inject("cache", Box::new(pm_database::MemoryStorage::new()))
+        .unwrap();
+    let svc = ResolverService::new(
+        settings,
+        Arc::new(StaticEnvironment::default()),
+        NameRecordStore::new(databases.interface(pm_resolver::namerecord::record_interface_options())),
+    );
+    assert!(svc
+        .check_resolver_compliance(&resolver, &Query::a("example.com"))
+        .is_ok());
+
+    // Certificate mismatch is rejected.
+    let bad_url = format!("doq://127.0.0.1:{}?verify=other.example.test", port);
+    let (bad_res, _) = create_resolver(&bad_url, SERVER_SOURCE_CONFIGURED).unwrap();
+    let bad_conn = DoqResolver::new(bad_res.unwrap())
+        .unwrap()
+        .with_tls_config(client_tls(&pki));
+    let err = bad_conn.query(Query::a("example.com")).await.unwrap_err();
+    assert!(matches!(err, ResolveError::Tls(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_dns_resolvers_probe_latency_and_ips() {
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = listener.recv_from(&mut buf).await {
+            if let Ok(q) = Message::from_vec(&buf[..n]) {
+                let resp = create_dns_response(&q, Ipv4Addr::new(142, 250, 74, 46))
+                    .to_vec()
+                    .unwrap();
+                let _ = listener.send_to(&resp, peer).await;
+            }
+        }
+    });
+
+    let settings = Arc::new(StaticSettings::new(pm_resolver::settings::SettingValues {
+        nameservers: vec![format!("dns://127.0.0.1:{}?name=LocalTest", port)],
+        ..Default::default()
+    }));
+    let databases = Arc::new(pm_database::Databases::without_disk());
+    databases.register_injected("cache", "Cache database").unwrap();
+    databases
+        .inject("cache", Box::new(pm_database::MemoryStorage::new()))
+        .unwrap();
+    let svc = ResolverService::new(
+        settings,
+        Arc::new(StaticEnvironment::default()),
+        NameRecordStore::new(databases.interface(pm_resolver::namerecord::record_interface_options())),
+    );
+    svc.load_resolvers();
+
+    let results = svc.test_resolvers("google.com").await;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].ok, "{:?}", results[0]);
+    assert_eq!(results[0].name, "LocalTest");
+    assert_eq!(results[0].ips, vec!["142.250.74.46"]);
+}
+
 /// Live test: `cargo test -p pm-resolver -- --ignored`. Needs outbound 853 and 443.
 #[tokio::test]
 #[ignore]

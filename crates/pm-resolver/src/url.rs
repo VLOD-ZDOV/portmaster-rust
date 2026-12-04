@@ -6,8 +6,9 @@ use url::{Host, Url};
 use crate::error::ParseResolverError;
 use crate::model::{
     IpScope, Resolver, ResolverInfo, BLOCK_DETECTION_DISABLED, BLOCK_DETECTION_EMPTY_ANSWER,
-    BLOCK_DETECTION_REFUSED, BLOCK_DETECTION_ZERO_IP, HTTPS_PROTOCOL, SERVER_SOURCE_OPERATING_SYSTEM,
-    SERVER_TYPE_DNS, SERVER_TYPE_DOH, SERVER_TYPE_DOT, SERVER_TYPE_TCP, TLS_PROTOCOL,
+    BLOCK_DETECTION_REFUSED, BLOCK_DETECTION_ZERO_IP, HTTPS_PROTOCOL, QUIC_PROTOCOL,
+    SERVER_SOURCE_OPERATING_SYSTEM, SERVER_TYPE_DNS, SERVER_TYPE_DOH, SERVER_TYPE_DOQ,
+    SERVER_TYPE_DOT, SERVER_TYPE_TCP, TLS_PROTOCOL,
 };
 
 pub const PARAMETER_NAME: &str = "name";
@@ -199,11 +200,12 @@ pub fn create_resolver_with_local_net(
 
     let scheme = parsed_url.scheme();
     let normalized_scheme = match scheme {
-        SERVER_TYPE_DNS | SERVER_TYPE_DOT | SERVER_TYPE_DOH | SERVER_TYPE_TCP => {
+        SERVER_TYPE_DNS | SERVER_TYPE_DOT | SERVER_TYPE_DOH | SERVER_TYPE_DOQ | SERVER_TYPE_TCP => {
             scheme.to_string()
         }
         HTTPS_PROTOCOL => SERVER_TYPE_DOH.to_string(),
         TLS_PROTOCOL => SERVER_TYPE_DOT.to_string(),
+        QUIC_PROTOCOL => SERVER_TYPE_DOQ.to_string(),
         _ => return Err(ParseResolverError::InvalidScheme(scheme.to_string())),
     };
 
@@ -232,6 +234,7 @@ pub fn create_resolver_with_local_net(
     if hostname_is_domain
         && normalized_scheme != SERVER_TYPE_DOH
         && normalized_scheme != SERVER_TYPE_DOT
+        && normalized_scheme != SERVER_TYPE_DOQ
     {
         return Err(ParseResolverError::InvalidIp(hostname));
     }
@@ -274,7 +277,10 @@ pub fn create_resolver_with_local_net(
     let verify_domain = query_map.get(PARAMETER_VERIFY).cloned().unwrap_or_default();
     let param_server_ip = query_map.get(PARAMETER_IP).cloned().unwrap_or_default();
 
-    if normalized_scheme == SERVER_TYPE_DOT || normalized_scheme == SERVER_TYPE_DOH {
+    if normalized_scheme == SERVER_TYPE_DOT
+        || normalized_scheme == SERVER_TYPE_DOH
+        || normalized_scheme == SERVER_TYPE_DOQ
+    {
         if hostname_is_domain && !verify_domain.is_empty() {
             return Err(ParseResolverError::DomainViaBothHostnameAndVerify);
         }
@@ -375,7 +381,7 @@ fn default_port(port: Option<u16>, scheme: &str) -> Result<u16, ParseResolverErr
     match scheme {
         SERVER_TYPE_DNS | SERVER_TYPE_TCP => Ok(53),
         SERVER_TYPE_DOH => Ok(443),
-        SERVER_TYPE_DOT => Ok(853),
+        SERVER_TYPE_DOT | SERVER_TYPE_DOQ => Ok(853),
         _ => Err(ParseResolverError::CannotDeterminePort(scheme.to_string())),
     }
 }

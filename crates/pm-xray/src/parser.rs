@@ -1268,23 +1268,23 @@ pub fn node_id(subscription_id: &str, raw: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// Parses one profile into a UI-ready node. The country is taken from the
-/// profile name first, then from `pm_geoip` (resolving DNS if necessary).
-/// Coordinates (latitude/longitude) are populated so nodes render accurately on the world map.
-pub fn parse_profile(
-    raw: &str,
-    subscription_id: &str,
+/// Resolves country code, name, and coordinates for a node. When `prefer_geoip`
+/// is true (used by manual geo refresh), an IP/GeoIP match overrides name-based
+/// guesses; otherwise name hints take precedence and GeoIP fills gaps/coordinates.
+pub fn resolve_node_geolocation(
+    name: &str,
+    address: &str,
     geoip: Option<&GeoIp>,
-) -> Result<XrayNode, ParseError> {
-    let parsed = parse_link(raw)?;
-    let (mut country_code, mut country_name) = country_from_name(&parsed.name).unwrap_or_default();
+    prefer_geoip: bool,
+) -> (String, String, Option<f64>, Option<f64>) {
+    let (mut country_code, mut country_name) = country_from_name(name).unwrap_or_default();
     let mut latitude = None;
     let mut longitude = None;
 
     if let Some(geoip) = geoip {
-        if let Some(ip) = resolve_ip(&parsed.address) {
+        if let Some(ip) = resolve_ip(address) {
             if let Ok(location) = geoip.get_location(ip) {
-                if country_code.is_empty() && !location.country.code.is_empty() {
+                if !location.country.code.is_empty() && (prefer_geoip || country_code.is_empty()) {
                     country_code = location.country.code.clone();
                     country_name = country_info(&location.country.code)
                         .map(|info| info.name.clone())
@@ -1309,6 +1309,21 @@ pub fn parse_profile(
             }
         }
     }
+
+    (country_code, country_name, latitude, longitude)
+}
+
+/// Parses one profile into a UI-ready node. The country is taken from the
+/// profile name first, then from `pm_geoip` (resolving DNS if necessary).
+/// Coordinates (latitude/longitude) are populated so nodes render accurately on the world map.
+pub fn parse_profile(
+    raw: &str,
+    subscription_id: &str,
+    geoip: Option<&GeoIp>,
+) -> Result<XrayNode, ParseError> {
+    let parsed = parse_link(raw)?;
+    let (country_code, country_name, latitude, longitude) =
+        resolve_node_geolocation(&parsed.name, &parsed.address, geoip, false);
 
     Ok(XrayNode {
         id: node_id(subscription_id, raw),

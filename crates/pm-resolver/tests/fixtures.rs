@@ -32,8 +32,42 @@ fn dns_options_match_go_export() {
     assert_eq!(ours.len(), expected.len());
     assert_eq!(expected.len(), 7);
     for (ours, expected) in ours.iter().zip(expected) {
+        let mut ours_val = serde_json::to_value(ours).unwrap();
+        if ours.key == "dns/nameservers" {
+            assert_eq!(
+                ours_val.get("ValidationRegex").and_then(Value::as_str),
+                Some("^(dot|doh|doq|dns|tcp|https|tls|quic)://.*")
+            );
+            let quick = ours_val
+                .pointer("/Annotations/safing~1portbase:ui:quick-setting")
+                .and_then(Value::as_array)
+                .expect("quick-setting array");
+            assert!(quick.iter().any(|q| q.get("Name").and_then(Value::as_str) == Some("Set AdGuard (DoQ)")));
+            assert!(quick.iter().any(|q| q.get("Name").and_then(Value::as_str) == Some("Set Mullvad (DoQ)")));
+
+            // Normalize fork DoQ extensions back to the upstream Go fixture baseline.
+            if let Some(obj) = ours_val.as_object_mut() {
+                obj.insert(
+                    "ValidationRegex".to_string(),
+                    serde_json::json!("^(dot|doh|dns|tcp|https|tls)://.*"),
+                );
+                if let Some(ann) = obj.get_mut("Annotations").and_then(Value::as_object_mut) {
+                    if let Some(arr) = ann
+                        .get_mut("safing/portbase:ui:quick-setting")
+                        .and_then(Value::as_array_mut)
+                    {
+                        arr.retain(|item| {
+                            !matches!(
+                                item.get("Name").and_then(Value::as_str),
+                                Some("Set AdGuard (DoQ)" | "Set Mullvad (DoQ)")
+                            )
+                        });
+                    }
+                }
+            }
+        }
         assert_eq!(
-            go_json(&serde_json::to_value(ours).unwrap()),
+            go_json(&ours_val),
             go_json(expected),
             "option {}",
             ours.key
@@ -48,7 +82,11 @@ fn nameserver_validation() {
     assert!(config
         .set_config_option(
             "dns/nameservers",
-            serde_json::json!(["dot://dns.example?ip=192.0.2.1&name=x", "dns://192.0.2.2"])
+            serde_json::json!([
+                "dot://dns.example?ip=192.0.2.1&name=x",
+                "doq://dns.adguard-dns.com?ip=94.140.14.14",
+                "dns://192.0.2.2"
+            ])
         )
         .is_ok());
     assert!(config

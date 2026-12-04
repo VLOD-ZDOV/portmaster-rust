@@ -34,11 +34,11 @@ pub use dns_check::ResolverDnsCheck;
 pub use error::{ParseResolverError, ResolveError};
 pub use model::{
     IpScope, Resolver, ResolverInfo, Scope, BLOCK_DETECTION_DISABLED, BLOCK_DETECTION_EMPTY_ANSWER,
-    BLOCK_DETECTION_REFUSED, BLOCK_DETECTION_ZERO_IP, HTTPS_PROTOCOL, SERVER_SOURCE_CONFIGURED,
-    SERVER_SOURCE_ENV, SERVER_SOURCE_ETW, SERVER_SOURCE_FIREWALL, SERVER_SOURCE_MDNS,
-    SERVER_SOURCE_OPERATING_SYSTEM, SERVER_SOURCE_SYSTEMD, SERVER_TYPE_DNS, SERVER_TYPE_DOH,
-    SERVER_TYPE_DOT, SERVER_TYPE_ENV, SERVER_TYPE_FIREWALL, SERVER_TYPE_MDNS, SERVER_TYPE_MONITOR,
-    SERVER_TYPE_TCP, TLS_PROTOCOL,
+    BLOCK_DETECTION_REFUSED, BLOCK_DETECTION_ZERO_IP, HTTPS_PROTOCOL, QUIC_PROTOCOL,
+    SERVER_SOURCE_CONFIGURED, SERVER_SOURCE_ENV, SERVER_SOURCE_ETW, SERVER_SOURCE_FIREWALL,
+    SERVER_SOURCE_MDNS, SERVER_SOURCE_OPERATING_SYSTEM, SERVER_SOURCE_SYSTEMD, SERVER_TYPE_DNS,
+    SERVER_TYPE_DOH, SERVER_TYPE_DOQ, SERVER_TYPE_DOT, SERVER_TYPE_ENV, SERVER_TYPE_FIREWALL,
+    SERVER_TYPE_MDNS, SERVER_TYPE_MONITOR, SERVER_TYPE_TCP, TLS_PROTOCOL,
 };
 pub use env::{Environment, Nameserver, StaticEnvironment, SystemEnvironment};
 pub use ipinfo::{IpInfo, IpInfoStore, ResolvedDomain};
@@ -47,7 +47,7 @@ pub use query_error::{QueryError, ResolveFailure};
 pub use rrcache::RRCache;
 pub use service::ResolverService;
 pub use settings::{ConfigSettings, Settings, StaticSettings};
-pub use transports::{HttpsResolver, PlainResolver, TcpResolver};
+pub use transports::{DoqResolver, HttpsResolver, PlainResolver, TcpResolver};
 pub use url::{
     check_search_scope, configure_search_domains, create_resolver, create_resolver_with_local_net,
     format_host_and_port,
@@ -61,6 +61,7 @@ pub fn resolver_conn_factory(resolver: &Resolver) -> Result<Arc<dyn ResolverConn
         SERVER_TYPE_TCP => Ok(Arc::new(TcpResolver::new_tcp(resolver.clone()))),
         SERVER_TYPE_DOT => Ok(Arc::new(TcpResolver::new_dot(resolver.clone()))),
         SERVER_TYPE_DOH => Ok(Arc::new(HttpsResolver::new(resolver.clone())?)),
+        SERVER_TYPE_DOQ => Ok(Arc::new(DoqResolver::new(resolver.clone())?)),
         other => Err(ResolveError::Failure(format!(
             "unsupported resolver connection type: {}",
             other

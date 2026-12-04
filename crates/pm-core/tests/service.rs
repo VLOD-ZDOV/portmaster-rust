@@ -1341,6 +1341,17 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
         .expect("unidentified process targeting per-app xray node port must be blocked");
     assert_eq!(blocked_extra.verdict, Verdict::Block);
 
+    // 3. Active tracked xray-rust PID is exempt from Secure DNS bypass checks,
+    // while a spoofed process with a different PID is not.
+    assert!(
+        pm_firewall::FirewallEnv::is_internal_tunnel_process(&*service.firewall.env, &real_xray),
+        "real tracked Xray PID must be exempt from Secure DNS bypass checks"
+    );
+    assert!(
+        !pm_firewall::FirewallEnv::is_internal_tunnel_process(&*service.firewall.env, &spoofed),
+        "spoofed xray-rust process with mismatched PID must NOT be exempt"
+    );
+
     service.tunnel_proxies.stop();
     let _ = std::fs::remove_dir_all(&data_dir);
 }

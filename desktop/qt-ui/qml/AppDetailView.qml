@@ -7,16 +7,64 @@ Item {
     signal goBack()
     signal openNetworkSettings()
     signal openRuleBuilder(string appKey, string settingKey, string mode)
+    signal openChartDetail(string title)
 
     property int activeTab: 0 // 0=Connections, 1=Rules, 2=Settings, 3=Details
     property var app: pm.selectedApp
+    property string lastAppKey: ""
     property string ruleDir: "+"
     property string testPathInput: ""
     property string testPathResult: ""
     property string appSetSearch: ""
     property string appSetFilter: "all" // "all" | "custom" | "filter" | "spn" | "history"
-    property int appMaxExpertise: 2
+    property int appMaxExpertise: pm.settingsExpertise
     property bool confirmDelete: false
+
+    function preserveListModel(lv, nextModel, resetScroll) {
+        if (!lv) return
+        var prevY = lv.contentY
+        lv.model = nextModel
+        if (resetScroll) {
+            lv.positionViewAtBeginning()
+        } else {
+            var restore = function() {
+                if (!lv) return
+                var oY = lv.originY || 0
+                var maxY = oY + Math.max(0, lv.contentHeight - lv.height)
+                lv.contentY = Math.max(oY, Math.min(maxY, prevY))
+            }
+            restore()
+            Qt.callLater(restore)
+        }
+    }
+
+    function refreshAllLists(resetScroll) {
+        preserveListModel(appSettingsList, root.filteredAppSettings(), resetScroll)
+        preserveListModel(appConnsList, pm.selectedAppConnections || [], resetScroll)
+        preserveListModel(appRulesList, (root.app && root.app.rules) ? root.app.rules : [], resetScroll)
+    }
+
+    onAppSetSearchChanged: preserveListModel(appSettingsList, root.filteredAppSettings(), true)
+    onAppSetFilterChanged: preserveListModel(appSettingsList, root.filteredAppSettings(), true)
+
+    Connections {
+        target: pm
+        function onSelectedAppChanged() {
+            var curKey = (pm.selectedApp && pm.selectedApp.key) ? pm.selectedApp.key : ""
+            var switched = (curKey !== root.lastAppKey)
+            if (switched) {
+                root.lastAppKey = curKey
+                root.confirmDelete = false
+                root.testPathInput = ""
+                root.testPathResult = ""
+                if (pathPatternField) pathPatternField.text = (pm.selectedApp && pm.selectedApp.path) ? pm.selectedApp.path : ""
+            }
+            root.refreshAllLists(switched)
+        }
+        function onSettingsChanged() { root.preserveListModel(appSettingsList, root.filteredAppSettings(), false) }
+        function onLangChanged() { root.preserveListModel(appSettingsList, root.filteredAppSettings(), false) }
+        function onSettingsExpertiseChanged() { root.preserveListModel(appSettingsList, root.filteredAppSettings(), true) }
+    }
 
     function filteredAppSettings() {
         var list = pm.selectedAppSettings || []
@@ -483,6 +531,7 @@ Item {
                             showAxes: true
                             dataMode: pm.chartDataMode
                             bins: pm.selectedAppChartBins
+                            onChartClicked: root.openChartDetail((root.app.name || "App") + " — " + (pm.isRu ? "детализация графика" : "Chart Details"))
                         }
                     }
                 }
@@ -520,13 +569,14 @@ Item {
                         }
 
                         ListView {
+                            id: appConnsList
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true
                             spacing: 4
-                            model: pm.selectedAppConnections
                             ScrollBar.vertical: PmScrollBar {}
                             PmWheelHelper {}
+                            Component.onCompleted: root.preserveListModel(appConnsList, pm.selectedAppConnections || [], true)
 
                             delegate: Rectangle {
                                 width: ListView.view.width
@@ -730,13 +780,14 @@ Item {
                     border.color: "#26262a"
 
                     ListView {
+                        id: appRulesList
                         anchors.fill: parent
                         anchors.margins: 8
                         clip: true
                         spacing: 4
-                        model: app.rules || []
                         ScrollBar.vertical: PmScrollBar {}
                         PmWheelHelper {}
+                        Component.onCompleted: root.preserveListModel(appRulesList, (root.app && root.app.rules) ? root.app.rules : [], true)
 
                         delegate: Rectangle {
                             width: ListView.view.width
@@ -939,11 +990,11 @@ Item {
                         ]
                         delegate: Rectangle {
                             height: 28; radius: 4
-                            color: root.appMaxExpertise === modelData.lvl ? "#2c2f3a" : "#1c1c1e"
-                            border.color: root.appMaxExpertise === modelData.lvl ? "#4e97fa" : "#2a2a2e"
+                            color: pm.settingsExpertise === modelData.lvl ? "#2c2f3a" : "#1c1c1e"
+                            border.color: pm.settingsExpertise === modelData.lvl ? "#4e97fa" : "#2a2a2e"
                             implicitWidth: aeLbl.implicitWidth + 12
                             Label { id: aeLbl; anchors.centerIn: parent; text: modelData.label; color: "#ffffff"; font.pixelSize: 10 }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.appMaxExpertise = modelData.lvl }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.setSettingsExpertise(modelData.lvl) }
                         }
                     }
                 }
@@ -954,10 +1005,11 @@ Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
+                    cacheBuffer: 1000
                     spacing: 8
-                    model: root.filteredAppSettings()
                     ScrollBar.vertical: PmScrollBar {}
-                    PmWheelHelper {}
+                    PmWheelHelper { stepSize: 195 }
+                    Component.onCompleted: root.preserveListModel(appSettingsList, root.filteredAppSettings(), true)
 
                     delegate: SettingCard {
                         width: ListView.view.width - 10
@@ -995,12 +1047,70 @@ Item {
                         columns: 2
                         columnSpacing: 20
                         rowSpacing: 8
-                        Label { text: "Profile Key:"; color: "#76767e"; font.pixelSize: 12 }
+                        Label { text: pm.isRu ? "Ключ профиля:" : "Profile Key:"; color: "#76767e"; font.pixelSize: 12 }
                         Label { text: app.key || "-"; color: "#ffffff"; font.pixelSize: 12; font.family: "monospace" }
-                        Label { text: "Binary / Linked Path:"; color: "#76767e"; font.pixelSize: 12 }
+                        Label { text: pm.isRu ? "Путь к бинарнику / маска:" : "Binary / Path Pattern:"; color: "#76767e"; font.pixelSize: 12 }
                         Label { text: app.path || "-"; color: "#cacaca"; font.pixelSize: 12; font.family: "monospace" }
-                        Label { text: "Fingerprints:"; color: "#76767e"; font.pixelSize: 12 }
+                        Label { text: pm.isRu ? "Отпечатки (Fingerprints):" : "Fingerprints:"; color: "#76767e"; font.pixelSize: 12 }
                         Label { text: String(app.fpCount !== undefined ? app.fpCount : 0); color: "#cacaca"; font.pixelSize: 12 }
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: "#28282c" }
+
+                    // Path / Wildcard (*) Pattern Editor (e.g. versioned Discord/Electron paths)
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label { text: pm.isRu ? "Маска пути (*) для обновляемых программ" : "Wildcard Path Pattern (*) for Auto-Updating Apps"; color: "#ffffff"; font.pixelSize: 14; font.bold: true }
+                        Label {
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            text: pm.isRu
+                                  ? "Используйте * (любые символы) или ? (1 символ), чтобы профиль не слетал после обновления версии (например: /opt/discord/app-*/Discord или C:\\Users\\*\\AppData\\Local\\Discord\\app-*\\Discord.exe)."
+                                  : "Use * (any characters) or ? (single char) so profiles survive versioned path changes (e.g. /opt/discord/app-*/Discord or C:\\Users\\*\\AppData\\Local\\Discord\\app-*\\Discord.exe)."
+                            color: "#888890"; font.pixelSize: 11
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            TextField {
+                                id: pathPatternField
+                                Layout.fillWidth: true
+                                text: app.path || ""
+                                placeholderText: app.path || (pm.isRu ? "/путь/к/app-*/бинарнику" : "/path/to/app-*/binary")
+                                placeholderTextColor: "#66666e"
+                                color: "#ffffff"; font.pixelSize: 12; font.family: "monospace"
+                                background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
+                            }
+                            Rectangle {
+                                height: 30; radius: 4; color: "#222634"; border.color: "#3b5680"
+                                implicitWidth: wVerLbl.implicitWidth + 14
+                                Label { id: wVerLbl; anchors.centerIn: parent; text: pm.isRu ? "Версия → *" : "Version → *"; color: "#89b7ff"; font.pixelSize: 11; font.bold: true }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        var p = (pathPatternField.text || app.path || "").trim()
+                                        if (p === "") return
+                                        // Replace versioned folders/tags like app-1.0.9165, /1.2.3/, or v1.2.3 with wildcards.
+                                        p = p.replace(/(app[-_]?)[0-9]+(?:\.[0-9]+)+/gi, "$1*")
+                                        p = p.replace(/([\/\\])[vV]?[0-9]+(?:\.[0-9]+){1,4}(?=[\/\\]|$)/g, "$1*")
+                                        pathPatternField.text = p
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                height: 30; radius: 4; color: "#1b4d8c"
+                                implicitWidth: savePathLbl.implicitWidth + 16
+                                Label { id: savePathLbl; anchors.centerIn: parent; text: pm.isRu ? "Сохранить путь" : "Save Path"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (app.key && pathPatternField.text.trim() !== "") {
+                                            pm.updateAppPathPattern(app.key, pathPatternField.text.trim(), pathPatternField.text.indexOf("*") >= 0 || pathPatternField.text.indexOf("?") >= 0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#28282c" }
@@ -1008,8 +1118,8 @@ Item {
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 8
-                        Label { text: pm.isRu ? "Тестер пути профиля (#2166)" : "Profile Path Matcher Tester (#2166)"; color: "#ffffff"; font.pixelSize: 14; font.bold: true }
-                        Label { text: pm.isRu ? "Проверьте, попадёт ли конкретный исполняемый файл под этот профиль." : "Check whether a binary path matches this profile's LinkedPath or Fingerprints."; color: "#888890"; font.pixelSize: 12 }
+                        Label { text: pm.isRu ? "Тестер пути профиля" : "Profile Path Matcher Tester"; color: "#ffffff"; font.pixelSize: 14; font.bold: true }
+                        Label { text: pm.isRu ? "Проверьте, попадёт ли конкретный исполняемый файл под этот профиль (включая маску *)." : "Check whether a binary path matches this profile's LinkedPath, wildcard * pattern, or Fingerprints."; color: "#888890"; font.pixelSize: 12 }
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 10
@@ -1020,7 +1130,7 @@ Item {
                                     root.testPathInput = text
                                     root.testPathResult = app.key ? pm.testAppPath(app.key, text) : ""
                                 }
-                                placeholderText: "/usr/bin/curl"
+                                placeholderText: app.path || (pm.isRu ? "/путь/к/бинарнику" : "/path/to/binary")
                                 placeholderTextColor: "#66666e"
                                 color: "#ffffff"; font.pixelSize: 12; font.family: "monospace"
                                 background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }

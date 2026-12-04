@@ -56,6 +56,30 @@ fn test_valid_schemes_and_default_ports() {
     let r = res.unwrap();
     assert_eq!(r.info.r#type, SERVER_TYPE_DOH);
     assert_eq!(r.info.port, 443);
+
+    // DoQ (DNS over QUIC, RFC 9250)
+    let (res, skip) = create_resolver(
+        "doq://dns.adguard-dns.com?ip=94.140.14.14&name=AdGuard",
+        SERVER_SOURCE_CONFIGURED,
+    )
+    .unwrap();
+    assert!(!skip);
+    let r = res.unwrap();
+    assert_eq!(r.info.r#type, SERVER_TYPE_DOQ);
+    assert_eq!(r.info.port, 853);
+    assert_eq!(r.info.domain, "dns.adguard-dns.com");
+    assert_eq!(r.server_address, "94.140.14.14:853");
+
+    // Alias: quic -> doq
+    let (res, skip) = create_resolver(
+        "quic://dns.adguard-dns.com:8853?ip=94.140.14.14",
+        SERVER_SOURCE_CONFIGURED,
+    )
+    .unwrap();
+    assert!(!skip);
+    let r = res.unwrap();
+    assert_eq!(r.info.r#type, SERVER_TYPE_DOQ);
+    assert_eq!(r.info.port, 8853);
 }
 
 #[test]

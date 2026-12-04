@@ -87,6 +87,13 @@ if [[ "${ACTION}" == "restore" ]]; then
     cp -af "${LATEST_BACKUP}/portmaster-qt" "${INSTALL_DIR}/portmaster-qt"
     chmod 755 "${INSTALL_DIR}/portmaster-qt"
   fi
+  for xbin in xray-rust xray; do
+    if [[ -f "${LATEST_BACKUP}/${xbin}" ]]; then
+      cp -af "${LATEST_BACKUP}/${xbin}" "${INSTALL_DIR}/${xbin}"
+      chown root:root "${INSTALL_DIR}/${xbin}" || true
+      chmod 755 "${INSTALL_DIR}/${xbin}"
+    fi
+  done
   if [[ -f "${LATEST_BACKUP}/portmaster.zip" ]]; then
     cp -af "${LATEST_BACKUP}/portmaster.zip" "${INSTALL_DIR}/portmaster.zip"
   fi
@@ -303,7 +310,7 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 CURRENT_BACKUP="${BACKUP_DIR}/${STAMP}"
 mkdir -p "${CURRENT_BACKUP}"
 
-for target_file in portmaster-core portmaster-core-rs portmaster-core-go portmaster portmaster-qt portmaster.zip; do
+for target_file in portmaster-core portmaster-core-rs portmaster-core-go portmaster portmaster-qt portmaster.zip xray-rust xray; do
   if [[ -f "${INSTALL_DIR}/${target_file}" ]]; then
     cp -af "${INSTALL_DIR}/${target_file}" "${CURRENT_BACKUP}/"
   fi
@@ -514,6 +521,28 @@ rm -rf "${DATA_DIR}/portmaster.zip" "${DATA_DIR}/assets.zip" "${DATA_DIR}/rust-u
 chmod 755 "${INSTALL_DIR}" "${DATA_DIR}"
 mkdir -p "${DATA_DIR}/databases" "${DATA_DIR}/log" "${DATA_DIR}/xray"
 chmod 700 "${DATA_DIR}/databases" "${DATA_DIR}/log" "${DATA_DIR}/xray"
+
+# Preserve or migrate xray-rust binary into trusted INSTALL_DIR so upgrades never lose it.
+if [[ -s "${INSTALL_DIR}/xray-rust" ]]; then
+  chown root:root "${INSTALL_DIR}/xray-rust" || true
+  chmod 755 "${INSTALL_DIR}/xray-rust"
+  echo "[+] Preserved existing xray-rust in ${INSTALL_DIR}/xray-rust"
+else
+  for candidate_xray in \
+    "${DATA_DIR}/xray/xray-rust" \
+    "/opt/safing/portmaster/xray-rust" \
+    "/opt/xray-rust/xray-rust" \
+    "/usr/local/bin/xray-rust" \
+    "/usr/bin/xray-rust"; do
+    if [[ -f "${candidate_xray}" && -s "${candidate_xray}" && "${candidate_xray}" != "${INSTALL_DIR}/xray-rust" ]]; then
+      cp -af "${candidate_xray}" "${INSTALL_DIR}/xray-rust"
+      chown root:root "${INSTALL_DIR}/xray-rust" || true
+      chmod 755 "${INSTALL_DIR}/xray-rust"
+      echo "[+] Migrated xray-rust from ${candidate_xray} to ${INSTALL_DIR}/xray-rust"
+      break
+    fi
+  done
+fi
 
 # Sanitize configuration only for the known old default. Do not silently
 # rewrite a custom listen address or turn off the user's internet blocking.

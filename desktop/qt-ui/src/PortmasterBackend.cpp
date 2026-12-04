@@ -808,6 +808,7 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
       m_iconNotifyTimer(new QTimer(this)) {
     if (m_demoMode) {
         m_ru = false;
+        m_settingsExpertise = 2;
         m_hwAccel = true;
         m_onlyNowApps = false;
         m_dashboardChartInternetOnly = true;
@@ -816,6 +817,7 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
     } else {
         QSettings qs(QStringLiteral("portmaster"), QStringLiteral("qt-ui"));
         m_ru = qs.value(QStringLiteral("lang"), QStringLiteral("ru")).toString() == QLatin1String("ru");
+        m_settingsExpertise = qBound(0, qs.value(QStringLiteral("settingsExpertise"), 1).toInt(), 2);
         m_hwAccel = qs.value(QStringLiteral("hwAccel"), true).toBool();
         m_onlyNowApps = qs.value(QStringLiteral("onlyNowApps"), false).toBool();
         m_dashboardChartInternetOnly = qs.value(QStringLiteral("dashboardChartInternetOnly"), true).toBool();
@@ -1097,6 +1099,29 @@ bool PortmasterBackend::autoConnectXray() const {
 
 bool PortmasterBackend::xrayAutoUpdate() const {
     return effectiveValue(QStringLiteral("xray/autoUpdate")).toBool(false);
+}
+
+QString PortmasterBackend::xrayGeodataSource() const {
+    const QString src = effectiveValue(QStringLiteral("xray/geodataSource")).toString(QStringLiteral("loyalsoldier")).trimmed().toLower();
+    return src.isEmpty() ? QStringLiteral("loyalsoldier") : src;
+}
+
+QString PortmasterBackend::xrayGeoipUrl() const {
+    return effectiveValue(QStringLiteral("xray/geoipUrl")).toString().trimmed();
+}
+
+QString PortmasterBackend::xrayGeositeUrl() const {
+    return effectiveValue(QStringLiteral("xray/geositeUrl")).toString().trimmed();
+}
+
+void PortmasterBackend::setSettingsExpertise(int level) {
+    const int clamped = qBound(0, level, 2);
+    if (m_settingsExpertise == clamped) return;
+    m_settingsExpertise = clamped;
+    if (!m_demoMode) {
+        QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("settingsExpertise"), clamped);
+    }
+    emit settingsExpertiseChanged();
 }
 
 bool PortmasterBackend::historyEnabled() const {
@@ -2064,6 +2089,12 @@ void PortmasterBackend::rebuildAppsCache() {
         int sessionTotal = 0;
         int alive = 0;
         int blocked = 0;
+        int xrayLive = 0;
+        int directLive = 0;
+        int blockedLive = 0;
+        int xraySession = 0;
+        int directSession = 0;
+        int blockedSession = 0;
         qint64 maxRx = 0;
         qint64 maxTx = 0;
     };
@@ -2082,13 +2113,25 @@ void PortmasterBackend::rebuildAppsCache() {
         const bool inSession = isAlive || c.session;
         const QString& vd = c.verdict;
         const bool isBlk = (vd == QLatin1String("block") || vd == QLatin1String("drop") || vd == QLatin1String("failed"));
+        const bool isXray = !isBlk && (c.tunneled || vd == QLatin1String("tunneled"));
+        const bool isDirect = !isBlk && !isXray;
 
         auto accum = [&](ConnAgg& a) {
             ++a.total;
-            if (inSession) ++a.sessionTotal;
+            if (inSession) {
+                ++a.sessionTotal;
+                if (isBlk) ++a.blockedSession;
+                else if (isXray) ++a.xraySession;
+                else if (isDirect) ++a.directSession;
+            }
             a.maxRx = qMax(a.maxRx, rxVal);
             a.maxTx = qMax(a.maxTx, txVal);
-            if (isAlive) ++a.alive;
+            if (isAlive) {
+                ++a.alive;
+                if (isBlk) ++a.blockedLive;
+                else if (isXray) ++a.xrayLive;
+                else if (isDirect) ++a.directLive;
+            }
             if (isBlk) ++a.blocked;
         };
         if (!bareCp.isEmpty()) accum(aggById[bareCp]);
@@ -2139,26 +2182,36 @@ void PortmasterBackend::rebuildAppsCache() {
         qint64 rx = static_cast<qint64>(p.value(QStringLiteral("Stats")).toObject().value(QStringLiteral("BytesReceived")).toDouble());
         qint64 tx = static_cast<qint64>(p.value(QStringLiteral("Stats")).toObject().value(QStringLiteral("BytesSent")).toDouble());
         int totalSeen = 0, sessionSeen = 0, blockedSeen = 0;
+        int xrayLive = 0, directLive = 0, blockedLive = 0;
+        int xraySession = 0, directSession = 0, blockedSession = 0;
+
+        auto applyAgg = [&](const ConnAgg& agg) {
+            totalSeen = agg.total;
+            sessionSeen = agg.sessionTotal;
+            blockedSeen = agg.blocked;
+            liveActive += agg.alive;
+            xrayLive = agg.xrayLive;
+            directLive = agg.directLive;
+            blockedLive = agg.blockedLive;
+            xraySession = agg.xraySession;
+            directSession = agg.directSession;
+            blockedSession = agg.blockedSession;
+            rx = qMax(rx, agg.maxRx);
+            tx = qMax(tx, agg.maxTx);
+        };
 
         auto idIt = aggById.constFind(id);
         if (idIt != aggById.constEnd()) {
-            totalSeen = idIt->total;
-            sessionSeen = idIt->sessionTotal;
-            blockedSeen = idIt->blocked;
-            liveActive += idIt->alive;
-            rx = qMax(rx, idIt->maxRx);
-            tx = qMax(tx, idIt->maxTx);
+            applyAgg(*idIt);
         } else if (!name.isEmpty()) {
             auto nIt = aggByName.constFind(name.toLower());
             if (nIt != aggByName.constEnd()) {
-                totalSeen = nIt->total;
-                sessionSeen = nIt->sessionTotal;
-                blockedSeen = nIt->blocked;
-                liveActive += nIt->alive;
-                rx = qMax(rx, nIt->maxRx);
-                tx = qMax(tx, nIt->maxTx);
+                applyAgg(*nIt);
             }
         }
+        const int xrayCount = m_onlyNowApps ? xrayLive : xraySession;
+        const int directCount = m_onlyNowApps ? directLive : directSession;
+        const int blockedCount = m_onlyNowApps ? blockedLive : blockedSession;
         const bool isSessionActive = liveActive > 0 || sessionSeen > 0;
         const bool showInActive = m_onlyNowApps ? (liveActive > 0) : isSessionActive;
 
@@ -2188,9 +2241,14 @@ void PortmasterBackend::rebuildAppsCache() {
             {QStringLiteral("hasCustom"), !cfg.isEmpty()},
             {QStringLiteral("internal"), p.value(QStringLiteral("Internal")).toBool(false)},
             {QStringLiteral("alive"), liveActive},
+            {QStringLiteral("xrayCount"), xrayCount},
+            {QStringLiteral("directCount"), directCount},
+            {QStringLiteral("blockedCount"), blockedCount},
             {QStringLiteral("sessionConns"), sessionSeen},
             {QStringLiteral("totalConns"), totalSeen},
             {QStringLiteral("blockedConns"), blockedSeen},
+            {QStringLiteral("rxBytes"), rx},
+            {QStringLiteral("txBytes"), tx},
             {QStringLiteral("rxStr"), formatBytes(rx)},
             {QStringLiteral("txStr"), formatBytes(tx)},
         };
@@ -2198,6 +2256,16 @@ void PortmasterBackend::rebuildAppsCache() {
         if (showInActive) m_activeAppsCache.append(item);
         else m_offlineAppsCache.append(item);
     }
+    int sideXray = 0, sideDirect = 0, sideBlocked = 0;
+    for (const QVariant& av : m_activeAppsCache) {
+        const QVariantMap m = av.toMap();
+        sideXray += m.value(QStringLiteral("xrayCount")).toInt();
+        sideDirect += m.value(QStringLiteral("directCount")).toInt();
+        sideBlocked += m.value(QStringLiteral("blockedCount")).toInt();
+    }
+    m_sideXrayTotal = sideXray;
+    m_sideDirectTotal = sideDirect;
+    m_sideBlockedTotal = sideBlocked;
     std::sort(m_activeAppsCache.begin(), m_activeAppsCache.end(), [](const QVariant& a, const QVariant& b) {
         const auto ma = a.toMap();
         const auto mb = b.toMap();
@@ -2313,6 +2381,15 @@ void PortmasterBackend::rebuildSelectedAppCache() {
 
     QString path = p.value(QStringLiteral("PresentationPath")).toString();
     if (path.isEmpty()) path = p.value(QStringLiteral("LinkedPath")).toString();
+    if (path.isEmpty()) {
+        for (const auto& v : p.value(QStringLiteral("Fingerprints")).toArray()) {
+            const auto fp = v.toObject();
+            if (fp.value(QStringLiteral("Type")).toString() == QLatin1String("path")) {
+                path = fp.value(QStringLiteral("Value")).toString();
+                if (!path.isEmpty()) break;
+            }
+        }
+    }
     const bool hasIcon = hasCachedIcon(m_selectedProfileKey);
     if (!hasIcon) queueIconResolve(m_selectedProfileKey, true);
     const QString iconKey = QString::fromUtf8(QUrl::toPercentEncoding(m_selectedProfileKey));
@@ -2737,27 +2814,107 @@ void PortmasterBackend::promoteRuleToGlobal(const QString& cfgKey, const QString
     applyPreset(cfgKey, {rule}, true);
 }
 
+static bool globMatchQt(const QString& pattern, const QString& text) {
+    int pi = 0, ti = 0;
+    int starPi = -1, matchTi = 0;
+    while (ti < text.size()) {
+        if (pi < pattern.size() && (pattern[pi] == QLatin1Char('?') || pattern[pi] == text[ti])) {
+            ++pi;
+            ++ti;
+        } else if (pi < pattern.size() && pattern[pi] == QLatin1Char('*')) {
+            starPi = pi++;
+            matchTi = ti;
+        } else if (starPi >= 0) {
+            pi = starPi + 1;
+            ti = ++matchTi;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.size() && pattern[pi] == QLatin1Char('*')) ++pi;
+    return pi == pattern.size();
+}
+
 QString PortmasterBackend::testAppPath(const QString& scopedKey, const QString& testPath) const {
     if (!m_profiles.contains(scopedKey)) return {};
     const QString input = testPath.trimmed().replace('\\', '/').toLower();
     if (input.isEmpty()) return {};
     const auto p = m_profiles.value(scopedKey);
-    if (p.value(QStringLiteral("LinkedPath")).toString().replace('\\', '/').toLower() == input ||
-        p.value(QStringLiteral("PresentationPath")).toString().replace('\\', '/').toLower() == input) {
+    const QString linked = p.value(QStringLiteral("LinkedPath")).toString().replace('\\', '/').toLower();
+    const QString pres = p.value(QStringLiteral("PresentationPath")).toString().replace('\\', '/').toLower();
+    if (linked == input || pres == input) {
         return QStringLiteral("MATCH (Exact LinkedPath)");
+    }
+    if ((!linked.isEmpty() && (linked.contains('*') || linked.contains('?')) && globMatchQt(linked, input)) ||
+        (!pres.isEmpty() && (pres.contains('*') || pres.contains('?')) && globMatchQt(pres, input))) {
+        return QStringLiteral("MATCH (Wildcard LinkedPath)");
     }
     for (const auto& v : p.value(QStringLiteral("Fingerprints")).toArray()) {
         const auto fp = v.toObject();
         if (fp.value(QStringLiteral("Type")).toString() == QLatin1String("path")) {
             QString val = fp.value(QStringLiteral("Value")).toString().replace('\\', '/').toLower();
             QString op = fp.value(QStringLiteral("Operation")).toString();
+            bool isGlob = (op == QLatin1String("glob")) || val.contains('*') || val.contains('?');
             bool hit = (op == QLatin1String("prefix")) ? input.startsWith(val)
                      : (op == QLatin1String("regex")) ? QRegularExpression(val).match(input).hasMatch()
+                     : isGlob ? globMatchQt(val, input)
                      : (input == val);
-            if (hit) return QStringLiteral("MATCH (%1)").arg(fp.value(QStringLiteral("Value")).toString());
+            if (hit) {
+                return QStringLiteral("MATCH (%1%2)")
+                    .arg(isGlob ? QStringLiteral("Wildcard: ") : QString())
+                    .arg(fp.value(QStringLiteral("Value")).toString());
+            }
         }
     }
     return QStringLiteral("NO MATCH");
+}
+
+void PortmasterBackend::updateAppPathPattern(const QString& scopedKey, const QString& newPath, bool asWildcard) {
+    if (!m_profiles.contains(scopedKey)) return;
+    const QString trimmed = newPath.trimmed();
+    if (trimmed.isEmpty()) return;
+    const bool useGlob = asWildcard || trimmed.contains('*') || trimmed.contains('?');
+    QJsonObject p = m_profiles.value(scopedKey);
+    p.insert(QStringLiteral("LinkedPath"), trimmed);
+    p.insert(QStringLiteral("PresentationPath"), trimmed);
+    p.insert(QStringLiteral("UsePresentationPath"), true);
+
+    QJsonArray fps = p.value(QStringLiteral("Fingerprints")).toArray();
+    QJsonArray nextFps;
+    bool updatedPathFp = false;
+    const QString op = useGlob ? QStringLiteral("glob") : QStringLiteral("equals");
+    for (const auto& v : fps) {
+        QJsonObject fp = v.toObject();
+        if (fp.value(QStringLiteral("Type")).toString() == QLatin1String("path")) {
+            if (!updatedPathFp) {
+                fp.insert(QStringLiteral("Operation"), op);
+                fp.insert(QStringLiteral("Value"), trimmed);
+                nextFps.append(fp);
+                updatedPathFp = true;
+            }
+        } else {
+            nextFps.append(fp);
+        }
+    }
+    if (!updatedPathFp) {
+        nextFps.append(QJsonObject{
+            {QStringLiteral("Type"), QStringLiteral("path")},
+            {QStringLiteral("Key"), QString()},
+            {QStringLiteral("Operation"), op},
+            {QStringLiteral("Value"), trimmed},
+            {QStringLiteral("MergedFrom"), QString()},
+        });
+    }
+    p.insert(QStringLiteral("Fingerprints"), nextFps);
+    m_profiles.insert(scopedKey, p);
+    if (!m_demoMode) m_api->sendPutFrame(QStringLiteral("update"), scopedKey, p);
+    rebuildAppsCache();
+    if (scopedKey == m_selectedProfileKey) rebuildSelectedAppCache();
+    emit toastMessage(
+        m_ru ? QStringLiteral("Путь профиля") : QStringLiteral("Profile Path"),
+        m_ru ? (useGlob ? QStringLiteral("Маска пути (*) сохранена.") : QStringLiteral("Путь бинарника сохранён."))
+             : (useGlob ? QStringLiteral("Wildcard path pattern (*) saved.") : QStringLiteral("Binary path saved.")),
+        false);
 }
 
 void PortmasterBackend::createProfile(const QString& name, const QString& path) {
@@ -2766,7 +2923,10 @@ void PortmasterBackend::createProfile(const QString& name, const QString& path) 
     if (trimmedName.isEmpty()) return;
     QString slug = trimmedName.toLower().replace(QRegularExpression(QStringLiteral("[^a-z0-9]+")), QStringLiteral("-"));
     QString id = QStringLiteral("%1-%2").arg(slug).arg(QDateTime::currentSecsSinceEpoch() % 10000);
-    QJsonObject fp{{QStringLiteral("Type"), QStringLiteral("path")}, {QStringLiteral("Operation"), QStringLiteral("equal")}, {QStringLiteral("Value"), trimmedPath}};
+    const QString fpOp = (trimmedPath.contains('*') || trimmedPath.contains('?'))
+        ? QStringLiteral("glob")
+        : QStringLiteral("equals");
+    QJsonObject fp{{QStringLiteral("Type"), QStringLiteral("path")}, {QStringLiteral("Operation"), fpOp}, {QStringLiteral("Value"), trimmedPath}};
     QJsonObject p{
         {QStringLiteral("ID"), id},
         {QStringLiteral("Source"), QStringLiteral("local")},
@@ -3008,6 +3168,38 @@ void PortmasterBackend::refreshSubscription(const QString& id) {
     });
 }
 
+void PortmasterBackend::refreshAllSubscriptions() {
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("Xray"), m_ru ? QStringLiteral("Подписки обновлены (демо).") : QStringLiteral("Subscriptions refreshed (demo)."), false);
+        return;
+    }
+    m_api->httpPost(QStringLiteral("/api/v1/xray/subscriptions/refresh-all"), "{}", QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString&) {
+            const int n = QJsonDocument::fromJson(resp).object().value(QStringLiteral("nodes")).toInt(0);
+            emit toastMessage(QStringLiteral("Xray"),
+                m_ru ? (code == 200 ? QStringLiteral("Подписки обновлены (узлов: %1).").arg(n) : QStringLiteral("Не удалось обновить подписки."))
+                     : (code == 200 ? QStringLiteral("Subscriptions refreshed (%1 nodes).").arg(n) : QStringLiteral("Failed to refresh subscriptions.")),
+                code != 200);
+            refreshHttpData();
+        });
+}
+
+void PortmasterBackend::refreshNodeLocations() {
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("GeoIP"), m_ru ? QStringLiteral("Локации узлов обновлены (демо).") : QStringLiteral("Node locations refreshed (demo)."), false);
+        return;
+    }
+    m_api->httpPost(QStringLiteral("/api/v1/xray/nodes/refresh-geo"), "{}", QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString&) {
+            const int updated = QJsonDocument::fromJson(resp).object().value(QStringLiteral("updated")).toInt(0);
+            emit toastMessage(QStringLiteral("GeoIP"),
+                m_ru ? (code == 200 ? QStringLiteral("Локации узлов обновлены (изменено: %1).").arg(updated) : QStringLiteral("Не удалось обновить локации узлов."))
+                     : (code == 200 ? QStringLiteral("Node locations refreshed (%1 updated).").arg(updated) : QStringLiteral("Failed to refresh node locations.")),
+                code != 200);
+            refreshHttpData();
+        });
+}
+
 void PortmasterBackend::deleteSubscription(const QString& id) {
     m_api->httpDelete(QStringLiteral("/api/v1/xray/subscriptions/") + QString::fromUtf8(QUrl::toPercentEncoding(id)), [this](int, const QByteArray&, const QString&) {
         refreshHttpData();
@@ -3026,10 +3218,28 @@ void PortmasterBackend::downloadXrayBinary() {
 }
 
 void PortmasterBackend::downloadGeodata() {
-    m_api->httpPost(QStringLiteral("/api/v1/xray/download-geodata"), "{}", QStringLiteral("application/json"), [this](int code, const QByteArray&, const QString&) {
+    downloadGeodataWithSource(QString(), QString(), QString());
+}
+
+void PortmasterBackend::downloadGeodataWithSource(const QString& source, const QString& geoipUrl, const QString& geositeUrl) {
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("GeoIP & GeoSite"), m_ru ? QStringLiteral("Гео-базы обновлены (демо).") : QStringLiteral("Geodata updated (demo)."), false);
+        return;
+    }
+    QJsonObject payload;
+    if (!source.trimmed().isEmpty()) payload.insert(QStringLiteral("source"), source.trimmed());
+    if (!geoipUrl.trimmed().isEmpty() || source.trimmed() == QLatin1String("custom")) {
+        payload.insert(QStringLiteral("geoipUrl"), geoipUrl.trimmed());
+    }
+    if (!geositeUrl.trimmed().isEmpty() || source.trimmed() == QLatin1String("custom")) {
+        payload.insert(QStringLiteral("geositeUrl"), geositeUrl.trimmed());
+    }
+    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    m_api->httpPost(QStringLiteral("/api/v1/xray/download-geodata"), body, QStringLiteral("application/json"), [this](int code, const QByteArray& resp, const QString&) {
+        const QString errMsg = QJsonDocument::fromJson(resp).object().value(QStringLiteral("error")).toString();
         emit toastMessage(QStringLiteral("GeoIP & GeoSite"),
-            m_ru ? (code == 200 ? QStringLiteral("geoip.dat и geosite.dat обновлены.") : QStringLiteral("Не удалось обновить гео-базы."))
-                 : (code == 200 ? QStringLiteral("geoip.dat & geosite.dat updated.") : QStringLiteral("Failed to update geodata.")),
+            m_ru ? (code == 200 ? QStringLiteral("geoip.dat и geosite.dat обновлены.") : (errMsg.isEmpty() ? QStringLiteral("Не удалось обновить гео-базы.") : errMsg))
+                 : (code == 200 ? QStringLiteral("geoip.dat & geosite.dat updated.") : (errMsg.isEmpty() ? QStringLiteral("Failed to update geodata.") : errMsg)),
             code != 200);
         fetchGeodataHints();
         fetchXrayUpdates(true);
@@ -3446,6 +3656,58 @@ void PortmasterBackend::resumeProtection() {
 
 void PortmasterBackend::clearDnsCache() {
     m_api->httpPost(QStringLiteral("/api/v1/dns/clear"), "{}", QStringLiteral("application/json"), nullptr);
+}
+
+void PortmasterBackend::testDnsServers(const QString& domain) {
+    QString target = domain.trimmed();
+    if (target.isEmpty()) target = QStringLiteral("google.com");
+
+    if (m_demoMode) {
+        m_dnsTestRunning = false;
+        m_dnsTestResults = QVariantList{
+            QVariantMap{
+                {QStringLiteral("name"), QStringLiteral("Cloudflare")},
+                {QStringLiteral("protocol"), QStringLiteral("DOT")},
+                {QStringLiteral("url"), QStringLiteral("dot://cloudflare-dns.com?ip=1.1.1.2")},
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("latencyMs"), 18},
+                {QStringLiteral("ips"), QStringList{QStringLiteral("142.250.74.46")}},
+                {QStringLiteral("error"), QString()},
+            },
+            QVariantMap{
+                {QStringLiteral("name"), QStringLiteral("AdGuard")},
+                {QStringLiteral("protocol"), QStringLiteral("DOQ")},
+                {QStringLiteral("url"), QStringLiteral("doq://dns.adguard-dns.com?ip=94.140.14.14")},
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("latencyMs"), 29},
+                {QStringLiteral("ips"), QStringList{QStringLiteral("142.250.74.46")}},
+                {QStringLiteral("error"), QString()},
+            },
+        };
+        emit dnsTestChanged();
+        return;
+    }
+
+    m_dnsTestRunning = true;
+    emit dnsTestChanged();
+    const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("domain"), target}}).toJson(QJsonDocument::Compact);
+    m_api->httpPost(QStringLiteral("/api/v1/dns/test"), body, QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& err) {
+            m_dnsTestRunning = false;
+            if (code == 200) {
+                const QJsonArray arr = QJsonDocument::fromJson(resp).object().value(QStringLiteral("results")).toArray();
+                QVariantList out;
+                for (const auto& v : arr) {
+                    out.append(v.toObject().toVariantMap());
+                }
+                m_dnsTestResults = out;
+            } else {
+                emit toastMessage(QStringLiteral("DNS"),
+                    m_ru ? QStringLiteral("Не удалось проверить DNS: %1").arg(err) : QStringLiteral("DNS check failed: %1").arg(err),
+                    true);
+            }
+            emit dnsTestChanged();
+        });
 }
 
 void PortmasterBackend::checkUpdates() {

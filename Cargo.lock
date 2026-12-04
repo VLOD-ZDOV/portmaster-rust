@@ -2115,6 +2115,7 @@ dependencies = [
  "pm-query",
  "pm-record",
  "psl",
+ "quinn",
  "rcgen",
  "reqwest",
  "serde",

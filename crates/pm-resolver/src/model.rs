@@ -14,6 +14,7 @@ pub const SERVER_TYPE_DNS: &str = "dns";
 pub const SERVER_TYPE_TCP: &str = "tcp";
 pub const SERVER_TYPE_DOT: &str = "dot";
 pub const SERVER_TYPE_DOH: &str = "doh";
+pub const SERVER_TYPE_DOQ: &str = "doq";
 pub const SERVER_TYPE_MDNS: &str = "mdns";
 pub const SERVER_TYPE_ENV: &str = "env";
 pub const SERVER_TYPE_MONITOR: &str = "monitor";
@@ -30,6 +31,7 @@ pub const SERVER_SOURCE_FIREWALL: &str = "firewall";
 // DNS resolver scheme aliases.
 pub const HTTPS_PROTOCOL: &str = "https";
 pub const TLS_PROTOCOL: &str = "tls";
+pub const QUIC_PROTOCOL: &str = "quic";
 
 // Supported upstream block detections.
 pub const BLOCK_DETECTION_REFUSED: &str = "refused";
@@ -100,6 +102,7 @@ impl ResolverInfo {
             SERVER_TYPE_ENV => SERVER_TYPE_ENV.to_string(),
             SERVER_TYPE_DOH => format!("https://{}:{}#{}", self.domain, self.port, self.source),
             SERVER_TYPE_DOT => format!("dot://{}:{}#{}", self.domain, self.port, self.source),
+            SERVER_TYPE_DOQ => format!("doq://{}:{}#{}", self.domain, self.port, self.source),
             _ => {
                 let ip_str = self.ip_string();
                 format!("{}://{}:{}#{}", self.r#type, ip_str, self.port, self.source)
@@ -123,7 +126,7 @@ impl ResolverInfo {
     }
 
     /// Go `net.IP.String()`: canonical text form, `<nil>` when unset.
-    fn ip_string(&self) -> String {
+    pub(crate) fn ip_string(&self) -> String {
         match self.ip {
             Some(ip) => ip.to_canonical().to_string(),
             None => "<nil>".to_string(),

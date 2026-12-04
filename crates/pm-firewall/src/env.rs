@@ -87,4 +87,9 @@ pub trait FirewallEnv {
     fn blocked_apps_via_vpn(&self) -> bool {
         false
     }
+    /// Whether `process` is Portmaster's own managed tunnel daemon (e.g. active
+    /// `xray-rust` child PID) and should be exempt from Secure DNS bypass checks.
+    fn is_internal_tunnel_process(&self, _process: &Process) -> bool {
+        false
+    }
 }

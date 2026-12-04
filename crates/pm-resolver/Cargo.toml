@@ -21,6 +21,7 @@ pm-netutils = { path = "../pm-netutils" }
 pm-query = { path = "../pm-query" }
 pm-record = { path = "../pm-record" }
 psl.workspace = true
+quinn.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

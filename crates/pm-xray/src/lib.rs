@@ -76,12 +76,20 @@ pub const CFG_XRAY_SPEEDTEST_URL: &str = "xray/speedtestUrl";
 /// VPN when they are explicitly set to VPN mode. Off by default: blocked apps
 /// stay blocked.
 pub const CFG_XRAY_BLOCKED_APPS_VPN: &str = "xray/blockedAppsViaVpn";
+/// Selected GeoIP/GeoSite ruleset source preset or `custom`.
+pub const CFG_XRAY_GEODATA_SOURCE: &str = "xray/geodataSource";
+/// Custom HTTPS URL for `geoip.dat` when `xray/geodataSource` is `custom`.
+pub const CFG_XRAY_GEOIP_URL: &str = "xray/geoipUrl";
+/// Custom HTTPS URL for `geosite.dat` when `xray/geodataSource` is `custom`.
+pub const CFG_XRAY_GEOSITE_URL: &str = "xray/geositeUrl";
 /// Binary name looked up in the bin directory and PATH.
 pub const XRAY_BINARY_NAME: &str = "xray-rust";
 /// Default GitHub repository for the xray-rust binary releases.
 pub const DEFAULT_XRAY_BINARY_REPO: &str = "VLOD-ZDOV/xray-rs";
 /// Repository of the community geoip.dat/geosite.dat rulesets.
 pub const GEODATA_REPO: &str = "Loyalsoldier/v2ray-rules-dat";
+/// Default geodata source preset ID.
+pub const DEFAULT_GEODATA_SOURCE: &str = "loyalsoldier";
 
 fn xray_binary_options() -> Vec<pm_config::PossibleValue> {
     #[cfg(windows)]
@@ -301,6 +309,69 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
         )
         .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(63))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "GeoIP/GeoSite Source",
+            CFG_XRAY_GEODATA_SOURCE,
+            "Source preset for geoip.dat and geosite.dat rulesets (loyalsoldier, runetfreedom, v2fly, metacubex, or custom).",
+            pm_config::OPT_TYPE_STRING,
+            Value::String(DEFAULT_GEODATA_SOURCE.to_string()),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(64))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General"))
+        .with_possible_values(vec![
+            pm_config::PossibleValue {
+                name: "Loyalsoldier (v2ray-rules-dat)".to_string(),
+                description: "Community rulesets from Loyalsoldier/v2ray-rules-dat".to_string(),
+                value: Value::String("loyalsoldier".to_string()),
+            },
+            pm_config::PossibleValue {
+                name: "RunetFreedom (RU)".to_string(),
+                description: "Russian-focused rulesets from runetfreedom/russia-v2ray-rules-dat".to_string(),
+                value: Value::String("runetfreedom".to_string()),
+            },
+            pm_config::PossibleValue {
+                name: "V2Fly Official".to_string(),
+                description: "Official v2fly/geoip and v2fly/domain-list-community databases".to_string(),
+                value: Value::String("v2fly".to_string()),
+            },
+            pm_config::PossibleValue {
+                name: "MetaCubeX".to_string(),
+                description: "Rulesets from MetaCubeX/meta-rules-dat".to_string(),
+                value: Value::String("metacubex".to_string()),
+            },
+            pm_config::PossibleValue {
+                name: "Custom URLs".to_string(),
+                description: "Download geoip.dat and geosite.dat from custom HTTPS URLs".to_string(),
+                value: Value::String("custom".to_string()),
+            },
+        ]),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Custom GeoIP URL",
+            CFG_XRAY_GEOIP_URL,
+            "Custom HTTPS URL for downloading geoip.dat when GeoIP/GeoSite Source is set to custom.",
+            pm_config::OPT_TYPE_STRING,
+            Value::String(String::new()),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(65))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Custom GeoSite URL",
+            CFG_XRAY_GEOSITE_URL,
+            "Custom HTTPS URL for downloading geosite.dat when GeoIP/GeoSite Source is set to custom.",
+            pm_config::OPT_TYPE_STRING,
+            Value::String(String::new()),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(66))
         .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
     )?;
 
@@ -602,6 +673,74 @@ pub fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Validates a custom geodata HTTPS URL (rejects non-HTTPS and local hosts).
+pub fn validate_geodata_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidRequest("geodata URL is empty".to_string()));
+    }
+    if trimmed.chars().any(char::is_whitespace) || !trimmed.starts_with("https://") {
+        return Err(Error::InvalidRequest(
+            "geodata URL must use https:// without whitespace".to_string(),
+        ));
+    }
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|e| Error::InvalidRequest(format!("invalid geodata URL: {e}")))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| Error::InvalidRequest("geodata URL is missing host".to_string()))?
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "::1"
+        || host == "[::1]"
+        || host.starts_with("127.")
+        || host == "0.0.0.0"
+    {
+        return Err(Error::InvalidRequest(format!(
+            "refusing local geodata host: {host}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+struct GeodataPresetSpec {
+    geoip_repo: &'static str,
+    geoip_asset: &'static str,
+    geosite_repo: &'static str,
+    geosite_asset: &'static str,
+}
+
+fn geodata_preset_spec(source: &str) -> GeodataPresetSpec {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "runetfreedom" => GeodataPresetSpec {
+            geoip_repo: "runetfreedom/russia-v2ray-rules-dat",
+            geoip_asset: "geoip.dat",
+            geosite_repo: "runetfreedom/russia-v2ray-rules-dat",
+            geosite_asset: "geosite.dat",
+        },
+        "v2fly" => GeodataPresetSpec {
+            geoip_repo: "v2fly/geoip",
+            geoip_asset: "geoip.dat",
+            geosite_repo: "v2fly/domain-list-community",
+            geosite_asset: "dlc.dat",
+        },
+        "metacubex" => GeodataPresetSpec {
+            geoip_repo: "MetaCubeX/meta-rules-dat",
+            geoip_asset: "geoip.dat",
+            geosite_repo: "MetaCubeX/meta-rules-dat",
+            geosite_asset: "geosite.dat",
+        },
+        _ => GeodataPresetSpec {
+            geoip_repo: GEODATA_REPO,
+            geoip_asset: "geoip.dat",
+            geosite_repo: GEODATA_REPO,
+            geosite_asset: "geosite.dat",
+        },
+    }
 }
 
 /// Validates a GitHub `owner/repo` slug strictly so user config cannot inject
@@ -952,22 +1091,54 @@ impl Xray {
                 let Some(name) = asset.get("name").and_then(|name| name.as_str()) else {
                     continue;
                 };
-                let Some(digest) = asset.get("digest").and_then(|digest| digest.as_str()) else {
-                    continue;
+                let digest = match asset.get("digest").and_then(|digest| digest.as_str()) {
+                    Some(digest) => {
+                        let Some(hex_digest) = digest.strip_prefix("sha256:") else {
+                            return Err(Error::Fetch(format!(
+                                "unsupported digest for {name}: {digest}"
+                            )));
+                        };
+                        hex_digest.to_string()
+                    }
+                    None => String::new(),
                 };
-                let Some(digest) = digest.strip_prefix("sha256:") else {
-                    return Err(Error::Fetch(format!(
-                        "unsupported digest for {name}: {digest}"
-                    )));
-                };
-                assets.push((name.to_string(), digest.to_string()));
+                assets.push((name.to_string(), digest));
             }
         }
         Ok((tag, assets))
     }
 
+    fn download_https_payload(
+        agent: &ureq::Agent,
+        url: &str,
+        label: &str,
+        max_size: u64,
+    ) -> Result<(Vec<u8>, String)> {
+        use std::io::Read;
+
+        let mut response = agent
+            .get(url)
+            .header("User-Agent", "Portmaster-Rust")
+            .call()
+            .map_err(|e| Error::Fetch(format!("failed to download {label}: {e}")))?;
+
+        let mut payload = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(max_size + 1)
+            .read_to_end(&mut payload)
+            .map_err(|e| Error::Process(format!("failed to read {label} payload: {e}")))?;
+        if payload.len() as u64 > max_size || payload.is_empty() {
+            return Err(Error::Process(format!("{label} archive/file size out of bounds")));
+        }
+
+        let actual = hex::encode(Sha256::digest(&payload));
+        Ok((payload, actual))
+    }
+
     /// Downloads a specific tagged release asset and verifies its SHA-256
-    /// digest against `expected_digest`.
+    /// digest against `expected_digest` (when non-empty).
     fn download_tagged_verified_asset(
         agent: &ureq::Agent,
         repo: &str,
@@ -976,28 +1147,9 @@ impl Xray {
         expected_digest: &str,
         max_size: u64,
     ) -> Result<(Vec<u8>, String)> {
-        use std::io::Read;
-
         let download_url = format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}");
-        let mut response = agent
-            .get(&download_url)
-            .header("User-Agent", "Portmaster-Rust")
-            .call()
-            .map_err(|e| Error::Fetch(format!("failed to download {asset_name}: {e}")))?;
-
-        let mut payload = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .take(max_size + 1)
-            .read_to_end(&mut payload)
-            .map_err(|e| Error::Process(format!("failed to read {asset_name} payload: {e}")))?;
-        if payload.len() as u64 > max_size || payload.is_empty() {
-            return Err(Error::Process(format!("{asset_name} archive/file size out of bounds")));
-        }
-
-        let actual = hex::encode(Sha256::digest(&payload));
-        if !actual.eq_ignore_ascii_case(expected_digest) {
+        let (payload, actual) = Self::download_https_payload(agent, &download_url, asset_name, max_size)?;
+        if !expected_digest.is_empty() && !actual.eq_ignore_ascii_case(expected_digest) {
             return Err(Error::Process(format!(
                 "{asset_name} checksum mismatch: expected {expected_digest}, got {actual}"
             )));
@@ -1193,9 +1345,37 @@ impl Xray {
         Ok(path_str)
     }
 
-    /// Downloads the latest community `geoip.dat` and `geosite.dat` rulesets
-    /// (`Loyalsoldier/v2ray-rules-dat`) into `<data-dir>/xray` with SHA-256 verification.
+    pub fn geodata_source(&self) -> String {
+        let raw = self
+            .config
+            .get_as_string(CFG_XRAY_GEODATA_SOURCE, DEFAULT_GEODATA_SOURCE)();
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "loyalsoldier" | "runetfreedom" | "v2fly" | "metacubex" | "custom" => norm,
+            _ => DEFAULT_GEODATA_SOURCE.to_string(),
+        }
+    }
+
+    pub fn custom_geoip_url(&self) -> String {
+        self.config.get_as_string(CFG_XRAY_GEOIP_URL, "")().trim().to_string()
+    }
+
+    pub fn custom_geosite_url(&self) -> String {
+        self.config.get_as_string(CFG_XRAY_GEOSITE_URL, "")().trim().to_string()
+    }
+
+    /// Downloads the configured `geoip.dat` and `geosite.dat` rulesets into `<data-dir>/xray`.
     pub fn download_and_install_geodata(&self) -> Result<(String, String)> {
+        self.download_and_install_geodata_with(None, None, None)
+    }
+
+    /// Downloads `geoip.dat` and `geosite.dat` using optional source/URL overrides.
+    pub fn download_and_install_geodata_with(
+        &self,
+        source_override: Option<&str>,
+        geoip_url_override: Option<&str>,
+        geosite_url_override: Option<&str>,
+    ) -> Result<(String, String)> {
         let xray_dir = self.data_dir.join("xray");
         std::fs::create_dir_all(&xray_dir)
             .map_err(|e| Error::Process(format!("failed to create dir {}: {e}", xray_dir.display())))?;
@@ -1206,34 +1386,16 @@ impl Xray {
                 .map_err(|e| Error::Process(format!("failed to secure xray dir: {e}")))?;
         }
 
-        let agent = ureq::Agent::new_with_defaults();
-        const MAX_DAT_SIZE: u64 = 64 * 1024 * 1024;
-        let (geo_tag, assets) = Self::latest_release(&agent, GEODATA_REPO)?;
-        let find_digest = |asset_name: &str| -> Result<String> {
-            assets
-                .iter()
-                .find(|(name, _)| name == asset_name)
-                .map(|(_, digest)| digest.clone())
-                .ok_or_else(|| Error::Fetch(format!("no digest for {asset_name} in {GEODATA_REPO}")))
-        };
-        let geoip_expected = find_digest("geoip.dat")?;
-        let geosite_expected = find_digest("geosite.dat")?;
-        let (geoip_bytes, geoip_digest) = Self::download_tagged_verified_asset(
-            &agent,
-            GEODATA_REPO,
-            &geo_tag,
-            "geoip.dat",
-            &geoip_expected,
-            MAX_DAT_SIZE,
-        )?;
-        let (geosite_bytes, geosite_digest) = Self::download_tagged_verified_asset(
-            &agent,
-            GEODATA_REPO,
-            &geo_tag,
-            "geosite.dat",
-            &geosite_expected,
-            MAX_DAT_SIZE,
-        )?;
+        let source = source_override
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.geodata_source());
+        let custom_geoip = geoip_url_override
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| self.custom_geoip_url());
+        let custom_geosite = geosite_url_override
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| self.custom_geosite_url());
 
         let write_atomic = |name: &str, bytes: &[u8]| -> Result<String> {
             let final_path = xray_dir.join(name);
@@ -1255,14 +1417,97 @@ impl Xray {
             Ok(final_path.to_string_lossy().into_owned())
         };
 
-        let geoip_path = write_atomic("geoip.dat", &geoip_bytes)?;
-        let geosite_path = write_atomic("geosite.dat", &geosite_bytes)?;
+        let agent = ureq::Agent::new_with_defaults();
+        const MAX_DAT_SIZE: u64 = 64 * 1024 * 1024;
+
+        let mut geoip_path = xray_dir.join("geoip.dat").to_string_lossy().into_owned();
+        let mut geosite_path = xray_dir.join("geosite.dat").to_string_lossy().into_owned();
+        let mut geoip_digest = String::new();
+        let mut geosite_digest = String::new();
+        let mut geo_tag = String::new();
+        let mut repo_label = source.clone();
+
+        if source == "custom" {
+            if custom_geoip.is_empty() && custom_geosite.is_empty() {
+                return Err(Error::InvalidRequest(
+                    "enter at least one HTTPS URL for geoip.dat or geosite.dat".to_string(),
+                ));
+            }
+            if !custom_geoip.is_empty() {
+                let valid = validate_geodata_url(&custom_geoip)?;
+                let (bytes, sha) = Self::download_https_payload(&agent, &valid, "geoip.dat", MAX_DAT_SIZE)?;
+                geoip_path = write_atomic("geoip.dat", &bytes)?;
+                geoip_digest = sha;
+            }
+            if !custom_geosite.is_empty() {
+                let valid = validate_geodata_url(&custom_geosite)?;
+                let (bytes, sha) = Self::download_https_payload(&agent, &valid, "geosite.dat", MAX_DAT_SIZE)?;
+                geosite_path = write_atomic("geosite.dat", &bytes)?;
+                geosite_digest = sha;
+            }
+        } else {
+            let spec = geodata_preset_spec(&source);
+            repo_label = if spec.geoip_repo == spec.geosite_repo {
+                spec.geoip_repo.to_string()
+            } else {
+                format!("{}+{}", spec.geoip_repo, spec.geosite_repo)
+            };
+
+            let fetch_release_asset = |repo: &str, asset_name: &str| -> Result<(Vec<u8>, String, String)> {
+                let (tag, assets) = Self::latest_release(&agent, repo)?;
+                let expected = assets
+                    .iter()
+                    .find(|(name, _)| name == asset_name)
+                    .map(|(_, digest)| digest.clone())
+                    .ok_or_else(|| Error::Fetch(format!("no {asset_name} asset in {repo}")))?;
+                // Check for a .sha256sum sidecar if GitHub API did not attach a digest.
+                let expected = if expected.is_empty() {
+                    let sum_name = format!("{asset_name}.sha256sum");
+                    if assets.iter().any(|(name, _)| name == &sum_name) {
+                        Self::download_tagged_verified_asset(&agent, repo, &tag, &sum_name, "", 16 * 1024)
+                            .ok()
+                            .and_then(|(b, _)| {
+                                String::from_utf8_lossy(&b)
+                                    .split_whitespace()
+                                    .next()
+                                    .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    expected
+                };
+                let (bytes, sha) = Self::download_tagged_verified_asset(
+                    &agent,
+                    repo,
+                    &tag,
+                    asset_name,
+                    &expected,
+                    MAX_DAT_SIZE,
+                )?;
+                Ok((bytes, sha, tag))
+            };
+
+            let (geoip_bytes, sha_ip, tag_ip) = fetch_release_asset(spec.geoip_repo, spec.geoip_asset)?;
+            let (geosite_bytes, sha_site, _tag_site) = fetch_release_asset(spec.geosite_repo, spec.geosite_asset)?;
+            geoip_path = write_atomic("geoip.dat", &geoip_bytes)?;
+            geosite_path = write_atomic("geosite.dat", &geosite_bytes)?;
+            geoip_digest = sha_ip;
+            geosite_digest = sha_site;
+            geo_tag = tag_ip;
+        }
+
         let ts = now().to_string();
         let _ = std::fs::write(xray_dir.join(".geodata_updated_at"), ts.as_bytes());
-        // Record the verified digests so `check_updates` can compare hashes.
         let meta = json!({
-            "repo": GEODATA_REPO,
+            "source": source,
+            "repo": repo_label,
             "tag": geo_tag,
+            "geoipUrl": custom_geoip,
+            "geositeUrl": custom_geosite,
             "geoipDigest": geoip_digest,
             "geositeDigest": geosite_digest,
             "updatedAt": now(),
@@ -1274,7 +1519,7 @@ impl Xray {
         if let Ok(mut cache) = self.update_cache.lock() {
             *cache = None;
         }
-        tracing::info!(%geoip_path, %geosite_path, "Xray GeoIP/GeoSite rulesets installed");
+        tracing::info!(%source, %geoip_path, %geosite_path, "Xray GeoIP/GeoSite rulesets installed");
         Ok((geoip_path, geosite_path))
     }
 
@@ -1502,54 +1747,71 @@ impl Xray {
             binary["status"] = json!("missing");
         }
 
-        // Geo databases: hash the local files and compare with the release.
+        // Geo databases: hash the local files and compare with the configured release preset.
         let xray_dir = self.data_dir.join("xray");
+        let geo_source = self.geodata_source();
         let mut geodata = json!({
+            "source": geo_source,
+            "geoipUrl": self.custom_geoip_url(),
+            "geositeUrl": self.custom_geosite_url(),
             "geoip": { "installed": false, "updateAvailable": false, "status": "unknown", "error": "" },
             "geosite": { "installed": false, "updateAvailable": false, "status": "unknown", "error": "" },
         });
-        match Self::latest_release(&agent, GEODATA_REPO) {
-            Ok((_tag, assets)) => {
-                for (file, key) in [("geoip.dat", "geoip"), ("geosite.dat", "geosite")] {
-                    let path = xray_dir.join(file);
-                    let exists = path.is_file();
-                    geodata[key]["installed"] = json!(exists);
-                    if !exists {
-                        geodata[key]["updateAvailable"] = json!(true);
-                        geodata[key]["status"] = json!("missing");
-                        continue;
+        if geo_source == "custom" {
+            for (file, key) in [("geoip.dat", "geoip"), ("geosite.dat", "geosite")] {
+                let exists = xray_dir.join(file).is_file();
+                geodata[key]["installed"] = json!(exists);
+                geodata[key]["status"] = json!(if exists { "custom" } else { "missing" });
+                geodata[key]["updateAvailable"] = json!(!exists);
+            }
+        } else {
+            let spec = geodata_preset_spec(&geo_source);
+            let check_one = |repo: &str, asset_name: &str, file: &str, entry: &mut Value| {
+                let path = xray_dir.join(file);
+                let exists = path.is_file();
+                entry["installed"] = json!(exists);
+                if !exists {
+                    entry["updateAvailable"] = json!(true);
+                    entry["status"] = json!("missing");
+                    return;
+                }
+                match Self::latest_release(&agent, repo) {
+                    Ok((_tag, assets)) => {
+                        let latest = assets
+                            .iter()
+                            .find(|(name, _)| name == asset_name)
+                            .map(|(_, digest)| digest.clone());
+                        match (
+                            std::fs::read(&path).ok().map(|bytes| hex::encode(Sha256::digest(&bytes))),
+                            latest,
+                        ) {
+                            (Some(local), Some(latest)) if !latest.is_empty() => {
+                                let update = !local.eq_ignore_ascii_case(&latest);
+                                entry["updateAvailable"] = json!(update);
+                                entry["status"] =
+                                    json!(if update { "update-available" } else { "up-to-date" });
+                            }
+                            (Some(_), Some(_)) => {
+                                entry["status"] = json!("installed");
+                            }
+                            (_, None) => {
+                                entry["status"] = json!("unknown");
+                                entry["error"] = json!(format!("no {asset_name} asset in latest release"));
+                            }
+                            (None, _) => {
+                                entry["status"] = json!("error");
+                                entry["error"] = json!(format!("failed to read {file}"));
+                            }
+                        }
                     }
-                    let latest = assets
-                        .iter()
-                        .find(|(name, _)| name == file)
-                        .map(|(_, digest)| digest.clone());
-                    match (
-                        std::fs::read(&path).ok().map(|bytes| hex::encode(Sha256::digest(&bytes))),
-                        latest,
-                    ) {
-                        (Some(local), Some(latest)) => {
-                            let update = !local.eq_ignore_ascii_case(&latest);
-                            geodata[key]["updateAvailable"] = json!(update);
-                            geodata[key]["status"] =
-                                json!(if update { "update-available" } else { "up-to-date" });
-                        }
-                        (_, None) => {
-                            geodata[key]["status"] = json!("unknown");
-                            geodata[key]["error"] = json!(format!("no {file} asset in latest release"));
-                        }
-                        (None, _) => {
-                            geodata[key]["status"] = json!("error");
-                            geodata[key]["error"] = json!(format!("failed to read {file}"));
-                        }
+                    Err(error) => {
+                        entry["status"] = json!("error");
+                        entry["error"] = json!(error.to_string());
                     }
                 }
-            }
-            Err(error) => {
-                geodata["geoip"]["status"] = json!("error");
-                geodata["geoip"]["error"] = json!(error.to_string());
-                geodata["geosite"]["status"] = json!("error");
-                geodata["geosite"]["error"] = json!(error.to_string());
-            }
+            };
+            check_one(spec.geoip_repo, spec.geoip_asset, "geoip.dat", &mut geodata["geoip"]);
+            check_one(spec.geosite_repo, spec.geosite_asset, "geosite.dat", &mut geodata["geosite"]);
         }
 
         json!({
@@ -2124,6 +2386,11 @@ impl Xray {
         }
     }
 
+    /// Re-resolves country codes and map coordinates for all stored nodes.
+    pub fn refresh_node_locations(&self) -> Result<usize> {
+        self.store.refresh_all_locations(&self.geoip)
+    }
+
     /// Returns true if Xray is currently running/connected.
     pub fn is_connected(&self) -> bool {
         self.manager.status().connected
@@ -2573,5 +2840,20 @@ mod tests {
             select_xray_asset_for(&missing, Some("xray-linux-amd64"), Some("Xray-linux-64.zip")),
             None
         );
+    }
+
+    #[test]
+    fn geodata_presets_and_custom_url_validation() {
+        assert_eq!(geodata_preset_spec("loyalsoldier").geoip_repo, "Loyalsoldier/v2ray-rules-dat");
+        assert_eq!(geodata_preset_spec("runetfreedom").geoip_repo, "runetfreedom/russia-v2ray-rules-dat");
+        assert_eq!(geodata_preset_spec("v2fly").geosite_asset, "dlc.dat");
+        assert_eq!(geodata_preset_spec("metacubex").geoip_repo, "MetaCubeX/meta-rules-dat");
+
+        assert!(validate_geodata_url("https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat").is_ok());
+        assert!(validate_geodata_url("http://example.com/geoip.dat").is_err());
+        assert!(validate_geodata_url("file:///etc/passwd").is_err());
+        assert!(validate_geodata_url("https://127.0.0.1/geoip.dat").is_err());
+        assert!(validate_geodata_url("https://localhost/geoip.dat").is_err());
+        assert!(validate_geodata_url("").is_err());
     }
 }

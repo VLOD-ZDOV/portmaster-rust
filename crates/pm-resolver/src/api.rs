@@ -92,6 +92,53 @@ pub fn register_api(api: &Api, service: &ResolverService) -> Result<(), ApiError
         }),
     )?;
 
+    let test_service = service.clone();
+    api.register_endpoint(
+        Endpoint::new(
+            "dns/test",
+            "Test DNS Resolvers",
+            "Queries all configured global DNS resolvers for the specified domain and measures latency.",
+        )
+        .with_write(PERMIT_USER)
+        .with_write_method("POST")
+        .with_struct(move |request| {
+            let payload: Value = if request.body.is_empty() {
+                json!({})
+            } else {
+                request.body_json()?
+            };
+            let raw_domain = payload
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("google.com")
+                .trim()
+                .trim_end_matches('.');
+            let domain = if raw_domain.is_empty() {
+                "google.com"
+            } else {
+                raw_domain
+            };
+            if domain.len() > 253 || domain.contains(char::is_whitespace) || domain.contains('/') {
+                return Err(ApiError::Message("invalid domain name".to_string()).with_status(400));
+            }
+            let svc = test_service.clone();
+            let domain_owned = domain.to_string();
+            let results = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                tokio::task::block_in_place(|| handle.block_on(svc.test_resolvers(&domain_owned)))
+            } else {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| ApiError::Message(e.to_string()))?;
+                rt.block_on(svc.test_resolvers(&domain_owned))
+            };
+            Ok(json!({
+                "domain": domain_owned,
+                "results": results,
+            }))
+        }),
+    )?;
+
     Ok(())
 }
 

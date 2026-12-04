@@ -98,6 +98,9 @@ ApplicationWindow {
                 settingsView.selectedSub = "network"
                 win.currentPage = "settings"
             }
+            onOpenChartDetail: function(title) {
+                chartDetailModal.open(title, false)
+            }
         }
 
         // Main Workspace
@@ -201,6 +204,9 @@ ApplicationWindow {
                             settingsView.selectedSub = sub
                             win.currentPage = "settings"
                         }
+                        onOpenChartDetail: function(title) {
+                            chartDetailModal.open(title, false)
+                        }
                     }
 
                     MonitorView {
@@ -209,6 +215,9 @@ ApplicationWindow {
                             win.returnPage = "monitor"
                             pm.selectApp(key)
                             win.currentPage = "appDetail"
+                        }
+                        onOpenChartDetail: function(title) {
+                            chartDetailModal.open(title, false)
                         }
                     }
 
@@ -241,6 +250,9 @@ ApplicationWindow {
                             win.rbAppKey = appKey
                             win.rbSettingKey = settingKey
                             ruleBuilderModal.openFor(mode)
+                        }
+                        onOpenChartDetail: function(title) {
+                            chartDetailModal.open(title, true)
                         }
                     }
 
@@ -478,6 +490,10 @@ ApplicationWindow {
             win.rbSettingKey = ""
             ruleBuilderModal.openFor("xray")
         }
+    }
+
+    ChartDetailModal {
+        id: chartDetailModal
     }
 
     RuleBuilderModal {

@@ -51,9 +51,9 @@ pub mod binmeta {
 pub use fingerprint::{
     derive_profile_id, key_and_value_in_tags, key_in_tags, match_fingerprints, parse_fingerprints,
     sort_and_compact_fingerprints, sort_fingerprints, Fingerprint, MatchingData,
-    ParsedFingerprints, Tag, FINGERPRINT_OPERATION_EQUALS, FINGERPRINT_OPERATION_PREFIX,
-    FINGERPRINT_OPERATION_REGEX, FINGERPRINT_TYPE_CMDLINE, FINGERPRINT_TYPE_ENV,
-    FINGERPRINT_TYPE_PATH, FINGERPRINT_TYPE_TAG,
+    ParsedFingerprints, Tag, FINGERPRINT_OPERATION_EQUALS, FINGERPRINT_OPERATION_GLOB,
+    FINGERPRINT_OPERATION_PREFIX, FINGERPRINT_OPERATION_REGEX, FINGERPRINT_TYPE_CMDLINE,
+    FINGERPRINT_TYPE_ENV, FINGERPRINT_TYPE_PATH, FINGERPRINT_TYPE_TAG,
 };
 pub use global::{GlobalProfileConfig, ListResolver};
 pub use icon::{

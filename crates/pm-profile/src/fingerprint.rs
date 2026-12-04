@@ -20,6 +20,8 @@ pub const FINGERPRINT_TYPE_PATH: &str = "path";
 pub const FINGERPRINT_OPERATION_EQUALS: &str = "equals";
 /// Fingerprint operation: prefix match.
 pub const FINGERPRINT_OPERATION_PREFIX: &str = "prefix";
+/// Fingerprint operation: wildcard glob match (`*` and `?`).
+pub const FINGERPRINT_OPERATION_GLOB: &str = "glob";
 /// Fingerprint operation: regular expression match.
 pub const FINGERPRINT_OPERATION_REGEX: &str = "regex";
 
@@ -30,6 +32,7 @@ const MATCHING_PATH_MATCH_BASE_SCORE: i32 = 20_000;
 const PATH_MATCH_BASE_SCORE: i32 = 10_000;
 
 const FINGERPRINT_EQUALS_BASE_SCORE: i32 = 3_000;
+const FINGERPRINT_GLOB_BASE_SCORE: i32 = 2_500;
 const FINGERPRINT_PREFIX_BASE_SCORE: i32 = 2_000;
 const FINGERPRINT_REGEX_BASE_SCORE: i32 = 1_000;
 
@@ -100,9 +103,59 @@ pub fn key_and_value_in_tags(tags: &[Tag], key: &str, value: &str) -> bool {
     tags.iter().any(|tag| tag.key == key && tag.value == value)
 }
 
+fn has_glob_wildcard(value: &str) -> bool {
+    value.contains('*') || value.contains('?')
+}
+
+/// Non-backtracking O(N*M) wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
+/// Normalizes `\` to `/` when `case_insensitive` (Windows) so mixed separators match cleanly.
+fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    let normalize = |s: &str| -> Vec<char> {
+        if case_insensitive {
+            s.chars()
+                .map(|c| {
+                    let c = if c == '\\' { '/' } else { c };
+                    c.to_ascii_lowercase()
+                })
+                .collect()
+        } else {
+            s.chars().collect()
+        }
+    };
+    let p = normalize(pattern);
+    let t = normalize(text);
+
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 enum Matcher {
     Equals,
     Prefix,
+    Glob,
     Regex(Regex),
 }
 
@@ -141,6 +194,13 @@ impl MatchingFingerprint {
                     0
                 }
             }
+            Matcher::Glob => {
+                if glob_match(&self.value, value, cfg!(windows)) {
+                    FINGERPRINT_GLOB_BASE_SCORE
+                } else {
+                    0
+                }
+            }
             Matcher::Regex(regex) => {
                 let mut best = 0;
                 for found in regex.find_iter(value) {
@@ -168,6 +228,13 @@ impl MatchingFingerprint {
             Matcher::Prefix => {
                 if self.prefix_matches(value) {
                     self.value.len() as i32
+                } else {
+                    0
+                }
+            }
+            Matcher::Glob => {
+                if glob_match(&self.value, value, cfg!(windows)) {
+                    self.value.chars().filter(|c| *c != '*' && *c != '?').count() as i32
                 } else {
                     0
                 }
@@ -213,11 +280,15 @@ pub fn parse_fingerprints(
         }
     };
 
-    // Deprecated linked path becomes an exact path fingerprint.
+    // Deprecated linked path becomes an exact or glob path fingerprint.
     if raw.is_empty() && !deprecated_linked_path.is_empty() {
         parsed.path_prints.push(MatchingFingerprint {
             key: String::new(),
-            matcher: Matcher::Equals,
+            matcher: if has_glob_wildcard(deprecated_linked_path) {
+                Matcher::Glob
+            } else {
+                Matcher::Equals
+            },
             value: deprecated_linked_path.to_string(),
         });
     }
@@ -238,8 +309,15 @@ pub fn parse_fingerprints(
         }
 
         let matcher = match entry.operation.as_str() {
-            FINGERPRINT_OPERATION_EQUALS => Matcher::Equals,
+            FINGERPRINT_OPERATION_EQUALS => {
+                if entry.type_ == FINGERPRINT_TYPE_PATH && has_glob_wildcard(&entry.value) {
+                    Matcher::Glob
+                } else {
+                    Matcher::Equals
+                }
+            }
             FINGERPRINT_OPERATION_PREFIX => Matcher::Prefix,
+            FINGERPRINT_OPERATION_GLOB => Matcher::Glob,
             FINGERPRINT_OPERATION_REGEX => match Regex::new(&entry.value) {
                 Ok(regex) => Matcher::Regex(regex),
                 Err(_) => {
@@ -453,4 +531,76 @@ pub fn sort_and_compact_fingerprints(fingerprints: &mut Vec<Fingerprint>) {
             && a.value == b.value
             && a.merged_from == b.merged_from
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestMatchingData<'a> {
+        path: &'a str,
+        matching_path: &'a str,
+    }
+
+    impl MatchingData for TestMatchingData<'_> {
+        fn tags(&self) -> &[Tag] {
+            &[]
+        }
+        fn env(&self) -> &BTreeMap<String, String> {
+            static EMPTY: BTreeMap<String, String> = BTreeMap::new();
+            &EMPTY
+        }
+        fn path(&self) -> &str {
+            self.path
+        }
+        fn matching_path(&self) -> &str {
+            self.matching_path
+        }
+        fn cmdline(&self) -> &str {
+            ""
+        }
+    }
+
+    #[test]
+    fn glob_matches_versioned_discord_paths() {
+        let fp = Fingerprint::new(FINGERPRINT_TYPE_PATH, "", FINGERPRINT_OPERATION_GLOB, "/opt/discord/app-*/Discord");
+        let (parsed, err) = parse_fingerprints(&[fp], "");
+        assert!(err.is_none());
+
+        assert!(match_fingerprints(&parsed, &TestMatchingData { path: "/opt/discord/app-1.0.9165/Discord", matching_path: "" }) > 0);
+        assert!(match_fingerprints(&parsed, &TestMatchingData { path: "/opt/discord/app-1.0.9200/Discord", matching_path: "" }) > 0);
+        assert_eq!(match_fingerprints(&parsed, &TestMatchingData { path: "/opt/discord/app-1.0.9200/Other", matching_path: "" }), 0);
+
+        // Equals containing `*` and deprecated_linked_path containing `*` also work as glob.
+        let fp_eq_glob = Fingerprint::new(FINGERPRINT_TYPE_PATH, "", FINGERPRINT_OPERATION_EQUALS, "C:\\Users\\*\\AppData\\Local\\Discord\\app-*\\Discord.exe");
+        let (parsed_eq, err_eq) = parse_fingerprints(&[fp_eq_glob], "");
+        assert!(err_eq.is_none());
+        assert!(match_fingerprints(&parsed_eq, &TestMatchingData { path: "C:\\Users\\alice\\AppData\\Local\\Discord\\app-1.0.9165\\Discord.exe", matching_path: "" }) > 0);
+
+        let (parsed_legacy, err_legacy) = parse_fingerprints(&[], "/opt/discord/*/Discord");
+        assert!(err_legacy.is_none());
+        assert!(match_fingerprints(&parsed_legacy, &TestMatchingData { path: "/opt/discord/0.0.75/Discord", matching_path: "" }) > 0);
+    }
+
+    #[test]
+    fn exact_beats_glob_and_specific_glob_beats_broad_glob() {
+        let exact = Fingerprint::new(FINGERPRINT_TYPE_PATH, "", FINGERPRINT_OPERATION_EQUALS, "/opt/discord/app-1.0.9165/Discord");
+        let specific_glob = Fingerprint::new(FINGERPRINT_TYPE_PATH, "", FINGERPRINT_OPERATION_GLOB, "/opt/discord/app-*/Discord");
+        let broad_glob = Fingerprint::new(FINGERPRINT_TYPE_PATH, "", FINGERPRINT_OPERATION_GLOB, "/opt/*");
+
+        let (p_exact, _) = parse_fingerprints(&[exact], "");
+        let (p_spec, _) = parse_fingerprints(&[specific_glob], "");
+        let (p_broad, _) = parse_fingerprints(&[broad_glob], "");
+
+        let md = TestMatchingData {
+            path: "/opt/discord/app-1.0.9165/Discord",
+            matching_path: "",
+        };
+        let s_exact = match_fingerprints(&p_exact, &md);
+        let s_spec = match_fingerprints(&p_spec, &md);
+        let s_broad = match_fingerprints(&p_broad, &md);
+        assert!(s_exact > s_spec);
+        assert!(s_spec > s_broad);
+        assert!(s_broad > 0);
+    }
 }

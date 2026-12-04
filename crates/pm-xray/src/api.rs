@@ -116,6 +116,40 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
         }),
     )?;
 
+    let refresh_all = Arc::clone(xray);
+    api.register_endpoint(
+        Endpoint::new(
+            "xray/subscriptions/refresh-all",
+            "Refresh All Xray Subscriptions",
+            "Refreshes all enabled Xray subscriptions and updates node locations.",
+        )
+        .with_write(PERMIT_USER)
+        .with_write_method("POST")
+        .with_struct(move |_| {
+            let count = refresh_all.refresh("", None);
+            serde_json::to_value(json!({ "success": true, "nodes": count }))
+                .map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let refresh_geo = Arc::clone(xray);
+    api.register_endpoint(
+        Endpoint::new(
+            "xray/nodes/refresh-geo",
+            "Refresh Node Geolocations",
+            "Re-resolves country codes and coordinates for all stored Xray nodes.",
+        )
+        .with_write(PERMIT_USER)
+        .with_write_method("POST")
+        .with_struct(move |_| {
+            let updated = refresh_geo
+                .refresh_node_locations()
+                .map_err(crate::Error::api)?;
+            serde_json::to_value(json!({ "success": true, "updated": updated }))
+                .map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
     // The UI deletes by path segment: DELETE xray/subscriptions/<id>.
     let remove_by_path = Arc::clone(xray);
     api.register_endpoint(
@@ -440,13 +474,62 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
         Endpoint::new(
             "xray/download-geodata",
             "Download Xray GeoIP and GeoSite Databases",
-            "Downloads the latest community geoip.dat and geosite.dat rulesets into the Portmaster xray directory.",
+            "Downloads geoip.dat and geosite.dat rulesets using the selected preset or custom HTTPS URLs.",
         )
         .with_write(PERMIT_ADMIN)
         .with_write_method("POST")
-        .with_struct(move |_| {
-            let (geoip_path, geosite_path) =
-                geodata.download_and_install_geodata().map_err(crate::Error::api)?;
+        .with_struct(move |request| {
+            let payload: serde_json::Value = if request.body.is_empty() {
+                json!({})
+            } else {
+                request.body_json()?
+            };
+            let source_opt = payload
+                .get("source")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let geoip_url_opt = payload
+                .get("geoipUrl")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string());
+            let geosite_url_opt = payload
+                .get("geositeUrl")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string());
+
+            if let Some(ref src) = source_opt {
+                geodata
+                    .config
+                    .set_config_option(crate::CFG_XRAY_GEODATA_SOURCE, serde_json::json!(src))
+                    .map_err(|e| pm_api::ApiError::Message(e.to_string()))?;
+            }
+            if let Some(ref u) = geoip_url_opt {
+                if !u.is_empty() {
+                    crate::validate_geodata_url(u).map_err(crate::Error::api)?;
+                }
+                geodata
+                    .config
+                    .set_config_option(crate::CFG_XRAY_GEOIP_URL, serde_json::json!(u))
+                    .map_err(|e| pm_api::ApiError::Message(e.to_string()))?;
+            }
+            if let Some(ref u) = geosite_url_opt {
+                if !u.is_empty() {
+                    crate::validate_geodata_url(u).map_err(crate::Error::api)?;
+                }
+                geodata
+                    .config
+                    .set_config_option(crate::CFG_XRAY_GEOSITE_URL, serde_json::json!(u))
+                    .map_err(|e| pm_api::ApiError::Message(e.to_string()))?;
+            }
+
+            let (geoip_path, geosite_path) = geodata
+                .download_and_install_geodata_with(
+                    source_opt.as_deref(),
+                    geoip_url_opt.as_deref(),
+                    geosite_url_opt.as_deref(),
+                )
+                .map_err(crate::Error::api)?;
             if geodata.is_connected() {
                 if let Err(error) = geodata.connect_last() {
                     tracing::warn!(%error, "xray: failed to reload active node after geodata update");
@@ -454,10 +537,11 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
             }
             serde_json::to_value(json!({
                 "success": true,
+                "source": geodata.geodata_source(),
                 "geoipPath": geoip_path,
                 "geositePath": geosite_path,
-                "geoipAvailable": true,
-                "geositeAvailable": true,
+                "geoipAvailable": geodata.data_dir.join("xray/geoip.dat").is_file(),
+                "geositeAvailable": geodata.data_dir.join("xray/geosite.dat").is_file(),
             }))
             .map_err(pm_api::ApiError::Json)
         }),

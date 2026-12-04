@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.47";
+pub const PORTMASTER_VERSION: &str = "2.2.49";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -221,6 +221,12 @@ impl Service {
                 .join("upgrade_obsolete_binaries")
                 .to_string_lossy()
                 .into_owned(),
+            ignore: vec![
+                "xray-rust".to_string(),
+                "xray-rust.exe".to_string(),
+                "xray".to_string(),
+                "xray.exe".to_string(),
+            ],
             index_urls: pm_updates::binary_update_url_list("stable"),
             index_file: "index.json".to_string(),
             verify: Some(pm_jess::binary_trust_store()),

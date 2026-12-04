@@ -165,6 +165,11 @@ function Invoke-PortmasterPatch {
         if (Test-Path (Join-Path $latestBackup "portmaster.zip")) {
             Copy-Item -Path (Join-Path $latestBackup "portmaster.zip") -Destination (Join-Path $InstallDir "portmaster.zip") -Force
         }
+        foreach ($xbin in @("xray-rust.exe", "xray.exe")) {
+            if (Test-Path (Join-Path $latestBackup $xbin)) {
+                Copy-Item -Path (Join-Path $latestBackup $xbin) -Destination (Join-Path $InstallDir $xbin) -Force
+            }
+        }
         if (Test-Path (Join-Path $latestBackup "config.json")) {
             Copy-Item -Path (Join-Path $latestBackup "config.json") -Destination (Join-Path $DataDir "config.json") -Force
         }
@@ -353,6 +358,12 @@ function Invoke-PortmasterPatch {
         $existingZip = Join-Path $InstallDir "portmaster.zip"
         if (Test-Path $existingZip) {
             Copy-Item -Path $existingZip -Destination (Join-Path $currentBackup "portmaster.zip") -Force
+        }
+        foreach ($xbin in @("xray-rust.exe", "xray.exe")) {
+            $existingXray = Join-Path $InstallDir $xbin
+            if (Test-Path $existingXray) {
+                Copy-Item -Path $existingXray -Destination (Join-Path $currentBackup $xbin) -Force
+            }
         }
         $existingConfig = Join-Path $DataDir "config.json"
         if (Test-Path $existingConfig) {
@@ -548,6 +559,24 @@ function Invoke-PortmasterPatch {
         foreach ($privSub in @("databases", "logs", "xray")) {
             $privPath = Join-Path $DataDir $privSub
             & icacls.exe $privPath /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        }
+
+        # Preserve or migrate xray-rust.exe into trusted $InstallDir so upgrades never lose it.
+        $installXray = Join-Path $InstallDir "xray-rust.exe"
+        if (Test-Path $installXray) {
+            Write-Host "[+] Preserved existing xray-rust.exe in $installXray" -ForegroundColor Green
+        } else {
+            $xrayCandidates = @(
+                (Join-Path $DataDir "xray\xray-rust.exe"),
+                "C:\Program Files\Safing\Portmaster\xray-rust.exe"
+            )
+            foreach ($xc in $xrayCandidates) {
+                if ((Test-Path $xc) -and ((Get-Item $xc).Length -gt 0)) {
+                    Copy-Item -Path $xc -Destination $installXray -Force
+                    Write-Host "[+] Migrated xray-rust.exe from $xc to $installXray" -ForegroundColor Green
+                    break
+                }
+            }
         }
 
         # Register or reconfigure Windows Service with explicit trusted paths.

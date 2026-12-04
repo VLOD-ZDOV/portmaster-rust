@@ -1002,6 +1002,42 @@ impl SubscriptionStore {
         Ok(total)
     }
 
+    /// Re-resolves country code, name, and map coordinates for all stored nodes
+    /// using DNS + GeoIP (and name fallback). Returns the count of updated nodes.
+    pub fn refresh_all_locations(&self, geoip: &GeoIp) -> Result<usize> {
+        let nodes = self.list_nodes()?;
+        let mut updated = 0usize;
+        for mut node in nodes {
+            let (cc, cname, lat, lon) = crate::parser::resolve_node_geolocation(
+                &node.name,
+                &node.address,
+                Some(geoip),
+                true,
+            );
+            let changed = (!cc.is_empty() && cc != node.country_code)
+                || (!cname.is_empty() && cname != node.country_name)
+                || (lat.is_some() && lat != node.latitude)
+                || (lon.is_some() && lon != node.longitude);
+            if changed {
+                if !cc.is_empty() {
+                    node.country_code = cc;
+                }
+                if !cname.is_empty() {
+                    node.country_name = cname;
+                }
+                if lat.is_some() {
+                    node.latitude = lat;
+                }
+                if lon.is_some() {
+                    node.longitude = lon;
+                }
+                self.save_node(&node)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn list_nodes(&self) -> Result<Vec<XrayNode>> {
         let query = Query::new(&format!("{XRAY_DB}:{NODE_PREFIX}"));
         let mut nodes: Vec<XrayNode> = self
@@ -1273,5 +1309,27 @@ mod tests {
         assert_eq!(store.get(&subscription.id).unwrap().node_count, 1);
         store.remove(&subscription.id).unwrap();
         assert!(store.list_nodes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_all_locations_populates_coordinates() {
+        let (_databases, store) = store();
+        let mut node = crate::parser::parse_profile(
+            "vless://00010203-0405-0607-0809-0a0b0c0d0e0f@nl1.example.com:443#NL-Amsterdam",
+            "manual",
+            None,
+        )
+        .unwrap();
+        // Clear coordinates to verify refresh_all_locations repopulates them.
+        node.latitude = None;
+        node.longitude = None;
+        store.save_node(&node).unwrap();
+
+        let geoip = GeoIp::default();
+        let updated = store.refresh_all_locations(&geoip).unwrap();
+        assert_eq!(updated, 1);
+        let reloaded = store.get_node(&node.id).unwrap();
+        assert_eq!(reloaded.country_code, "NL");
+        assert!(reloaded.latitude.is_some() && reloaded.longitude.is_some());
     }
 }
