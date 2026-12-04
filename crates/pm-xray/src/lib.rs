@@ -1701,7 +1701,9 @@ impl Xray {
                 out.push(trimmed);
             }
         };
-        push_unique("- LAN".to_string());
+        if !node.ignore_lan {
+            push_unique("- LAN".to_string());
+        }
         push_unique("- Localhost".to_string());
         for rule in &node.routing_rules {
             push_unique(rule.clone());
@@ -1711,6 +1713,9 @@ impl Xray {
         }
         if node.rule_preset.trim() != "global-vpn" {
             for rule in self.routing_rules() {
+                if node.ignore_lan && rule.trim() == "- LAN" {
+                    continue;
+                }
                 push_unique(rule);
             }
         }
@@ -1792,6 +1797,7 @@ impl Xray {
             reality_spider_x: parsed.reality_spider_x,
             routing_rules: node.routing_rules,
             rule_preset: node.rule_preset,
+            ignore_lan: node.ignore_lan,
             has_credential: !parsed.credential.is_empty() || !parsed.password.is_empty(),
         })
     }
@@ -1999,6 +2005,7 @@ impl Xray {
         updated.id = existing.id.clone();
         updated.routing_rules = req.routing_rules.unwrap_or(existing.routing_rules);
         updated.rule_preset = req.rule_preset.unwrap_or(existing.rule_preset);
+        updated.ignore_lan = req.ignore_lan.unwrap_or(existing.ignore_lan);
 
         self.store.save_node(&updated)?;
         let is_active = self.store.active_node_id().as_deref() == Some(id);

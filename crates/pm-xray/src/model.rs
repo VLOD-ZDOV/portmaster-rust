@@ -100,6 +100,9 @@ pub struct XrayNode {
     /// Optional preset applied when switching to this node (`""`, `"ru-direct"`, `"global-vpn"`, `"custom"`).
     #[serde(rename = "rulePreset", alias = "rule_preset", default, skip_serializing_if = "String::is_empty")]
     pub rule_preset: String,
+    /// Route private (LAN) addresses through this node instead of the default `- LAN` bypass.
+    #[serde(rename = "ignoreLan", alias = "ignore_lan", default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_lan: bool,
 }
 
 /// Safe metadata exposed by `GET xray/nodes/{id}` for the node editor.
@@ -175,6 +178,7 @@ pub struct NodeEditInfo {
     pub reality_spider_x: String,
     pub routing_rules: Vec<String>,
     pub rule_preset: String,
+    pub ignore_lan: bool,
     pub has_credential: bool,
 }
 
@@ -250,6 +254,7 @@ pub struct UpdateNodeRequest {
     pub reality_spider_x: Option<String>,
     pub routing_rules: Option<Vec<String>>,
     pub rule_preset: Option<String>,
+    pub ignore_lan: Option<bool>,
 }
 
 /// A subscription, as stored in the `xray` database.

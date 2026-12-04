@@ -78,6 +78,7 @@ Rectangle {
     property string wgI4Val: ""
     property string wgI5Val: ""
     property string presetVal: "default"
+    property bool ignoreLanVal: false
     property var rulesList: []
     property string newRuleInput: ""
 
@@ -154,6 +155,7 @@ Rectangle {
             modal.wgI4Val = n.wgI4 || ""
             modal.wgI5Val = n.wgI5 || ""
             modal.presetVal = (n.rulePreset && n.rulePreset !== "") ? n.rulePreset : "default"
+            modal.ignoreLanVal = !!n.ignoreLan
             modal.rulesList = (n.routingRules || []).slice(0)
         }
     }
@@ -1160,6 +1162,25 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true; spacing: 8
+                        PmSwitch { checked: modal.ignoreLanVal; onToggled: modal.ignoreLanVal = checked }
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 2
+                            Label {
+                                text: pm.isRu ? "Игнорировать правило LAN (Ignore LAN rule)" : "Ignore LAN rule"
+                                color: "#ffffff"; font.pixelSize: 11; font.bold: true
+                            }
+                            Label {
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                text: pm.isRu
+                                    ? "Включайте только если знаете, зачем вам это нужно: принудительно направляет локальную сеть (LAN) через VPN-узел."
+                                    : "Only enable if you know why you need this: forces private LAN traffic through this VPN node."
+                                color: "#ff5c5c"; font.pixelSize: 10
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 8
                         Label { text: pm.isRu ? "Персональные правила узла:" : "Per-Node Rules:"; color: "#9e9ea6"; font.pixelSize: 11; Layout.fillWidth: true }
                         Rectangle {
                             height: 26; radius: 4; color: "#1c283a"; border.color: "#4e97fa"
@@ -1326,6 +1347,7 @@ Rectangle {
                                 "tcpFastOpen": modal.tfoVal,
                                 "tcpKeepAliveInterval": ka,
                                 "rulePreset": modal.presetVal,
+                                "ignoreLan": modal.ignoreLanVal,
                                 "routingRules": modal.rulesList
                             }
                             if (modal.shareLinkVal.trim() !== "") {

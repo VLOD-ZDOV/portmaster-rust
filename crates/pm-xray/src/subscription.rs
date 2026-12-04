@@ -1068,12 +1068,12 @@ impl SubscriptionStore {
 
     /// Replaces all nodes of a subscription, deleting nodes that disappeared.
     pub fn replace_nodes(&self, subscription_id: &str, nodes: &[XrayNode]) -> Result<()> {
-        let existing_rules: std::collections::HashMap<String, (Vec<String>, String)> = self
+        let existing_rules: std::collections::HashMap<String, (Vec<String>, String, bool)> = self
             .list_nodes_for_subscription(subscription_id)
             .unwrap_or_default()
             .into_iter()
-            .filter(|n| !n.routing_rules.is_empty() || !n.rule_preset.is_empty())
-            .map(|n| (n.id, (n.routing_rules, n.rule_preset)))
+            .filter(|n| !n.routing_rules.is_empty() || !n.rule_preset.is_empty() || n.ignore_lan)
+            .map(|n| (n.id, (n.routing_rules, n.rule_preset, n.ignore_lan)))
             .collect();
 
         let prefix = format!("{XRAY_DB}:{NODE_PREFIX}{subscription_id}:");
@@ -1088,11 +1088,12 @@ impl SubscriptionStore {
                 return Err(Error::Config(format!("invalid node id: {}", node.id)));
             }
             let mut node = node.clone();
-            if node.routing_rules.is_empty() && node.rule_preset.is_empty() {
-                if let Some((rules, preset)) = existing_rules.get(&node.id) {
+            if let Some((rules, preset, ignore_lan)) = existing_rules.get(&node.id) {
+                if node.routing_rules.is_empty() && node.rule_preset.is_empty() {
                     node.routing_rules = rules.clone();
                     node.rule_preset = preset.clone();
                 }
+                node.ignore_lan |= *ignore_lan;
             }
             let key = Key::new(XRAY_DB, &node_key(&node.subscription_id, &node.id));
             let record = Record::from_typed(key, Meta::default(), &node)?;

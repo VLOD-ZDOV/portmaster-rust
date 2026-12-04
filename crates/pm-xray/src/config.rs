@@ -655,6 +655,13 @@ pub fn generate_config_with_extras(
                 dns_servers = Some(wg_dns_servers(&extra_profile));
             }
         }
+        if extra_node.ignore_lan {
+            wg_priority_rules.push(json!({
+                "type": "field",
+                "inboundTag": [in_tag.clone()],
+                "outboundTag": out_tag.clone(),
+            }));
+        }
         inbounds.push(build_inbound(&in_tag, inbound, port));
         extra_outbounds.push(extra_outbound);
         extra_rules.push(json!({

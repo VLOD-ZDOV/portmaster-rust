@@ -175,6 +175,10 @@ impl ManagerState {
     }
 }
 
+/// Marker keys in the shared node port map (port `0`) flagging nodes that route
+/// LAN addresses through the VPN; `"lan:"` alone stands for the primary node.
+pub const LAN_VIA_VPN_PREFIX: &str = "lan:";
+
 /// Manages one Xray child at a time.
 pub struct XrayManager {
     binary: RwLock<String>,
@@ -330,7 +334,12 @@ impl XrayManager {
     pub fn node_ports(&self) -> HashMap<String, u16> {
         self.extra_node_ports
             .read()
-            .map(|m| m.clone())
+            .map(|m| {
+                m.iter()
+                    .filter(|(id, _)| !id.starts_with(LAN_VIA_VPN_PREFIX))
+                    .map(|(id, port)| (id.clone(), *port))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -403,7 +412,14 @@ impl XrayManager {
                 }
             };
             resolved_map.insert(extra.id.clone(), port);
+            if extra.ignore_lan {
+                resolved_map.insert(format!("{LAN_VIA_VPN_PREFIX}{}", extra.id), 0);
+            }
             resolved_extras.push((extra, port));
+        }
+
+        if node.ignore_lan {
+            resolved_map.insert(LAN_VIA_VPN_PREFIX.to_string(), 0);
         }
 
         // Stop any existing child BEFORE re-binding/spawning so previously held extra ports are freed.

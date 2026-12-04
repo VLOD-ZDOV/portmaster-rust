@@ -1324,6 +1324,7 @@ pub fn parse_profile(
         raw_config: raw.to_string(),
         routing_rules: Vec::new(),
         rule_preset: String::new(),
+        ignore_lan: false,
     })
 }
 

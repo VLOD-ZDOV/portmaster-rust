@@ -646,6 +646,18 @@ impl CoreFirewallEnv {
         &self.inspectors
     }
 
+    fn node_ignores_lan(&self, node_id: &str) -> bool {
+        let key = if node_id.is_empty() {
+            pm_xray::manager::LAN_VIA_VPN_PREFIX.to_string()
+        } else {
+            format!("{}{node_id}", pm_xray::manager::LAN_VIA_VPN_PREFIX)
+        };
+        self.xray_node_ports
+            .read()
+            .ok()
+            .is_some_and(|ports| ports.contains_key(&key))
+    }
+
     /// Returns `(upstream_proxy_url, supports_udp)` for the local Xray inbound,
     /// using the per-app node's dedicated local inbound port when available.
     pub fn xray_upstream_proxy_for_node(&self, node_id: &str) -> (String, bool) {
@@ -795,12 +807,13 @@ impl PacketEnv for CoreFirewallEnv {
 
     /// VPN/Xray routing (`RerouteToTunnel`, port `717`), separate from Split Tunnel (`719`).
     fn check_tunneling(&self, conn: &mut pm_network::Connection) {
+        let is_localhost = conn
+            .entity
+            .as_ref()
+            .is_some_and(|entity| entity.ip_scope.is_localhost());
         // Private addresses outside directly attached networks (e.g. a remote LAN
         // behind a WireGuard peer) are not reachable directly, so they may be tunneled.
-        let is_local_or_lan = conn.entity.as_ref().is_some_and(|entity| {
-            if entity.ip_scope.is_localhost() {
-                return true;
-            }
+        let is_attached_lan = conn.entity.as_ref().is_some_and(|entity| {
             if !entity.ip_scope.is_lan() {
                 return false;
             }
@@ -824,7 +837,7 @@ impl PacketEnv for CoreFirewallEnv {
             );
         let blocked_via_vpn_allowed = app_internet_blocked && self.blocked_apps_via_vpn();
 
-        if is_local_or_lan
+        if is_localhost
             || conn.inbound
             || (conn.verdict != pm_network::Verdict::Accept && !blocked_via_vpn_allowed)
             || (conn.ip_protocol != pm_network::protocol::TCP
@@ -861,6 +874,10 @@ impl PacketEnv for CoreFirewallEnv {
             let _ = layered.update(|_| self.profiles.store().get(&id).map_err(|e| e.to_string()));
         }
         conn.profile_revision_counter = layered.revision();
+
+        if is_attached_lan && !self.node_ignores_lan(&layered.xray_node_id()) {
+            return;
+        }
 
         let Some(entity) = conn.entity.as_mut() else {
             return;
