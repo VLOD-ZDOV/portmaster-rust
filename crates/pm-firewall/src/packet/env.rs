@@ -106,6 +106,11 @@ pub trait PacketEnv: FirewallEnv + Send + Sync {
         crate::inspection::run_inspectors(conn, pkt)
     }
 
+    /// Optional Zapret DPI bypass slot (0..=15) for permanent outbound accepts.
+    fn zapret_slot(&self, _conn: &Connection) -> Option<u8> {
+        None
+    }
+
     /// Go `Connection.RemovePrompt`; called before the connection is locked.
     fn remove_prompt(&self, _conn: &SharedConnection) {}
 }

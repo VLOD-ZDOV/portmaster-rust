@@ -64,9 +64,13 @@ int main(int argc, char* argv[]) {
     app.setQuitOnLastWindowClosed(false);
 
     const bool isolatedMode = selfcheck || demo || !screenshotDir.isEmpty();
+#ifdef Q_OS_WIN
+    const QString ipcName = QStringLiteral("portmaster-qt-ui-ipc");
+#else
     QString rtDir = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
     if (rtDir.isEmpty()) rtDir = QDir::tempPath();
     const QString ipcName = rtDir + QStringLiteral("/portmaster-qt-ui.sock");
+#endif
     if (!isolatedMode) {
         QLocalSocket probe;
         probe.connectToServer(ipcName);

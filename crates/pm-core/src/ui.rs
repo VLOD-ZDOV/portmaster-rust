@@ -50,6 +50,7 @@ pub struct PilotDir(pub PathBuf);
 /// (preferring `<bin-dir>/rust-ui`, then system `/usr/lib/portmaster/rust-ui`
 /// on Unix, and legacy `<bin-dir>/pilot-web` only when `rust-ui` is absent).
 pub fn find_rust_ui_dir(_data_dir: &Path, bin_dir: &Path) -> PathBuf {
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut rust_candidates = vec![bin_dir.join(RUST_UI_ASSET_DIR)];
     #[cfg(not(windows))]
     {
@@ -63,6 +64,7 @@ pub fn find_rust_ui_dir(_data_dir: &Path, bin_dir: &Path) -> PathBuf {
         return found.clone();
     }
 
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut pilot_candidates = vec![bin_dir.join(PILOT_ASSET_DIR)];
     #[cfg(not(windows))]
     {
@@ -83,9 +85,23 @@ pub fn find_rust_ui_dir(_data_dir: &Path, bin_dir: &Path) -> PathBuf {
 /// or trusted system directories.
 pub fn find_qt_binary(bin_dir: &Path, _data_dir: &Path) -> Option<PathBuf> {
     let mut candidates = vec![bin_dir.join(QT_BIN_NAME)];
+    #[cfg(windows)]
+    {
+        candidates.push(bin_dir.join("qt").join(QT_BIN_NAME));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             candidates.push(parent.join(QT_BIN_NAME));
+            #[cfg(windows)]
+            candidates.push(parent.join("qt").join(QT_BIN_NAME));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let pf_pm = PathBuf::from(pf).join("Portmaster");
+            candidates.push(pf_pm.join(QT_BIN_NAME));
+            candidates.push(pf_pm.join("qt").join(QT_BIN_NAME));
         }
     }
     #[cfg(not(windows))]

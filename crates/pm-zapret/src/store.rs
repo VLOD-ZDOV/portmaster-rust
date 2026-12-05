@@ -1,0 +1,86 @@
+//! Persistent storage of user-defined Zapret profiles in `pm-database`.
+
+use std::sync::Arc;
+
+use pm_database::{DatabaseInfo, Databases, Interface, Key, Meta, Options, Record};
+use serde::{Deserialize, Serialize};
+
+use crate::model::ZapretProfile;
+use crate::{Error, Result};
+
+/// Database name where custom Zapret profiles are stored.
+pub const ZAPRET_DB: &str = "zapret";
+const PROFILES_KEY: &str = "profiles";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredProfiles {
+    #[serde(default)]
+    profiles: Vec<ZapretProfile>,
+}
+
+/// Persistent store backed by `pm-database`.
+pub struct ZapretStore {
+    db: Interface,
+}
+
+impl ZapretStore {
+    pub fn new(databases: &Arc<Databases>) -> Result<Self> {
+        if !databases.is_registered(ZAPRET_DB) {
+            databases.register(DatabaseInfo {
+                name: ZAPRET_DB.to_string(),
+                description: "Custom Zapret DPI bypass strategy profiles".to_string(),
+                storage_type: "sqlite".to_string(),
+                shadow_delete: false,
+            })?;
+        }
+        Ok(Self {
+            db: databases.interface(Options {
+                local: true,
+                internal: true,
+                ..Options::default()
+            }),
+        })
+    }
+
+    pub fn list_custom_profiles(&self) -> Result<Vec<ZapretProfile>> {
+        let full_key = format!("{ZAPRET_DB}:{PROFILES_KEY}");
+        let Ok(record) = self.db.get(&full_key) else {
+            return Ok(Vec::new());
+        };
+        let parsed = record.decode::<StoredProfiles>().unwrap_or_default();
+        Ok(parsed.profiles)
+    }
+
+    fn save_all(&self, profiles: &[ZapretProfile]) -> Result<()> {
+        let key = Key::new(ZAPRET_DB, PROFILES_KEY);
+        let payload = StoredProfiles {
+            profiles: profiles.to_vec(),
+        };
+        let record = Record::from_typed(key, Meta::default(), &payload)?;
+        self.db.put(record)?;
+        Ok(())
+    }
+
+    pub fn upsert_profile(&self, mut profile: ZapretProfile) -> Result<ZapretProfile> {
+        profile.builtin = false;
+        let mut list = self.list_custom_profiles()?;
+        if let Some(existing) = list.iter_mut().find(|p| p.id == profile.id) {
+            *existing = profile.clone();
+        } else {
+            list.push(profile.clone());
+        }
+        self.save_all(&list)?;
+        Ok(profile)
+    }
+
+    pub fn delete_profile(&self, id: &str) -> Result<()> {
+        let mut list = self.list_custom_profiles()?;
+        let before = list.len();
+        list.retain(|p| p.id != id);
+        if list.len() == before {
+            return Err(Error::ProfileNotFound(id.to_string()));
+        }
+        self.save_all(&list)?;
+        Ok(())
+    }
+}

@@ -161,13 +161,7 @@ fn xray_binary_options() -> Vec<pm_config::PossibleValue> {
 
 /// Registers the Xray configuration options.
 pub fn register_options(config: &Config) -> pm_config::Result<()> {
-    let default_binary = if cfg!(windows) {
-        String::new()
-    } else if Path::new("/opt/v2rayn-bin/bin/xray/xray").is_file() {
-        "/opt/v2rayn-bin/bin/xray/xray".to_string()
-    } else {
-        String::new()
-    };
+    let default_binary = String::new();
 
     config.register(
         ConfigOption::new(
@@ -568,6 +562,17 @@ pub fn xray_binary_path(configured: &str, _data_dir: &Path, bin_dir: &Path) -> O
         }
         if path.is_absolute() || configured.contains('/') || configured.contains('\\') {
             return None;
+        }
+        if let Some(valid) = try_validate(&bin_dir.join(configured)) {
+            return Some(valid);
+        }
+        #[cfg(windows)]
+        {
+            if !configured.to_ascii_lowercase().ends_with(".exe") {
+                if let Some(valid) = try_validate(&bin_dir.join(format!("{configured}.exe"))) {
+                    return Some(valid);
+                }
+            }
         }
         if let Some(resolved) = find_in_path(configured) {
             return try_validate(&resolved);
@@ -971,7 +976,26 @@ impl Xray {
                 b
             }
         };
-        let binary = resolve_binary(&configured_binary, &data_dir, &bin_dir).unwrap_or_default();
+        let binary = resolve_binary(&configured_binary, &data_dir, &bin_dir)
+            .or_else(|| {
+                if configured_binary.is_empty() {
+                    None
+                } else {
+                    tracing::warn!(
+                        configured = %configured_binary,
+                        "xray: configured binary unavailable or untrusted; falling back to auto-detect"
+                    );
+                    let fallback = resolve_binary("", &data_dir, &bin_dir);
+                    if fallback.is_some() {
+                        let _ = config.set_config_option(
+                            CFG_XRAY_BINARY_NAMESPACED,
+                            serde_json::Value::String(String::new()),
+                        );
+                    }
+                    fallback
+                }
+            })
+            .unwrap_or_default();
         let stats_port = config
             .get_as_int(CFG_XRAY_STATS_PORT, i64::from(DEFAULT_STATS_PORT))()
             .clamp(0, u16::MAX as i64) as u16;
@@ -1058,17 +1082,48 @@ impl Xray {
         })
     }
 
+    /// Shared HTTP client with connect/global timeouts for GitHub & geodata fetches.
+    fn http_agent() -> ureq::Agent {
+        use std::time::Duration;
+        let cfg = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(180)))
+            .build();
+        ureq::Agent::new_with_config(cfg)
+    }
+
     /// Returns the tag and the SHA-256 digests GitHub publishes for the assets
-    /// of the latest release of `repo`.
+    /// of the latest release of `repo` (retries transient failures up to 3 times).
     fn latest_release(agent: &ureq::Agent, repo: &str) -> Result<(String, Vec<(String, String)>)> {
         use std::io::Read;
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let mut response = agent
-            .get(&url)
-            .header("User-Agent", "Portmaster-Rust")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-            .map_err(|e| Error::Fetch(format!("failed to fetch {repo} release metadata: {e}")))?;
+        let mut last_err = None;
+        let mut response_opt = None;
+        for attempt in 0..3 {
+            match agent
+                .get(&url)
+                .header("User-Agent", "Portmaster-Rust")
+                .header("Accept", "application/vnd.github+json")
+                .call()
+            {
+                Ok(resp) => {
+                    response_opt = Some(resp);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(600 * (attempt + 1) as u64));
+                    }
+                }
+            }
+        }
+        let mut response = response_opt.ok_or_else(|| {
+            Error::Fetch(format!(
+                "failed to fetch {repo} release metadata: {}",
+                last_err.map(|e| e.to_string()).unwrap_or_default()
+            ))
+        })?;
         let mut body = Vec::new();
         response
             .body_mut()
@@ -1116,25 +1171,47 @@ impl Xray {
     ) -> Result<(Vec<u8>, String)> {
         use std::io::Read;
 
-        let mut response = agent
-            .get(url)
-            .header("User-Agent", "Portmaster-Rust")
-            .call()
-            .map_err(|e| Error::Fetch(format!("failed to download {label}: {e}")))?;
-
-        let mut payload = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .take(max_size + 1)
-            .read_to_end(&mut payload)
-            .map_err(|e| Error::Process(format!("failed to read {label} payload: {e}")))?;
-        if payload.len() as u64 > max_size || payload.is_empty() {
-            return Err(Error::Process(format!("{label} archive/file size out of bounds")));
+        let mut last_err: Option<Error> = None;
+        for attempt in 0..3 {
+            let call_res = agent
+                .get(url)
+                .header("User-Agent", "Portmaster-Rust")
+                .call()
+                .map_err(|e| Error::Fetch(format!("failed to download {label}: {e}")));
+            match call_res {
+                Ok(mut response) => {
+                    let mut payload = Vec::new();
+                    match response
+                        .body_mut()
+                        .as_reader()
+                        .take(max_size + 1)
+                        .read_to_end(&mut payload)
+                    {
+                        Ok(_) => {
+                            if payload.len() as u64 > max_size || payload.is_empty() {
+                                return Err(Error::Process(format!(
+                                    "{label} archive/file size out of bounds"
+                                )));
+                            }
+                            let actual = hex::encode(Sha256::digest(&payload));
+                            return Ok((payload, actual));
+                        }
+                        Err(e) => {
+                            last_err = Some(Error::Process(format!(
+                                "failed to read {label} payload: {e}"
+                            )));
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(600 * (attempt + 1) as u64));
+            }
         }
-
-        let actual = hex::encode(Sha256::digest(&payload));
-        Ok((payload, actual))
+        Err(last_err.unwrap_or_else(|| Error::Fetch(format!("failed to download {label}"))))
     }
 
     /// Downloads a specific tagged release asset and verifies its SHA-256
@@ -1157,10 +1234,90 @@ impl Xray {
         Ok((payload, actual))
     }
 
+    /// Fallback download when GitHub API `releases/latest` is rate-limited or unreachable:
+    /// downloads the raw asset from `releases/latest/download/<asset>` alongside `<asset>.sha256`.
+    fn download_latest_raw_sidecar(
+        agent: &ureq::Agent,
+        repo: &str,
+        asset_name: &str,
+        max_size: u64,
+    ) -> Result<(String, Vec<u8>, String)> {
+        let base = format!("https://github.com/{repo}/releases/latest/download/{asset_name}");
+        let (sha_bytes, _) = Self::download_https_payload(
+            agent,
+            &format!("{base}.sha256"),
+            &format!("{asset_name}.sha256"),
+            4096,
+        )?;
+        let sha_text = String::from_utf8_lossy(&sha_bytes);
+        let expected_digest = sha_text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .find(|tok| tok.len() == 64)
+            .ok_or_else(|| {
+                Error::Fetch(format!("invalid SHA-256 sidecar format for {asset_name}"))
+            })?
+            .to_ascii_lowercase();
+        let (payload, actual) = Self::download_https_payload(agent, &base, asset_name, max_size)?;
+        if !actual.eq_ignore_ascii_case(&expected_digest) {
+            return Err(Error::Process(format!(
+                "{asset_name} checksum mismatch: expected {expected_digest}, got {actual}"
+            )));
+        }
+        Ok(("latest".to_string(), payload, actual))
+    }
+
+    /// Atomically replaces `final_path` with `tmp_path`, handling Windows file/AV locks.
+    fn install_binary_atomic(
+        &self,
+        tmp_path: &Path,
+        final_path: &Path,
+    ) -> Result<()> {
+        if self.is_connected() {
+            self.manager.stop();
+        }
+        let mut last_err = None;
+        for attempt in 0..10 {
+            match std::fs::rename(tmp_path, final_path) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    #[cfg(windows)]
+                    {
+                        // Windows Defender or lingering child handles can briefly lock the target exe.
+                        if attempt == 2 && final_path.exists() {
+                            let backup_old = final_path.with_extension("exe.old");
+                            let _ = std::fs::remove_file(&backup_old);
+                            if std::fs::rename(final_path, &backup_old).is_ok()
+                                && std::fs::rename(tmp_path, final_path).is_ok()
+                            {
+                                let _ = std::fs::remove_file(&backup_old);
+                                return Ok(());
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let _ = attempt;
+                        continue;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = attempt;
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(tmp_path);
+        Err(Error::Process(format!(
+            "failed to install binary {}: {}",
+            final_path.display(),
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        )))
+    }
+
     /// Downloads the latest xray-rust binary from the configured GitHub
     /// repository (`VLOD-ZDOV/xray-rs` by default, supporting raw binaries and
     /// zip archives), verifies its SHA-256 digest, installs it atomically into
-    /// `<data-dir>/xray`, and updates the manager.
+    /// `<bin-dir>/xray-rust`, and updates the manager.
     pub fn download_and_install_binary(self: &Arc<Self>) -> Result<String> {
         use std::io::Read;
 
@@ -1175,23 +1332,42 @@ impl Xray {
         }
 
         let repo = self.binary_repo();
-        let agent = ureq::Agent::new_with_defaults();
-        let (release_tag, assets) = Self::latest_release(&agent, &repo)?;
-        let (asset_name, expected_digest, is_zip) = select_xray_asset(&assets).ok_or_else(|| {
-            Error::Fetch(format!(
-                "no compatible xray asset with sha256 digest in {repo} ({release_tag})"
-            ))
-        })?;
-
-        tracing::info!(%asset_name, %repo, %release_tag, "downloading xray-rust release binary");
-        let (payload, asset_digest) = Self::download_tagged_verified_asset(
-            &agent,
-            &repo,
-            &release_tag,
-            &asset_name,
-            &expected_digest,
-            128 * 1024 * 1024,
-        )?;
+        let agent = Self::http_agent();
+        let (release_tag, asset_name, payload, asset_digest, is_zip) =
+            match Self::latest_release(&agent, &repo) {
+                Ok((tag, assets)) => {
+                    let (asset_name, expected_digest, is_zip) =
+                        select_xray_asset(&assets).ok_or_else(|| {
+                            Error::Fetch(format!(
+                                "no compatible xray asset with sha256 digest in {repo} ({tag})"
+                            ))
+                        })?;
+                    tracing::info!(%asset_name, %repo, release_tag = %tag, "downloading xray-rust release binary");
+                    let (payload, asset_digest) = Self::download_tagged_verified_asset(
+                        &agent,
+                        &repo,
+                        &tag,
+                        &asset_name,
+                        &expected_digest,
+                        128 * 1024 * 1024,
+                    )?;
+                    (tag, asset_name, payload, asset_digest, is_zip)
+                }
+                Err(api_err) => {
+                    if let Some(raw_asset) = xray_raw_asset_name() {
+                        tracing::warn!(%api_err, %repo, "github API release metadata failed; trying latest/download sidecar");
+                        let (tag, payload, asset_digest) = Self::download_latest_raw_sidecar(
+                            &agent,
+                            &repo,
+                            raw_asset,
+                            128 * 1024 * 1024,
+                        )?;
+                        (tag, raw_asset.to_string(), payload, asset_digest, false)
+                    } else {
+                        return Err(api_err);
+                    }
+                }
+            };
 
         let inner_binary_name = if cfg!(windows) { "xray.exe" } else { "xray" };
         let target_binary_name = if cfg!(windows) { "xray-rust.exe" } else { "xray-rust" };
@@ -1279,25 +1455,7 @@ impl Xray {
                 return Err(Error::Process(format!("failed to mark binary executable: {e}")));
             }
         }
-        if let Err(first_err) = std::fs::rename(&tmp_path, &final_path) {
-            // On Windows, a running xray-rust.exe locks the destination file; stop it before retrying.
-            if self.is_connected() {
-                self.manager.stop();
-                if let Err(retry_err) = std::fs::rename(&tmp_path, &final_path) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(Error::Process(format!(
-                        "failed to install binary {}: {retry_err}",
-                        final_path.display()
-                    )));
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(Error::Process(format!(
-                    "failed to install binary {}: {first_err}",
-                    final_path.display()
-                )));
-            }
-        }
+        self.install_binary_atomic(&tmp_path, &final_path)?;
         // Clean legacy binary from mutable data_dir/xray if an older version placed it there.
         let legacy_binary = xray_dir.join(target_binary_name);
         if legacy_binary.exists() {
@@ -1331,8 +1489,24 @@ impl Xray {
         );
 
         self.manager.set_binary(path_str.clone());
-        let _ = self.config.set_config_option(CFG_XRAY_BINARY_NAMESPACED, serde_json::Value::String(path_str.clone()));
-        let _ = self.config.set_config_option(CFG_XRAY_ENABLE, serde_json::Value::Bool(true));
+        // Persist "" (auto-detect, which always resolves bin_dir/xray-rust first and is valid in possible_values).
+        if let Err(err) = self
+            .config
+            .set_config_option(CFG_XRAY_BINARY_NAMESPACED, serde_json::Value::String(String::new()))
+        {
+            tracing::warn!(%err, "xray: failed to persist xray/binary auto-detect option");
+        }
+        if !self.config.get_as_string(CFG_XRAY_BINARY, "")().is_empty() {
+            let _ = self
+                .config
+                .set_config_option(CFG_XRAY_BINARY, serde_json::Value::String(String::new()));
+        }
+        if let Err(err) = self
+            .config
+            .set_config_option(CFG_XRAY_ENABLE, serde_json::Value::Bool(true))
+        {
+            tracing::warn!(%err, "xray: failed to enable xray/enable option");
+        }
         if let Ok(mut cache) = self.update_cache.lock() {
             *cache = None;
         }
@@ -1417,7 +1591,7 @@ impl Xray {
             Ok(final_path.to_string_lossy().into_owned())
         };
 
-        let agent = ureq::Agent::new_with_defaults();
+        let agent = Self::http_agent();
         const MAX_DAT_SIZE: u64 = 64 * 1024 * 1024;
 
         let mut geoip_path = xray_dir.join("geoip.dat").to_string_lossy().into_owned();
@@ -1659,7 +1833,7 @@ impl Xray {
     /// databases by comparing SHA-256 hashes with the latest GitHub releases.
     /// Network errors are reported per item and never fail the whole check.
     fn compute_updates(&self) -> Value {
-        let agent = ureq::Agent::new_with_defaults();
+        let agent = Self::http_agent();
         let repo = self.binary_repo();
         let stamp = self.read_meta_stamp(".binary_meta.json");
         let installed = self.manager.binary_available();
@@ -2876,5 +3050,55 @@ mod tests {
         assert!(validate_geodata_url("https://127.0.0.1/geoip.dat").is_err());
         assert!(validate_geodata_url("https://localhost/geoip.dat").is_err());
         assert!(validate_geodata_url("").is_err());
+    }
+
+    #[test]
+    fn resolves_bare_binary_in_bin_dir_and_recovers_stale_config() {
+        let temp = std::env::temp_dir().join(format!("xray-bare-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let bin_dir = temp.join("bin");
+        let data_dir = temp.join("data");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let target_name = if cfg!(windows) { "xray-rust.exe" } else { "xray-rust" };
+        let trusted = bin_dir.join(target_name);
+        std::fs::write(&trusted, b"dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Bare "xray-rust" / "xray-rust.exe" must resolve to bin_dir even when not in PATH.
+        let bare = xray_binary_path(target_name, &data_dir, &bin_dir).unwrap();
+        assert_eq!(Path::new(&bare), std::fs::canonicalize(&trusted).unwrap().as_path());
+
+        // Stale configured path falls back to auto-detect in Xray::new_with_pid_and_ports and persists "".
+        let config = Arc::new(Config::new());
+        register_options(&config).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        config.register_database(&dbs).unwrap();
+        let cfg_file = data_dir.join("config.json");
+        std::fs::write(
+            &cfg_file,
+            serde_json::to_vec(&json!({ "xray": { "binary": "/nonexistent/old/xray-rust" } })).unwrap(),
+        )
+        .unwrap();
+        config.start(&cfg_file).unwrap();
+        let geoip = Arc::new(GeoIp::new());
+        let xray = Xray::new(&config, &dbs, geoip, data_dir.clone(), bin_dir.clone());
+        assert!(xray.manager.binary_available());
+        assert_eq!(
+            Path::new(&xray.manager.binary()),
+            std::fs::canonicalize(&trusted).unwrap().as_path()
+        );
+        assert_eq!(config.get_as_string(CFG_XRAY_BINARY_NAMESPACED, "unset")(), "");
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

@@ -158,9 +158,28 @@ pub(crate) fn find_qt_binary() -> Option<std::path::PathBuf> {
     let name = "portmaster-qt";
 
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(p) = exe.parent().map(|d| d.join(name)) {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join(name);
             if p.is_file() {
                 return Some(p);
+            }
+            #[cfg(windows)]
+            {
+                let p_qt = dir.join("qt").join(name);
+                if p_qt.is_file() {
+                    return Some(p_qt);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let base = std::path::PathBuf::from(pf).join("Portmaster");
+            for cand in [base.join("qt").join(name), base.join(name)] {
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }

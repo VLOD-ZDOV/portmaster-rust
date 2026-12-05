@@ -47,16 +47,18 @@ Item {
     onVisibleChanged: if (visible) { root.syncDashMap(true); if (root.hoveredCountry !== "") dashMapHover.requestPaint() }
     onHoveredCountryChanged: if (root.visible && activeWin()) dashMapHover.requestPaint()
 
-    ScrollView {
+    Flickable {
         id: dashScroll
         anchors.fill: parent
-        contentWidth: availableWidth
+        contentWidth: width
+        contentHeight: dashCol.implicitHeight + 40
+        boundsBehavior: Flickable.StopAtBounds
         clip: true
         ScrollBar.vertical: PmScrollBar {}
-        PmWheelHelper { flickable: dashScroll.contentItem }
 
         ColumnLayout {
-            width: parent.width - 48
+            id: dashCol
+            width: dashScroll.width - 48
             x: 24; y: 20
             spacing: 16
 
@@ -600,5 +602,10 @@ Item {
 
             Item { height: 24 }
         }
+    }
+
+    PmWheelHelper {
+        anchors.fill: dashScroll
+        flickable: dashScroll
     }
 }

@@ -1,0 +1,642 @@
+//! Zapret v2 (`bol-van/zapret2`) and Flowseal (`Flowseal/zapret-discord-youtube`)
+//! DPI bypass integration for Portmaster.
+
+pub mod api;
+pub mod autotune;
+pub mod downloader;
+pub mod error;
+pub mod flowseal_parser;
+pub mod iptables_linux;
+pub mod manager;
+pub mod model;
+pub mod presets;
+pub mod store;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pm_config::{Config, ConfigOption, PossibleValue};
+use pm_database::Databases;
+use serde_json::{json, Value};
+
+use crate::autotune::AutoTuneController;
+use crate::downloader::{
+    check_updates as compute_zapret_updates, download_flowseal, download_zapret2,
+    flowseal_binary_path, installed_tag, zapret2_binary_path,
+};
+use crate::flowseal_parser::load_flowseal_profiles;
+pub use crate::iptables_linux::{cleanup_iptables, MAX_ZAPRET_SLOTS, ZAPRET_MARK_BASE};
+use crate::manager::{SlotSpec, ZapretManager};
+pub use crate::model::{
+    ActiveSlotInfo, AppZapretOverride, AutoTuneCandidateResult, AutoTuneStatus, ZapretFlavor,
+    ZapretProfile, ZapretStatus,
+};
+use crate::presets::builtin_zapret2_profiles;
+use crate::store::ZapretStore;
+
+pub use error::{Error, Result};
+
+pub const CFG_ZAPRET_ENABLE: &str = "zapret/enable";
+pub const CFG_ZAPRET_FLAVOR: &str = "zapret/flavor";
+pub const CFG_ZAPRET_AUTO_START: &str = "zapret/autoStart";
+pub const CFG_ZAPRET_AUTO_UPDATE: &str = "zapret/autoUpdate";
+pub const CFG_ZAPRET_ACTIVE_PROFILE: &str = "zapret/activeProfile";
+pub const CFG_ZAPRET_GAME_FILTER: &str = "zapret/gameFilter";
+pub const CFG_ZAPRET_CUSTOM_HOSTLIST: &str = "zapret/customHostlist";
+pub const CFG_ZAPRET_EXCLUDE_HOSTLIST: &str = "zapret/excludeHostlist";
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Registers global Zapret configuration options.
+pub fn register_options(config: &Config) -> pm_config::Result<()> {
+    config.register(
+        ConfigOption::new(
+            "Enable Zapret DPI Bypass",
+            CFG_ZAPRET_ENABLE,
+            "Enables Zapret v2 / Flowseal DPI circumvention module.",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(false),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(1))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Zapret Engine Flavor",
+            CFG_ZAPRET_FLAVOR,
+            "Selects Zapret v2 (Linux & Windows) or Flowseal zapret-discord-youtube (Windows only).",
+            pm_config::OPT_TYPE_STRING,
+            Value::String("zapret2".to_string()),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_possible_values(vec![
+            PossibleValue {
+                name: "Zapret v2 (bol-van/zapret2)".to_string(),
+                description: "Original Zapret v2 (nfqws2 on Linux, winws2 on Windows)".to_string(),
+                value: Value::String("zapret2".to_string()),
+            },
+            PossibleValue {
+                name: "Flowseal (Windows)".to_string(),
+                description: "Flowseal zapret-discord-youtube presets (Windows only)".to_string(),
+                value: Value::String("flowseal".to_string()),
+            },
+        ])
+        .with_annotation(pm_config::DISPLAY_HINT_ANNOTATION, json!(pm_config::DISPLAY_HINT_ONE_OF))
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(2))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Auto-Start Zapret",
+            CFG_ZAPRET_AUTO_START,
+            "Automatically start Zapret when Portmaster Core boots.",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(false),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(3))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Auto-Update Zapret",
+            CFG_ZAPRET_AUTO_UPDATE,
+            "Automatically check and install SHA-256 verified Zapret updates every 6 hours.",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(true),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(4))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Active Zapret Profile",
+            CFG_ZAPRET_ACTIVE_PROFILE,
+            "ID of the active global Zapret DPI bypass strategy.",
+            pm_config::OPT_TYPE_STRING,
+            Value::String("zapret2-youtube-discord-multisplit".to_string()),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(5))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Zapret Game Filter",
+            CFG_ZAPRET_GAME_FILTER,
+            "Extend TCP/UDP bypass ports to 1024-65535 for game servers (Flowseal / Zapret2).",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(false),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(6))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Zapret Custom Hostlist",
+            CFG_ZAPRET_CUSTOM_HOSTLIST,
+            "Additional domains included in Zapret DPI bypass.",
+            pm_config::OPT_TYPE_STRING_ARRAY,
+            Value::Array(Vec::new()),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_EXPERT)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(7))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    config.register(
+        ConfigOption::new(
+            "Zapret Excluded Hostlist",
+            CFG_ZAPRET_EXCLUDE_HOSTLIST,
+            "Domains excluded from Zapret DPI bypass.",
+            pm_config::OPT_TYPE_STRING_ARRAY,
+            Value::Array(Vec::new()),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_EXPERT)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(8))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+    Ok(())
+}
+
+/// Main Zapret service integrated into `pm-core`.
+pub struct Zapret {
+    pub config: Arc<Config>,
+    pub store: ZapretStore,
+    pub manager: ZapretManager,
+    pub autotune: AutoTuneController,
+    pub data_dir: PathBuf,
+    pub bin_dir: PathBuf,
+    app_overrides: RwLock<Vec<AppZapretOverride>>,
+    app_slots: RwLock<HashMap<String, Option<u8>>>,
+    update_cache: Mutex<Option<(i64, Value)>>,
+}
+
+impl Zapret {
+    pub fn new(
+        config: &Arc<Config>,
+        databases: &Arc<Databases>,
+        data_dir: PathBuf,
+        bin_dir: PathBuf,
+        active_pids: Arc<RwLock<HashSet<u32>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config: Arc::clone(config),
+            store: ZapretStore::new(databases).expect("register zapret database"),
+            manager: ZapretManager::new(bin_dir.clone(), data_dir.clone(), active_pids),
+            autotune: AutoTuneController::default(),
+            data_dir,
+            bin_dir,
+            app_overrides: RwLock::new(Vec::new()),
+            app_slots: RwLock::new(HashMap::new()),
+            update_cache: Mutex::new(None),
+        })
+    }
+
+    pub fn register_api(self: &Arc<Self>, api: &pm_api::Api) -> pm_api::Result<()> {
+        api::register_api(self, api)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.config.get_as_bool(CFG_ZAPRET_ENABLE, false)()
+    }
+
+    pub fn auto_start_enabled(&self) -> bool {
+        self.config.get_as_bool(CFG_ZAPRET_AUTO_START, false)()
+    }
+
+    pub fn auto_update_enabled(&self) -> bool {
+        self.config.get_as_bool(CFG_ZAPRET_AUTO_UPDATE, true)()
+    }
+
+    pub fn game_filter_enabled(&self) -> bool {
+        self.config.get_as_bool(CFG_ZAPRET_GAME_FILTER, false)()
+    }
+
+    pub fn flavor(&self) -> ZapretFlavor {
+        let raw = self.config.get_as_string(CFG_ZAPRET_FLAVOR, "zapret2")();
+        let parsed = ZapretFlavor::parse(&raw);
+        if parsed == ZapretFlavor::Flowseal && !cfg!(windows) {
+            ZapretFlavor::Zapret2
+        } else {
+            parsed
+        }
+    }
+
+    pub fn active_profile_id(&self) -> String {
+        self.config
+            .get_as_string(CFG_ZAPRET_ACTIVE_PROFILE, "zapret2-youtube-discord-multisplit")()
+            .trim()
+            .to_string()
+    }
+
+    pub fn list_profiles(&self) -> Vec<ZapretProfile> {
+        let gf = self.game_filter_enabled();
+        let mut out = builtin_zapret2_profiles();
+        if gf {
+            for p in &mut out {
+                p.game_filter = true;
+                if !p.tcp_ports.contains("1024-65535") {
+                    p.tcp_ports = format!("{},1024-65535", p.tcp_ports);
+                }
+                if !p.udp_ports.contains("1024-65535") {
+                    p.udp_ports = format!("{},1024-65535", p.udp_ports);
+                }
+            }
+        }
+        let flowseal_dir = self.data_dir.join("zapret").join("flowseal");
+        out.extend(load_flowseal_profiles(&flowseal_dir, gf));
+        if let Ok(custom) = self.store.list_custom_profiles() {
+            for cp in custom {
+                if let Some(existing) = out.iter_mut().find(|p| p.id == cp.id) {
+                    *existing = cp;
+                } else {
+                    out.push(cp);
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_active_profile(&self, flavor: ZapretFlavor) -> ZapretProfile {
+        let all = self.list_profiles();
+        let wanted_id = self.active_profile_id();
+        if let Some(p) = all.iter().find(|p| p.id == wanted_id && p.flavor == flavor) {
+            return p.clone();
+        }
+        all.into_iter()
+            .find(|p| p.flavor == flavor)
+            .unwrap_or_else(|| builtin_zapret2_profiles().remove(0))
+    }
+
+    /// Computes slot assignments (`0..15`) from the global profile + per-app overrides.
+    fn compute_slot_plan(&self, flavor: ZapretFlavor) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>) {
+        let profiles = self.list_profiles();
+        let global_prof = self.resolve_active_profile(flavor);
+        let overrides = self
+            .app_overrides
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut specs: Vec<SlotSpec> = vec![SlotSpec {
+            slot: 0,
+            profile: global_prof.clone(),
+            apps_count: 0,
+        }];
+        let mut key_to_slot: HashMap<(String, String), u8> = HashMap::new();
+        key_to_slot.insert((global_prof.id.clone(), String::new()), 0);
+
+        let mut app_map: HashMap<String, Option<u8>> = HashMap::new();
+
+        for ov in overrides {
+            let mode = ov.mode.trim().to_ascii_lowercase();
+            if mode == "disabled" {
+                app_map.insert(ov.app_id, None);
+                continue;
+            }
+            let pid_str = ov.profile_id.trim();
+            let custom_str = ov.custom_args.trim();
+            if pid_str.is_empty() && custom_str.is_empty() {
+                app_map.insert(ov.app_id, Some(0));
+                specs[0].apps_count += 1;
+                continue;
+            }
+
+            let base_prof = if !pid_str.is_empty() {
+                profiles
+                    .iter()
+                    .find(|p| p.id == pid_str && p.flavor == flavor)
+                    .cloned()
+                    .unwrap_or_else(|| global_prof.clone())
+            } else {
+                global_prof.clone()
+            };
+
+            let key = (base_prof.id.clone(), custom_str.to_string());
+            if let Some(&existing_slot) = key_to_slot.get(&key) {
+                app_map.insert(ov.app_id, Some(existing_slot));
+                if let Some(s) = specs.get_mut(existing_slot as usize) {
+                    s.apps_count += 1;
+                }
+                continue;
+            }
+
+            if specs.len() < MAX_ZAPRET_SLOTS {
+                let slot = specs.len() as u8;
+                let mut prof = base_prof;
+                if !custom_str.is_empty() {
+                    let parsed_args = shlex::split(custom_str).unwrap_or_else(|| {
+                        custom_str.split_whitespace().map(str::to_string).collect()
+                    });
+                    if !parsed_args.is_empty() {
+                        prof.args = parsed_args;
+                        prof.name = format!("{} (Custom)", prof.name);
+                    }
+                }
+                key_to_slot.insert(key, slot);
+                specs.push(SlotSpec {
+                    slot,
+                    profile: prof,
+                    apps_count: 1,
+                });
+                app_map.insert(ov.app_id, Some(slot));
+            } else {
+                app_map.insert(ov.app_id, Some(0));
+                specs[0].apps_count += 1;
+            }
+        }
+
+        (specs, app_map)
+    }
+
+    /// Returns the Linux Zapret NFQUEUE slot for `app_id`, or `None` when disabled for this app.
+    pub fn slot_for_app(&self, app_id: &str) -> Option<u8> {
+        if !self.manager.is_running() {
+            return None;
+        }
+        let guard = self.app_slots.read().ok()?;
+        match guard.get(app_id) {
+            Some(opt) => *opt,
+            None => Some(0),
+        }
+    }
+
+    /// Updates per-app overrides and restarts Zapret if currently running and slots changed.
+    pub fn sync_app_overrides(&self, overrides: Vec<AppZapretOverride>) {
+        let changed = {
+            let mut guard = self.app_overrides.write().unwrap_or_else(|e| e.into_inner());
+            if *guard == overrides {
+                false
+            } else {
+                *guard = overrides;
+                true
+            }
+        };
+        if changed && self.manager.is_running() {
+            let _ = self.restart();
+        }
+    }
+
+    pub fn start_if_enabled(&self) {
+        if self.is_enabled() && self.auto_start_enabled() {
+            if let Err(err) = self.start() {
+                tracing::warn!(%err, "zapret: auto-start skipped");
+            }
+        }
+    }
+
+    pub fn start(&self) -> Result<()> {
+        let flavor = self.flavor();
+        let (specs, app_map) = self.compute_slot_plan(flavor);
+        if let Ok(mut guard) = self.app_slots.write() {
+            *guard = app_map;
+        }
+        let custom_hosts = self
+            .config
+            .get_as_string_array(CFG_ZAPRET_CUSTOM_HOSTLIST, &[])();
+        let exclude_hosts = self
+            .config
+            .get_as_string_array(CFG_ZAPRET_EXCLUDE_HOSTLIST, &[])();
+
+        let _ = self
+            .config
+            .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(true));
+        self.manager
+            .start_slots(flavor, &specs, &custom_hosts, &exclude_hosts)
+    }
+
+    pub fn stop(&self) {
+        self.manager.stop();
+        let _ = self
+            .config
+            .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(false));
+    }
+
+    pub fn restart(&self) -> Result<()> {
+        let flavor = self.flavor();
+        let (specs, app_map) = self.compute_slot_plan(flavor);
+        if let Ok(mut guard) = self.app_slots.write() {
+            *guard = app_map;
+        }
+        let custom_hosts = self
+            .config
+            .get_as_string_array(CFG_ZAPRET_CUSTOM_HOSTLIST, &[])();
+        let exclude_hosts = self
+            .config
+            .get_as_string_array(CFG_ZAPRET_EXCLUDE_HOSTLIST, &[])();
+        self.manager
+            .start_slots(flavor, &specs, &custom_hosts, &exclude_hosts)
+    }
+
+    pub fn select_profile(
+        &self,
+        id: &str,
+        flavor_opt: Option<ZapretFlavor>,
+        apply: bool,
+    ) -> Result<()> {
+        let all = self.list_profiles();
+        let found = all
+            .into_iter()
+            .find(|p| p.id == id && flavor_opt.is_none_or(|f| f == p.flavor))
+            .ok_or_else(|| Error::ProfileNotFound(id.to_string()))?;
+
+        self.config
+            .set_config_option(CFG_ZAPRET_FLAVOR, Value::String(found.flavor.as_str().to_string()))
+            .map_err(|e| Error::Config(e.to_string()))?;
+        self.config
+            .set_config_option(CFG_ZAPRET_ACTIVE_PROFILE, Value::String(found.id))
+            .map_err(|e| Error::Config(e.to_string()))?;
+
+        if apply {
+            self.start()?;
+        } else if self.manager.is_running() {
+            self.restart()?;
+        }
+        Ok(())
+    }
+
+    pub fn save_custom_profile(&self, profile: ZapretProfile) -> Result<ZapretProfile> {
+        if profile.name.trim().is_empty() {
+            return Err(Error::InvalidRequest("profile name cannot be empty".into()));
+        }
+        if profile.args.is_empty() {
+            return Err(Error::InvalidRequest("profile args cannot be empty".into()));
+        }
+        let saved = self.store.upsert_profile(profile)?;
+        if self.manager.is_running() {
+            let _ = self.restart();
+        }
+        Ok(saved)
+    }
+
+    pub fn delete_custom_profile(&self, id: &str) -> Result<()> {
+        self.store.delete_profile(id)?;
+        if self.manager.is_running() {
+            let _ = self.restart();
+        }
+        Ok(())
+    }
+
+    pub fn download_and_install(&self, flavor: ZapretFlavor) -> Result<String> {
+        let was_running = self.manager.is_running() && self.flavor() == flavor;
+        if was_running {
+            self.manager.stop();
+        }
+        let tag = match flavor {
+            ZapretFlavor::Zapret2 => download_zapret2(&self.bin_dir, &self.data_dir)?,
+            ZapretFlavor::Flowseal => download_flowseal(&self.bin_dir, &self.data_dir)?,
+        };
+        if let Ok(mut cache) = self.update_cache.lock() {
+            *cache = None;
+        }
+        if was_running {
+            let _ = self.start();
+        }
+        Ok(tag)
+    }
+
+    pub fn check_updates(&self, force: bool) -> Value {
+        if !force {
+            if let Ok(cache) = self.update_cache.lock() {
+                if let Some((ts, val)) = cache.as_ref() {
+                    if now_unix().saturating_sub(*ts) < 600 {
+                        return val.clone();
+                    }
+                }
+            }
+        }
+        let val = compute_zapret_updates(&self.bin_dir, &self.data_dir);
+        if let Ok(mut cache) = self.update_cache.lock() {
+            *cache = Some((now_unix(), val.clone()));
+        }
+        val
+    }
+
+    /// Automatically checks and installs updates every 6 hours when `zapret/autoUpdate` is enabled.
+    pub fn maybe_auto_update(&self) {
+        if !self.auto_update_enabled() {
+            return;
+        }
+        let stamp_path = self.data_dir.join("zapret/.auto_update_checked_at");
+        let last = std::fs::read_to_string(&stamp_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        if now_unix().saturating_sub(last) < 6 * 3600 {
+            return;
+        }
+        let _ = std::fs::create_dir_all(self.data_dir.join("zapret"));
+        let _ = std::fs::write(&stamp_path, now_unix().to_string().as_bytes());
+
+        let updates = self.check_updates(true);
+        if updates
+            .pointer("/zapret2/updateAvailable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Err(err) = self.download_and_install(ZapretFlavor::Zapret2) {
+                tracing::warn!(%err, "zapret: zapret2 auto-update failed");
+            }
+        }
+        if cfg!(windows)
+            && updates
+                .pointer("/flowseal/updateAvailable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            if let Err(err) = self.download_and_install(ZapretFlavor::Flowseal) {
+                tracing::warn!(%err, "zapret: flowseal auto-update failed");
+            }
+        }
+    }
+
+    pub fn status(&self) -> ZapretStatus {
+        let _ = self.manager.poll_health();
+        let flavor = self.flavor();
+        let active = self.resolve_active_profile(flavor);
+        ZapretStatus {
+            enabled: self.is_enabled(),
+            running: self.manager.is_running(),
+            flavor: flavor.as_str().to_string(),
+            active_profile_id: active.id,
+            active_profile_name: active.name,
+            zapret2_installed: zapret2_binary_path(&self.bin_dir).is_some(),
+            zapret2_version: installed_tag(&self.data_dir, ZapretFlavor::Zapret2),
+            flowseal_installed: flowseal_binary_path(&self.bin_dir).is_some(),
+            flowseal_version: installed_tag(&self.data_dir, ZapretFlavor::Flowseal),
+            supports_flowseal: cfg!(windows),
+            per_app_isolation: if cfg!(target_os = "linux") {
+                "nfqueue".to_string()
+            } else {
+                "profile-rules".to_string()
+            },
+            pids: self.manager.pids(),
+            active_slots: self.manager.active_slots(),
+            error: self.manager.last_error(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_per_app_slots_and_disables() {
+        let temp = std::env::temp_dir().join(format!("pm-zapret-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+        let cfg_path = data_dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        cfg.start(&cfg_path).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        z.sync_app_overrides(vec![
+            AppZapretOverride {
+                app_id: "local/discord".into(),
+                mode: "enabled".into(),
+                profile_id: "zapret2-discord-only".into(),
+                custom_args: String::new(),
+            },
+            AppZapretOverride {
+                app_id: "local/bank".into(),
+                mode: "disabled".into(),
+                profile_id: String::new(),
+                custom_args: String::new(),
+            },
+        ]);
+
+        let (specs, map) = z.compute_slot_plan(ZapretFlavor::Zapret2);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].slot, 0);
+        assert_eq!(specs[1].slot, 1);
+        assert_eq!(specs[1].profile.id, "zapret2-discord-only");
+        assert_eq!(map.get("local/discord"), Some(&Some(1)));
+        assert_eq!(map.get("local/bank"), Some(&None));
+
+        let api = pm_api::Api::new("127.0.0.1:0");
+        z.register_api(&api).unwrap();
+        assert!(api.endpoint("zapret/status").is_some());
+        assert!(api.endpoint("zapret/autotune/start").is_some());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+}

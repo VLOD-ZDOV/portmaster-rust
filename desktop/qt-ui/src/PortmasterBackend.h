@@ -208,6 +208,13 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QString xrayGeodataSource READ xrayGeodataSource NOTIFY settingsChanged)
     Q_PROPERTY(QString xrayGeoipUrl READ xrayGeoipUrl NOTIFY settingsChanged)
     Q_PROPERTY(QString xrayGeositeUrl READ xrayGeositeUrl NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap zapretStatus READ zapretStatus NOTIFY zapretChanged)
+    Q_PROPERTY(QVariantList zapretProfiles READ zapretProfiles NOTIFY zapretChanged)
+    Q_PROPERTY(QVariantMap zapretUpdates READ zapretUpdates NOTIFY zapretUpdatesChanged)
+    Q_PROPERTY(QVariantMap zapretAutotune READ zapretAutotune NOTIFY zapretAutotuneChanged)
+    Q_PROPERTY(bool zapretAutoUpdate READ zapretAutoUpdate NOTIFY settingsChanged)
+    Q_PROPERTY(bool zapretAutoStart READ zapretAutoStart NOTIFY settingsChanged)
+    Q_PROPERTY(bool zapretGameFilter READ zapretGameFilter NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList dnsTestResults READ dnsTestResults NOTIFY dnsTestChanged)
     Q_PROPERTY(bool dnsTestRunning READ dnsTestRunning NOTIFY dnsTestChanged)
     Q_PROPERTY(QVariantList worldPolygons READ worldPolygons NOTIFY worldMapReady)
@@ -314,6 +321,13 @@ public:
     QString xrayGeodataSource() const;
     QString xrayGeoipUrl() const;
     QString xrayGeositeUrl() const;
+    QVariantMap zapretStatus() const { return m_zapretStatusMap; }
+    QVariantList zapretProfiles() const { return m_zapretProfilesList; }
+    QVariantMap zapretUpdates() const { return m_zapretUpdatesMap; }
+    QVariantMap zapretAutotune() const { return m_zapretAutotuneMap; }
+    bool zapretAutoUpdate() const;
+    bool zapretAutoStart() const;
+    bool zapretGameFilter() const;
     QVariantList dnsTestResults() const { return m_dnsTestResults; }
     bool dnsTestRunning() const { return m_dnsTestRunning; }
     Q_INVOKABLE void testDnsServers(const QString& domain);
@@ -364,6 +378,9 @@ public:
     Q_INVOKABLE void setAppVpnMode(const QString& scopedKey, const QString& mode); // default, vpn, direct
     Q_INVOKABLE void setAppXrayNode(const QString& scopedKey, const QString& nodeId);
     Q_INVOKABLE void setAppSplitMode(const QString& scopedKey, const QString& mode); // default, on, off
+    Q_INVOKABLE void setAppZapretMode(const QString& scopedKey, const QString& mode); // default, enabled, disabled
+    Q_INVOKABLE void setAppZapretProfile(const QString& scopedKey, const QString& profileId);
+    Q_INVOKABLE void setAppZapretCustomArgs(const QString& scopedKey, const QString& customArgs);
     Q_INVOKABLE void setAppBlockLan(const QString& scopedKey, bool blocked);
     Q_INVOKABLE void setAppSetting(const QString& scopedKey, const QString& cfgKey, const QVariant& val);
     Q_INVOKABLE void resetAppSetting(const QString& scopedKey, const QString& cfgKey);
@@ -407,6 +424,18 @@ public:
     Q_INVOKABLE void saveNodeEdit(const QString& nodeId, const QVariantMap& fields);
     Q_INVOKABLE void deleteNode(const QString& nodeId);
     Q_INVOKABLE void addGlobalRule(const QString& rule);
+
+    Q_INVOKABLE void startZapret();
+    Q_INVOKABLE void stopZapret();
+    Q_INVOKABLE void restartZapret();
+    Q_INVOKABLE void downloadZapret(const QString& flavor);
+    Q_INVOKABLE void refreshZapretUpdates();
+    Q_INVOKABLE void selectZapretProfile(const QString& id, const QString& flavor = QString(), bool apply = true);
+    Q_INVOKABLE void saveZapretProfile(const QVariantMap& fields);
+    Q_INVOKABLE void deleteZapretProfile(const QString& id);
+    Q_INVOKABLE void startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply);
+    Q_INVOKABLE void stopZapretAutotune();
+    Q_INVOKABLE void pollZapretAutotune();
 
     Q_INVOKABLE void updateSetting(const QString& key, const QVariant& val);
     Q_INVOKABLE void resetSetting(const QString& key);
@@ -454,6 +483,9 @@ signals:
     void xrayPingModeChanged();
     void nodeSpeedChanged();
     void speedTestChanged();
+    void zapretChanged();
+    void zapretUpdatesChanged();
+    void zapretAutotuneChanged();
     void worldMapReady();
     void uiReportChanged();
     void geodataHintsChanged();
@@ -473,6 +505,7 @@ private:
     void startSubscriptions();
     void fetchWorldMap();
     void fetchXrayUpdates(bool force);
+    void fetchZapretUpdates(bool force);
     void loadHistoryFromDb(bool forceReload = false);
     void fetchHistoryPage(int gen, const QString& db, int page, int targetLimit, QVector<ConnRecord> acc);
     void mergeDbConnections(const QVector<ConnRecord>& rows);
@@ -542,6 +575,7 @@ private:
     QTimer* m_settingsTimer = nullptr;
     QTimer* m_connsTimer = nullptr;
     QTimer* m_chartTickTimer = nullptr;
+    QTimer* m_zapretTuneTimer = nullptr;
     bool m_withTray = true;
     bool m_ru = true;
     int m_settingsExpertise = 1;
@@ -571,6 +605,8 @@ private:
     QByteArray m_lastXrayStatusBytes;
     QByteArray m_lastXrayNodesBytes;
     QByteArray m_lastXraySubsBytes;
+    QByteArray m_lastZapretStatusBytes;
+    QByteArray m_lastZapretProfilesBytes;
     QByteArray m_lastUiReportBytes;
     QByteArray m_lastAdminLockBytes;
 
@@ -616,6 +652,10 @@ private:
     QVariantList m_xrayNodesList;
     QVariantList m_xraySubsList;
     QVariantMap m_xrayUpdatesMap;
+    QVariantMap m_zapretStatusMap;
+    QVariantList m_zapretProfilesList;
+    QVariantMap m_zapretUpdatesMap;
+    QVariantMap m_zapretAutotuneMap;
     QVariantMap m_nodeSpeedTests;
     QString m_xrayPingMode = QStringLiteral("tcp");
     QVariantMap m_speedTestMap;

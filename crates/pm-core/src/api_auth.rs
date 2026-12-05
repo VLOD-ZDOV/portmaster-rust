@@ -30,7 +30,41 @@ const AUTH_TRIES: usize = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Parent levels that are checked in addition to the requesting process.
+#[cfg(windows)]
+const CHECK_LEVELS: usize = 3;
+#[cfg(not(windows))]
 const CHECK_LEVELS: usize = 2;
+
+#[cfg(windows)]
+fn is_path_within_root(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    };
+    let p = norm(path);
+    let r = norm(root);
+    p == r || p.starts_with(&format!(r"{r}\"))
+}
+
+#[cfg(not(windows))]
+fn is_path_within_root(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+#[cfg(windows)]
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+#[cfg(not(windows))]
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    a == b
+}
 
 fn denied_unauthorized(checked: &[String], root: &str) -> String {
     format!(
@@ -134,9 +168,9 @@ impl ApiAuthenticator {
             if let Ok(real_path) = std::fs::canonicalize(&proc.path) {
                 let allowed = self.allowed_clients.iter().any(|c| {
                     std::fs::canonicalize(c)
-                        .map(|allowed| allowed == real_path)
+                        .map(|allowed| paths_equal_platform(&allowed, &real_path))
                         .unwrap_or(false)
-                }) || real_path.starts_with(real_root);
+                }) || is_path_within_root(&real_path, real_root);
                 if allowed {
                     return Ok(AuthProcess {
                         pid: original_pid,

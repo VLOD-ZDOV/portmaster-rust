@@ -22,9 +22,47 @@ pub enum Mark {
     RerouteNs = 1799,
     RerouteSpn = 1717,
     RerouteSplitTun = 1719,
+    Zapret0 = 17200,
+    Zapret1 = 17201,
+    Zapret2 = 17202,
+    Zapret3 = 17203,
+    Zapret4 = 17204,
+    Zapret5 = 17205,
+    Zapret6 = 17206,
+    Zapret7 = 17207,
+    Zapret8 = 17208,
+    Zapret9 = 17209,
+    Zapret10 = 17210,
+    Zapret11 = 17211,
+    Zapret12 = 17212,
+    Zapret13 = 17213,
+    Zapret14 = 17214,
+    Zapret15 = 17215,
 }
 
 impl Mark {
+    /// Maps a Zapret slot (`0..=15`) to its `17200..=17215` packet mark.
+    pub fn from_zapret_slot(slot: u8) -> Mark {
+        match slot {
+            0 => Mark::Zapret0,
+            1 => Mark::Zapret1,
+            2 => Mark::Zapret2,
+            3 => Mark::Zapret3,
+            4 => Mark::Zapret4,
+            5 => Mark::Zapret5,
+            6 => Mark::Zapret6,
+            7 => Mark::Zapret7,
+            8 => Mark::Zapret8,
+            9 => Mark::Zapret9,
+            10 => Mark::Zapret10,
+            11 => Mark::Zapret11,
+            12 => Mark::Zapret12,
+            13 => Mark::Zapret13,
+            14 => Mark::Zapret14,
+            _ => Mark::Zapret15,
+        }
+    }
+
     /// Go `markToString`.
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +76,22 @@ impl Mark {
             Mark::RerouteNs => "RerouteNS",
             Mark::RerouteSpn => "RerouteSPN",
             Mark::RerouteSplitTun => "RerouteSplitTun",
+            Mark::Zapret0
+            | Mark::Zapret1
+            | Mark::Zapret2
+            | Mark::Zapret3
+            | Mark::Zapret4
+            | Mark::Zapret5
+            | Mark::Zapret6
+            | Mark::Zapret7
+            | Mark::Zapret8
+            | Mark::Zapret9
+            | Mark::Zapret10
+            | Mark::Zapret11
+            | Mark::Zapret12
+            | Mark::Zapret13
+            | Mark::Zapret14
+            | Mark::Zapret15 => "AcceptZapret",
         }
     }
 }
@@ -50,6 +104,7 @@ pub enum Verdict {
     Drop,
     PermanentAccept,
     PermanentAcceptFinal,
+    PermanentAcceptZapret(u8),
     PermanentBlock,
     PermanentDrop,
     RerouteToNameserver,
@@ -84,6 +139,8 @@ impl Verdict {
             Verdict::PermanentAccept => Mark::AcceptAlways,
             Verdict::PermanentAcceptFinal if outbound_loopback => Mark::Accept,
             Verdict::PermanentAcceptFinal => Mark::AcceptFinal,
+            Verdict::PermanentAcceptZapret(_) if outbound_loopback => Mark::Accept,
+            Verdict::PermanentAcceptZapret(slot) => Mark::from_zapret_slot(slot),
             Verdict::PermanentBlock if any_icmp => Mark::DropAlways,
             Verdict::PermanentBlock => Mark::BlockAlways,
             Verdict::PermanentDrop => Mark::DropAlways,

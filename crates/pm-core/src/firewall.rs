@@ -52,6 +52,13 @@ fn is_active_xray_pid(pid_slot: &AtomicU32, process: &Process) -> bool {
     pid != 0 && process.pid == pid as i32
 }
 
+fn is_active_zapret_pid(pids: &RwLock<std::collections::HashSet<u32>>, process: &Process) -> bool {
+    process.pid > 0
+        && pids
+            .read()
+            .is_ok_and(|set| set.contains(&(process.pid as u32)))
+}
+
 /// Returns the fixed profile ID for special processes, like Go
 /// `Process.getSpecialProfileID`. UI/notifier parent-walk detection is not
 /// available in the Rust process model, so only PID- and path-based specials
@@ -136,6 +143,7 @@ pub struct CoreProfiles {
     layered: RwLock<std::collections::HashMap<String, Arc<LayeredProfile>>>,
     process_cache: RwLock<Option<Arc<ProcessCache>>>,
     xray_pid: Arc<AtomicU32>,
+    zapret_pids: Arc<RwLock<std::collections::HashSet<u32>>>,
 }
 
 impl CoreProfiles {
@@ -145,6 +153,7 @@ impl CoreProfiles {
         global: Arc<GlobalProfileConfig>,
         store: ProfileStore,
         xray_pid: Arc<AtomicU32>,
+        zapret_pids: Arc<RwLock<std::collections::HashSet<u32>>>,
     ) -> Result<CoreProfiles, String> {
         if let Ok(migrated) = store.migrate_legacy_configs() {
             if migrated > 0 {
@@ -160,12 +169,44 @@ impl CoreProfiles {
             layered: RwLock::new(std::collections::HashMap::new()),
             process_cache: RwLock::new(None),
             xray_pid,
+            zapret_pids,
         })
     }
 
     /// Exposes the tracked active Xray child PID slot (for tests & firewall checks).
     pub fn xray_pid_slot(&self) -> &Arc<AtomicU32> {
         &self.xray_pid
+    }
+
+    /// Exposes the tracked active Zapret child PIDs set.
+    pub fn zapret_pids_slot(&self) -> &Arc<RwLock<std::collections::HashSet<u32>>> {
+        &self.zapret_pids
+    }
+
+    /// Collects all per-app Zapret overrides from active local profiles.
+    pub fn collect_zapret_overrides(&self) -> Vec<pm_zapret::AppZapretOverride> {
+        let profiles = self
+            .profiles
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        profiles
+            .iter()
+            .filter_map(|p| {
+                let lp = LayeredProfile::new(Arc::new(p.clone()), &self.config, &self.global);
+                let mode = lp.zapret_mode();
+                let profile_id = lp.zapret_profile_id();
+                let custom_args = lp.zapret_custom_args();
+                if mode.is_empty() && profile_id.is_empty() && custom_args.is_empty() {
+                    return None;
+                }
+                Some(pm_zapret::AppZapretOverride {
+                    app_id: p.id.clone(),
+                    mode,
+                    profile_id,
+                    custom_args,
+                })
+            })
+            .collect()
     }
 
     /// Collects all unique non-empty per-app `spn/xrayNodeId` overrides from active local profiles.
@@ -496,7 +537,9 @@ impl SplitTunnelProfiles for CoreProfiles {
     }
 
     fn use_split_tun(&self, process: &Process) -> bool {
-        if is_active_xray_pid(&self.xray_pid, process) {
+        if is_active_xray_pid(&self.xray_pid, process)
+            || is_active_zapret_pid(&self.zapret_pids, process)
+        {
             return false;
         }
 
@@ -560,6 +603,9 @@ pub struct CoreFirewallEnv {
     inspectors: Arc<InspectorRegistry>,
     /// Shared map of per-app Xray/WireGuard node ID -> local inbound port.
     xray_node_ports: Arc<RwLock<HashMap<String, u16>>>,
+    /// Zapret DPI bypass service for per-app slot routing.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    zapret: Arc<pm_zapret::Zapret>,
 }
 
 impl CoreFirewallEnv {
@@ -581,6 +627,7 @@ impl CoreFirewallEnv {
         verdict_enabled: Arc<AtomicBool>,
         prompt_env: Arc<CorePromptEnv>,
         xray_node_ports: Arc<RwLock<HashMap<String, u16>>>,
+        zapret: Arc<pm_zapret::Zapret>,
     ) -> CoreFirewallEnv {
         let api_endpoint = local_addr.ip().is_loopback().then(|| (local_addr.ip(), local_addr.port()));
 
@@ -609,6 +656,7 @@ impl CoreFirewallEnv {
             prompt_env,
             inspectors: Arc::new(InspectorRegistry::new()),
             xray_node_ports,
+            zapret,
         }
     }
 
@@ -741,7 +789,9 @@ impl FirewallEnv for CoreFirewallEnv {
         let Some(process) = process else {
             return;
         };
-        if is_active_xray_pid(self.profiles.xray_pid_slot(), process) {
+        if is_active_xray_pid(self.profiles.xray_pid_slot(), process)
+            || is_active_zapret_pid(self.profiles.zapret_pids_slot(), process)
+        {
             return;
         }
         let Some(layered) = self.profiles.layered_for(process) else {
@@ -796,6 +846,7 @@ impl FirewallEnv for CoreFirewallEnv {
 
     fn is_internal_tunnel_process(&self, process: &Process) -> bool {
         is_active_xray_pid(self.profiles.xray_pid_slot(), process)
+            || is_active_zapret_pid(self.profiles.zapret_pids_slot(), process)
     }
 }
 
@@ -865,7 +916,9 @@ impl PacketEnv for CoreFirewallEnv {
             );
             return;
         };
-        if is_active_xray_pid(self.profiles.xray_pid_slot(), process) {
+        if is_active_xray_pid(self.profiles.xray_pid_slot(), process)
+            || is_active_zapret_pid(self.profiles.zapret_pids_slot(), process)
+        {
             return;
         }
 
@@ -1017,6 +1070,42 @@ impl PacketEnv for CoreFirewallEnv {
 
     fn check_split_tunneling(&self, conn: &mut pm_network::Connection) {
         pm_firewall::check_split_tunneling(conn, self.split_tunnel.as_ref());
+    }
+
+    fn zapret_slot(&self, conn: &pm_network::Connection) -> Option<u8> {
+        #[cfg(target_os = "linux")]
+        {
+            if conn.inbound
+                || conn.tunneled
+                || conn.pid == self.own_pid
+                || (conn.ip_protocol != pm_network::protocol::TCP
+                    && conn.ip_protocol != pm_network::protocol::UDP)
+            {
+                return None;
+            }
+            if let Some(entity) = conn.entity.as_ref() {
+                if entity.ip_scope.is_lan() || entity.ip_scope.is_localhost() {
+                    return None;
+                }
+            }
+            let process = conn.process.as_ref()?;
+            if is_active_xray_pid(self.profiles.xray_pid_slot(), process)
+                || is_active_zapret_pid(self.profiles.zapret_pids_slot(), process)
+            {
+                return None;
+            }
+            let app_id = self
+                .profiles
+                .layered_for(process)
+                .map(|lp| lp.local_profile().id.clone())
+                .unwrap_or_default();
+            self.zapret.slot_for_app(&app_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = conn;
+            None
+        }
     }
 
     fn request_split_tunneling(&self, conn: &mut pm_network::Connection) -> Result<(), String> {
@@ -1215,6 +1304,8 @@ pub struct FirewallDeps<'a> {
     pub packet_metrics_file: Option<std::path::PathBuf>,
     /// Shared map of per-app Xray/WireGuard node ID -> local inbound port.
     pub xray_node_ports: Arc<RwLock<HashMap<String, u16>>>,
+    /// Zapret DPI bypass service.
+    pub zapret: Arc<pm_zapret::Zapret>,
 }
 
 /// Everything the live firewall needs at runtime.
@@ -1270,6 +1361,7 @@ impl Firewall {
             notifications,
             packet_metrics_file,
             xray_node_ports,
+            zapret,
         } = deps;
 
         let custom_lists = ServiceCustomLists::new(custom_lists);
@@ -1293,6 +1385,7 @@ impl Firewall {
             verdict_enabled,
             prompt_env,
             xray_node_ports,
+            zapret,
         ));
 
         let process_cache =
@@ -2161,7 +2254,9 @@ impl pm_firewall::packet::QueuedPacket for WinPacket {
 
         let kext_verdict = match verdict {
             pm_interception::Verdict::Accept => pm_winkext::KextVerdict::Accept,
-            pm_interception::Verdict::PermanentAccept | pm_interception::Verdict::PermanentAcceptFinal => {
+            pm_interception::Verdict::PermanentAccept
+            | pm_interception::Verdict::PermanentAcceptFinal
+            | pm_interception::Verdict::PermanentAcceptZapret(_) => {
                 pm_winkext::KextVerdict::PermanentAccept
             }
             pm_interception::Verdict::Block => pm_winkext::KextVerdict::Block,

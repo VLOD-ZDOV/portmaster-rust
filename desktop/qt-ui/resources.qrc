@@ -8,6 +8,7 @@
         <file alias="AppDetailView.qml">qml/AppDetailView.qml</file>
         <file alias="MonitorView.qml">qml/MonitorView.qml</file>
         <file alias="XrayView.qml">qml/XrayView.qml</file>
+        <file alias="ZapretView.qml">qml/ZapretView.qml</file>
         <file alias="SettingsView.qml">qml/SettingsView.qml</file>
         <file alias="SettingCard.qml">qml/SettingCard.qml</file>
         <file alias="FlagBadge.qml">qml/FlagBadge.qml</file>

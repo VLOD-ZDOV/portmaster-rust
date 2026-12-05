@@ -1733,7 +1733,16 @@ impl AppState {
                         }
                         state.notify_local("Xray", "xray-rust binary downloaded/updated.", "info");
                     }
-                    _ => state.notify_local("Xray", "Failed to download xray-rust binary.", "error"),
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_default();
+                        let trimmed = msg.trim();
+                        if trimmed.is_empty() {
+                            state.notify_local("Xray", "Failed to download xray-rust binary.", "error");
+                        } else {
+                            state.notify_local("Xray", &format!("Failed to download xray-rust: {trimmed}"), "error");
+                        }
+                    }
+                    Err(err) => state.notify_local("Xray", &format!("Failed to download xray-rust: {err}"), "error"),
                 }
             }
             set_busy.set(false);

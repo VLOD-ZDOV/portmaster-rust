@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.50";
+pub const PORTMASTER_VERSION: &str = "2.2.51";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -109,6 +109,8 @@ pub struct Service {
     pub metrics: Arc<pm_metrics::Metrics>,
     /// Xray subscriptions, node discovery and child process lifecycle.
     pub xray: Arc<pm_xray::Xray>,
+    /// Zapret v2 / Flowseal DPI bypass service.
+    pub zapret: Arc<pm_zapret::Zapret>,
     /// Windows OS integration (ETW); a no-op off Windows.
     pub os_integration: Mutex<crate::win_integration::OsIntegration>,
     /// Subscribed in `new` so changes before `run` are not missed.
@@ -356,6 +358,7 @@ impl Service {
             },
         )?;
         pm_xray::register_options(&config)?;
+        pm_zapret::register_options(&config)?;
         pm_profile::options::register_options(&config)?;
         pm_firewall::register_options(&config)?;
         pm_splittun::register_options(&config)?;
@@ -596,11 +599,20 @@ impl Service {
             .map_err(|error| anyhow::anyhow!("register sync api: {error}"))?;
         sync.start();
         let xray_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let zapret_pids = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
+        let zapret = pm_zapret::Zapret::new(
+            &config,
+            &databases,
+            data_dir.clone(),
+            options.bin_dir.clone(),
+            Arc::clone(&zapret_pids),
+        );
         let profiles = Arc::new(crate::firewall::CoreProfiles::new(
             Arc::clone(&config),
             Arc::clone(&profile_config),
             profile_store,
             Arc::clone(&xray_pid),
+            Arc::clone(&zapret_pids),
         )
         .map_err(|error| anyhow::anyhow!("load local profiles: {error}"))?);
 
@@ -715,6 +727,7 @@ impl Service {
                 notifications: Arc::clone(&notifications),
                 packet_metrics_file: options.packet_metrics_file.clone(),
                 xray_node_ports: Arc::clone(&xray_node_ports),
+                zapret: Arc::clone(&zapret),
             },
         )?);
 
@@ -854,6 +867,12 @@ impl Service {
         xray.start();
         let _ = xray_for_updates.set(Arc::clone(&xray));
         crate::account_api::register_spn_and_user_profile(&runtime, &databases, Arc::clone(&xray));
+
+        zapret
+            .register_api(&api)
+            .map_err(|error| anyhow::anyhow!("register zapret api: {error}"))?;
+        zapret.sync_app_overrides(firewall.profiles.collect_zapret_overrides());
+        zapret.start_if_enabled();
 
         // Watch for external changes to `spn/enable` / `xray/*` (e.g. from UI, CLI, or tray)
         let xray_watcher = Arc::clone(&xray);
@@ -1070,6 +1089,7 @@ impl Service {
             sync,
             metrics,
             xray,
+            zapret,
             os_integration: Mutex::new(crate::win_integration::initialize(&options.bin_dir)),
             profile_changes: Mutex::new(Some(profile_changes)),
             local_addr,
@@ -1363,6 +1383,7 @@ impl Service {
             let lists = Arc::clone(&self.filter_lists);
             let geoip = Arc::clone(&self.geoip);
             let xray_geo = Arc::clone(&self.xray);
+            let zapret_upd = Arc::clone(&self.zapret);
             tokio::spawn(async move {
                 let start = tokio::time::Instant::now() + Duration::from_secs(15);
                 let mut interval = tokio::time::interval_at(
@@ -1379,6 +1400,7 @@ impl Service {
                     let lists = Arc::clone(&lists);
                     let geoip = Arc::clone(&geoip);
                     let xray_geo = Arc::clone(&xray_geo);
+                    let zapret_upd = Arc::clone(&zapret_upd);
                     let result = tokio::task::spawn_blocking(move || {
                         let res = module.handle_resources_updated(|| {
                             updater
@@ -1388,6 +1410,7 @@ impl Service {
                         });
                         xray_geo.maybe_update_geodata_if_due();
                         xray_geo.maybe_auto_update();
+                        zapret_upd.maybe_auto_update();
                         res
                     })
                     .await;
@@ -1561,6 +1584,7 @@ impl Service {
         // and re-evaluate connections.
         let firewall_db_watch = Arc::clone(&self.firewall);
         let xray_db_watch = Arc::clone(&self.xray);
+        let zapret_db_watch = Arc::clone(&self.zapret);
         let stop_token_profiles = self.stop_token.clone();
         let profile_sub_res = databases
             .internal_interface()
@@ -1585,8 +1609,11 @@ impl Service {
                             tracing::warn!(%error, %id, "profile: failed to refresh profiles after DB write");
                         } else {
                             let app_node_ids = firewall_db_watch.profiles.collect_xray_node_ids();
+                            let zapret_overrides = firewall_db_watch.profiles.collect_zapret_overrides();
                             let xray_sync = Arc::clone(&xray_db_watch);
+                            let zapret_sync = Arc::clone(&zapret_db_watch);
                             match tokio::task::spawn_blocking(move || {
+                                zapret_sync.sync_app_overrides(zapret_overrides);
                                 xray_sync.set_app_node_ids(app_node_ids)
                             })
                             .await
@@ -1724,6 +1751,7 @@ impl Service {
         self.split_proxies.stop();
         self.compat.stop();
         self.xray.stop();
+        self.zapret.stop();
         self.stop_dns_monitor();
         self.dns.shutdown().await;
         if let Some(archives) = self.api.ui_archives() {
@@ -1746,6 +1774,7 @@ impl Service {
         self.split_proxies.stop();
         self.compat.stop();
         self.xray.stop();
+        self.zapret.stop();
         self.stop_dns_monitor();
         self.dns.stop();
         if let Some(archives) = self.api.ui_archives() {

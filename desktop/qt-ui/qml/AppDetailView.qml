@@ -507,6 +507,168 @@ Item {
             }
         }
 
+        // Per-App Zapret DPI Control Strip
+        Rectangle {
+            Layout.fillWidth: true
+            height: 44
+            radius: 6
+            color: "#1b1b1d"
+            border.color: (app.zapretMode || "default") !== "default" || (app.zapretProfileId || "") !== "" || (app.zapretCustomArgs || "") !== "" ? "#264e36" : "#26262a"
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 16; anchors.rightMargin: 16
+                spacing: 12
+
+                Label {
+                    text: "Zapret DPI:"
+                    color: "#9e9ea6"; font.pixelSize: 11; font.bold: true
+                }
+
+                // 3-way Auto / Enabled / Disabled
+                Row {
+                    spacing: 4
+                    Repeater {
+                        model: [
+                            { id: "default",  label: pm.isRu ? "Авто" : "Auto",    bg: "#2d3038", fg: "#cacaca" },
+                            { id: "enabled",  label: pm.isRu ? "Вкл" : "On",       bg: "#153d26", fg: "#1de966" },
+                            { id: "disabled", label: pm.isRu ? "Выкл" : "Off",     bg: "#4a1b1b", fg: "#ef5350" }
+                        ]
+                        delegate: Rectangle {
+                            property string curMode: app.zapretMode || "default"
+                            height: 24; radius: 4
+                            implicitWidth: zmLbl.implicitWidth + 14
+                            color: curMode === modelData.id ? modelData.bg : "#26262a"
+                            border.color: curMode === modelData.id ? modelData.fg : "#34343a"
+                            Label {
+                                id: zmLbl; anchors.centerIn: parent
+                                text: modelData.label
+                                color: curMode === modelData.id ? "#ffffff" : "#9e9ea6"
+                                font.pixelSize: 11; font.bold: curMode === modelData.id
+                            }
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                onClicked: if (app.key) pm.setAppZapretMode(app.key, modelData.id)
+                            }
+                        }
+                    }
+                }
+
+                // Per-App Strategy Picker
+                Rectangle {
+                    id: appZapretPickerBtn
+                    height: 24; width: 220; radius: 4
+                    color: (app.zapretProfileId || "") !== "" ? "#132920" : "#26262a"
+                    border.color: (app.zapretProfileId || "") !== "" ? "#1de966" : "#34343a"
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 6
+                        Label {
+                            Layout.fillWidth: true
+                            text: (app.zapretProfileName && app.zapretProfileName !== "")
+                                  ? app.zapretProfileName
+                                  : (pm.isRu ? "Стратегия: Глобальная" : "Strategy: Global")
+                            color: (app.zapretProfileId || "") !== "" ? "#ffffff" : "#9e9ea6"
+                            font.pixelSize: 11; font.bold: (app.zapretProfileId || "") !== ""
+                            elide: Text.ElideRight
+                        }
+                        Label { text: "▾"; color: "#8e8e98"; font.pixelSize: 10 }
+                    }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: appZapretPopup.visible ? appZapretPopup.close() : appZapretPopup.open()
+                    }
+                    Popup {
+                        id: appZapretPopup
+                        y: parent.height + 4
+                        width: 280
+                        height: Math.min(280, appZapretPopupCol.implicitHeight + 12)
+                        padding: 6
+                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                        background: Rectangle { color: "#1d1e22"; radius: 6; border.color: "#383842" }
+
+                        ColumnLayout {
+                            id: appZapretPopupCol
+                            anchors.fill: parent
+                            spacing: 4
+                            Rectangle {
+                                Layout.fillWidth: true; height: 28; radius: 4
+                                color: (app.zapretProfileId || "") === "" ? "#263246" : "transparent"
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.left: parent.left; anchors.leftMargin: 8
+                                    text: pm.isRu ? "Глобальная стратегия (по умолчанию)" : "Global strategy (default)"
+                                    color: "#ffffff"; font.pixelSize: 11; font.bold: (app.zapretProfileId || "") === ""
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (app.key) pm.setAppZapretProfile(app.key, "")
+                                        appZapretPopup.close()
+                                    }
+                                }
+                            }
+                            ListView {
+                                Layout.fillWidth: true
+                                implicitHeight: Math.min(220, contentHeight)
+                                clip: true
+                                spacing: 2
+                                model: pm.zapretProfiles
+                                ScrollBar.vertical: PmScrollBar {}
+                                delegate: Rectangle {
+                                    width: ListView.view.width; height: 28; radius: 4
+                                    color: (app.zapretProfileId || "") === modelData.id ? "#153d26" : "transparent"
+                                    RowLayout {
+                                        anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 6
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: modelData.name || modelData.id || ""
+                                            color: "#ffffff"; font.pixelSize: 11
+                                            elide: Text.ElideRight
+                                        }
+                                        Label {
+                                            text: (modelData.flavor || "zapret2")
+                                            color: "#8ab8f8"; font.pixelSize: 9
+                                        }
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (app.key) pm.setAppZapretProfile(app.key, modelData.id)
+                                            appZapretPopup.close()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Compact Custom Args input
+                TextField {
+                    id: appZapretArgsField
+                    Layout.fillWidth: true
+                    implicitHeight: 26
+                    placeholderText: pm.isRu ? "Свои аргументы nfqws2/winws2 для приложения..." : "Custom nfqws2/winws2 args for this app..."
+                    text: app.zapretCustomArgs || ""
+                    color: "#e8e8ee"; placeholderTextColor: "#6e6e78"
+                    font.pixelSize: 11; font.family: "monospace"
+                    background: Rectangle { color: "#141418"; radius: 4; border.color: "#2e2e36" }
+                    onAccepted: if (app.key) pm.setAppZapretCustomArgs(app.key, text)
+                }
+
+                Rectangle {
+                    height: 24; radius: 4
+                    width: saveZA.implicitWidth + 14
+                    color: "#1c2d3f"; border.color: "#4e97fa"
+                    Label { id: saveZA; anchors.centerIn: parent; text: pm.isRu ? "Прим." : "Save"; color: "#ffffff"; font.pixelSize: 10 }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: if (app.key) pm.setAppZapretCustomArgs(app.key, appZapretArgsField.text)
+                    }
+                }
+            }
+        }
+
         // 4 Stat Boxes Row
         RowLayout {
             Layout.fillWidth: true

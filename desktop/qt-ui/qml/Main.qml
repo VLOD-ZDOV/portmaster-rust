@@ -173,7 +173,8 @@ ApplicationWindow {
                         if (win.currentPage === "apps") return 2
                         if (win.currentPage === "appDetail") return 3
                         if (win.currentPage === "xray") return 4
-                        return 5
+                        if (win.currentPage === "zapret") return 5
+                        return 6
                     }
 
                     DashboardView {
@@ -262,6 +263,13 @@ ApplicationWindow {
                             win.rbAppKey = ""
                             win.rbSettingKey = ""
                             ruleBuilderModal.openFor("xray")
+                        }
+                    }
+
+                    ZapretView {
+                        onOpenApp: function(key) {
+                            pm.selectApp(key)
+                            win.currentPage = "appDetail"
                         }
                     }
 

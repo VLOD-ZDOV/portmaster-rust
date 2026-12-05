@@ -390,6 +390,42 @@ impl LayeredProfile {
         self.first_layer(|layer| layer.perspective.get_bool(CFG_OPTION_SPLIT_TUN_USE_KEY))
     }
 
+    /// Returns the per-app `zapret/mode` override (`""` | `"enabled"` | `"disabled"`).
+    pub fn zapret_mode(&self) -> String {
+        self.first_layer(|layer| {
+            layer
+                .perspective
+                .get_string(crate::options::CFG_OPTION_ZAPRET_MODE_KEY)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default()
+    }
+
+    /// Returns the per-app `zapret/profileId` override, or an empty string when using global.
+    pub fn zapret_profile_id(&self) -> String {
+        self.first_layer(|layer| {
+            layer
+                .perspective
+                .get_string(crate::options::CFG_OPTION_ZAPRET_PROFILE_ID_KEY)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default()
+    }
+
+    /// Returns the per-app `zapret/customArgs` override, or an empty string.
+    pub fn zapret_custom_args(&self) -> String {
+        self.first_layer(|layer| {
+            layer
+                .perspective
+                .get_string(crate::options::CFG_OPTION_ZAPRET_CUSTOM_ARGS_KEY)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default()
+    }
+
     /// Matches the entity against the VPN (Xray) usage policies (`spn/usagePolicy`).
     pub fn match_spn_usage_policy(&self, entity: &mut Entity) -> (EpResult, Option<Reason>) {
         self.match_layers(

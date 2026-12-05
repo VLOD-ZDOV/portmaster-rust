@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(portmaster-qt VERSION 2.2.50 LANGUAGES CXX)
+project(portmaster-qt VERSION 2.2.51 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,15 +42,27 @@ endforeach()
 string(APPEND FLAGS_QRC_CONTENT "    </qresource>\n</RCC>\n")
 file(WRITE "${FLAGS_QRC}" "${FLAGS_QRC_CONTENT}")
 
-add_executable(portmaster-qt
-    src/main.cpp
-    src/PortApiClient.h
-    src/PortApiClient.cpp
-    src/PortmasterBackend.h
-    src/PortmasterBackend.cpp
-    resources.qrc
-    "${FLAGS_QRC}"
-)
+if(WIN32)
+    add_executable(portmaster-qt WIN32
+        src/main.cpp
+        src/PortApiClient.h
+        src/PortApiClient.cpp
+        src/PortmasterBackend.h
+        src/PortmasterBackend.cpp
+        resources.qrc
+        "${FLAGS_QRC}"
+    )
+else()
+    add_executable(portmaster-qt
+        src/main.cpp
+        src/PortApiClient.h
+        src/PortApiClient.cpp
+        src/PortmasterBackend.h
+        src/PortmasterBackend.cpp
+        resources.qrc
+        "${FLAGS_QRC}"
+    )
+endif()
 
 if(UNIX AND NOT APPLE)
     target_compile_options(portmaster-qt PRIVATE

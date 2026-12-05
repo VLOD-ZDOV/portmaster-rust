@@ -54,6 +54,7 @@ pm-jess = { path = "../pm-jess" }
 pm-metrics = { path = "../pm-metrics" }
 pm-log = { path = "../pm-log" }
 pm-xray = { path = "../pm-xray" }
+pm-zapret = { path = "../pm-zapret" }
 pm-winplatform = { path = "../pm-winplatform" }
 nix = { version = "0.31.3", default-features = false, features = ["user"] }
 pm-firewall = { path = "../pm-firewall" }
@@ -64,6 +65,7 @@ pm-record = { path = "../pm-record" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

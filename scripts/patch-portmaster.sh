@@ -529,6 +529,7 @@ if [[ -s "${INSTALL_DIR}/xray-rust" ]]; then
   echo "[+] Preserved existing xray-rust in ${INSTALL_DIR}/xray-rust"
 else
   for candidate_xray in \
+    "${CURRENT_BACKUP}/xray-rust" \
     "${DATA_DIR}/xray/xray-rust" \
     "/opt/safing/portmaster/xray-rust" \
     "/opt/xray-rust/xray-rust" \

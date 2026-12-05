@@ -200,7 +200,9 @@ Rectangle {
                 onPaint: {
                     var ctx = getContext("2d")
                     ctx.clearRect(0, 0, width, height)
-                    ctx.strokeStyle = isActive && pageId === "xray" && pm.xrayStatus.connected ? "#4e97fa" : "#ffffff"
+                    ctx.strokeStyle = (isActive && pageId === "xray" && pm.xrayStatus.connected)
+                        ? "#4e97fa"
+                        : ((isActive && pageId === "zapret" && pm.zapretStatus.running) ? "#1de966" : "#ffffff")
                     ctx.fillStyle = "#ffffff"
                     ctx.lineWidth = 1.75
                     ctx.lineCap = "round"
@@ -222,6 +224,20 @@ Rectangle {
                         ctx.beginPath(); ctx.arc(9, 9, 6.8, 0, Math.PI * 2); ctx.stroke()
                         ctx.beginPath(); ctx.moveTo(2.2, 9); ctx.lineTo(15.8, 9); ctx.stroke()
                         ctx.beginPath(); ctx.ellipse(5.5, 2.2, 7, 13.6); ctx.stroke()
+                    } else if (iconKind === 4) {
+                        // Zapret DPI Shield / Bolt
+                        ctx.beginPath()
+                        ctx.moveTo(9, 2.2)
+                        ctx.lineTo(15, 4.8)
+                        ctx.lineTo(15, 9.4)
+                        ctx.quadraticCurveTo(15, 13.6, 9, 15.8)
+                        ctx.quadraticCurveTo(3, 13.6, 3, 9.4)
+                        ctx.lineTo(3, 4.8)
+                        ctx.closePath()
+                        ctx.stroke()
+                        ctx.beginPath()
+                        ctx.moveTo(9.8, 5.2); ctx.lineTo(6.8, 9.4); ctx.lineTo(9.4, 9.4); ctx.lineTo(8.2, 12.8); ctx.lineTo(11.4, 8.4); ctx.lineTo(8.8, 8.4)
+                        ctx.closePath(); ctx.stroke()
                     } else if (iconKind === 3) {
                         // Settings Gear
                         ctx.beginPath(); ctx.arc(9, 9, 2.6, 0, Math.PI * 2); ctx.stroke()
@@ -249,6 +265,7 @@ Rectangle {
         NavLinkBtn { pageId: "monitor"; tip: pm.t("nav.monitor", pm.lang); iconKind: 0 }
         NavLinkBtn { pageId: "apps"; tip: pm.t("nav.apps", pm.lang); iconKind: 1 }
         NavLinkBtn { pageId: "xray"; tip: pm.t("nav.xray", pm.lang); iconKind: 2 }
+        NavLinkBtn { pageId: "zapret"; tip: pm.t("nav.zapret", pm.lang); iconKind: 4 }
         NavLinkBtn { pageId: "settings"; tip: pm.t("nav.settings", pm.lang); iconKind: 3 }
 
         Item { Layout.fillHeight: true }

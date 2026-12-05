@@ -210,6 +210,7 @@ function Invoke-PortmasterPatch {
     $rustUiUrl = "$BaseUrl/rust-ui.zip"
     $pilotUrl = "$BaseUrl/pilot-web.zip"
     $appUrl = "$BaseUrl/portmaster-app-windows-amd64.exe"
+    $qtZipUrl = "$BaseUrl/portmaster-qt-windows-amd64.zip"
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
@@ -305,16 +306,19 @@ function Invoke-PortmasterPatch {
         $tempPilotZip = Join-Path $tempDir "pilot-web.zip"
         $hasPilot = Invoke-VerifiedDownload -Uri $pilotUrl -OutFile $tempPilotZip -Label "pilot-web.zip" -Required $false
 
-        # Capture full exe paths of running Portmaster tray UI processes before stopping them
+        $tempQtZip = Join-Path $tempDir "portmaster-qt-windows-amd64.zip"
+        $hasQtZip = Invoke-VerifiedDownload -Uri $qtZipUrl -OutFile $tempQtZip -Label "portmaster-qt-windows-amd64.zip" -Required $false
+
+        # Capture full exe paths of running Portmaster tray/Qt UI processes before stopping them
         $trayProcs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
-            ($_.ProcessName -ieq "portmaster" -or $_.ProcessName -ieq "portmaster-app" -or $_.ProcessName -ieq "portmaster_app")
+            ($_.ProcessName -ieq "portmaster" -or $_.ProcessName -ieq "portmaster-app" -or $_.ProcessName -ieq "portmaster_app" -or $_.ProcessName -ieq "portmaster-qt")
         }
         $capturedTrayPaths = @()
         $appWasRunning = $false
         foreach ($tp in $trayProcs) {
             $appWasRunning = $true
             try {
-                if ($tp.Path -and ($capturedTrayPaths -notcontains $tp.Path)) {
+                if ($tp.Path -and ($tp.ProcessName -ine "portmaster-qt") -and ($capturedTrayPaths -notcontains $tp.Path)) {
                     $capturedTrayPaths += $tp.Path
                 }
             } catch {}
@@ -447,6 +451,17 @@ function Invoke-PortmasterPatch {
                 Write-Host "[*] Extracted pilot UI bundle to: $pilotWebDest" -ForegroundColor Gray
             }
 
+            # 1c. Native Qt 6 UI bundle: <InstallDir>\qt\portmaster-qt.exe
+            if ($hasQtZip -and (Test-Path $tempQtZip)) {
+                $qtDest = Join-Path $InstallDir "qt"
+                if (Test-Path $qtDest) {
+                    Remove-Item -Path $qtDest -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                New-Item -ItemType Directory -Path $qtDest -Force | Out-Null
+                Expand-Archive -Path $tempQtZip -DestinationPath $qtDest -Force
+                Write-Host "[+] Extracted Qt 6 Native UI bundle to: $qtDest" -ForegroundColor Green
+            }
+
             # Clean legacy UI bundles from mutable $DataDir so upgrades migrate cleanly.
             foreach ($legacyUi in @("portmaster.zip", "assets.zip", "rust-ui", "pilot-web")) {
                 $legacyPath = Join-Path $DataDir $legacyUi
@@ -567,6 +582,7 @@ function Invoke-PortmasterPatch {
             Write-Host "[+] Preserved existing xray-rust.exe in $installXray" -ForegroundColor Green
         } else {
             $xrayCandidates = @(
+                (Join-Path $currentBackup "xray-rust.exe"),
                 (Join-Path $DataDir "xray\xray-rust.exe"),
                 "C:\Program Files\Safing\Portmaster\xray-rust.exe"
             )
@@ -579,14 +595,20 @@ function Invoke-PortmasterPatch {
             }
         }
 
-        # Register or reconfigure Windows Service with explicit trusted paths.
+        # Register or reconfigure Windows Service with explicit trusted paths (preserve quotes around paths with spaces).
         $svcBinaryPath = "`"$InstallDir\portmaster-core.exe`" --data-dir=`"$DataDir`" --bin-dir=`"$InstallDir`" --log-dir=`"$logsDir`""
         if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
             Write-Host "[*] Service $ServiceName not found, creating Windows Service..." -ForegroundColor Gray
             New-Service -Name $ServiceName -BinaryPathName $svcBinaryPath -DisplayName "Portmaster Core" -StartupType Automatic
             $serviceRunning = $true
         } else {
-            & sc.exe config $ServiceName binPath= $svcBinaryPath | Out-Null
+            $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+            if (Test-Path $svcRegPath) {
+                Set-ItemProperty -Path $svcRegPath -Name "ImagePath" -Value $svcBinaryPath
+            } else {
+                $escapedBinPath = $svcBinaryPath.Replace('"', '\"')
+                & sc.exe config $ServiceName binPath= $escapedBinPath | Out-Null
+            }
         }
 
         # Register autostart shortcut in Registry for standalone installs
@@ -678,6 +700,9 @@ function Invoke-PortmasterPatch {
         Write-Host "     Service: $ServiceName (Running)" -ForegroundColor Green
         Write-Host "     Core: $binName ($InstallDir\portmaster-core.exe)" -ForegroundColor Green
         Write-Host "     Tray: $InstallDir\portmaster.exe (SHA256: $trayHash)" -ForegroundColor Green
+        if (Test-Path (Join-Path $InstallDir "qt\portmaster-qt.exe")) {
+            Write-Host "     QtUI: $InstallDir\qt\portmaster-qt.exe" -ForegroundColor Green
+        }
         Write-Host "     UI:   $InstallDir\portmaster.zip" -ForegroundColor Green
         Write-Host "     Backup saved in: $currentBackup" -ForegroundColor Green
         Write-Host "==========================================================" -ForegroundColor Green

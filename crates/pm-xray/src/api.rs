@@ -460,7 +460,10 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
         .with_write(PERMIT_ADMIN)
         .with_write_method("POST")
         .with_struct(move |_| {
-            let path = download.download_and_install_binary().map_err(crate::Error::api)?;
+            let path = download.download_and_install_binary().map_err(|err| {
+                tracing::warn!(%err, "xray: download-binary failed");
+                err.api()
+            })?;
             serde_json::to_value(json!({
                 "success": true,
                 "path": path,

@@ -726,6 +726,8 @@ impl HandlerCore {
                     // Own outbound connections are finalized so that third
                     // party OUTPUT rules cannot override the decision.
                     PktVerdict::PermanentAcceptFinal
+                } else if let Some(slot) = self.env.zapret_slot(conn) {
+                    PktVerdict::PermanentAcceptZapret(slot)
                 } else {
                     PktVerdict::PermanentAccept
                 }

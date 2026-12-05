@@ -43,6 +43,9 @@ pub const CFG_OPTION_EXIT_HUB_POLICY_KEY: &str = "spn/exitHubPolicy";
 pub const CFG_OPTION_SPLIT_TUN_USE_KEY: &str = "splittun/use";
 pub const CFG_OPTION_SPLIT_TUN_INTERFACE_KEY: &str = "splittun/networkInterface";
 pub const CFG_OPTION_SPLIT_TUN_PROXY_KEY: &str = "splittun/proxy";
+pub const CFG_OPTION_ZAPRET_MODE_KEY: &str = "zapret/mode";
+pub const CFG_OPTION_ZAPRET_PROFILE_ID_KEY: &str = "zapret/profileId";
+pub const CFG_OPTION_ZAPRET_CUSTOM_ARGS_KEY: &str = "zapret/customArgs";
 
 /// Default routing profile ID.
 pub const DEFAULT_ROUTING_PROFILE_ID: &str = "double-hop";
@@ -515,6 +518,44 @@ pub fn register_options(config: &Config) -> Result<(), pm_config::Error> {
         ),
         &rules_help,
         spn_verdicts,
+    ))?;
+
+    config.register(
+        base(
+            "Zapret DPI Mode",
+            CFG_OPTION_ZAPRET_MODE_KEY,
+            "Per-app Zapret DPI bypass behavior (inherit global, force enabled, or disable).",
+            OPT_TYPE_STRING,
+            json!(""),
+            220,
+            "General",
+        )
+        .with_annotation(DISPLAY_HINT_ANNOTATION, json!(DISPLAY_HINT_ONE_OF))
+        .with_possible_values(vec![
+            pv("Inherit Global", "", "Follow global Zapret setting"),
+            pv("Enabled", "enabled", "Apply Zapret DPI bypass to this application"),
+            pv("Disabled", "disabled", "Do not apply Zapret DPI bypass to this application"),
+        ]),
+    )?;
+
+    config.register(base(
+        "Zapret Strategy Profile",
+        CFG_OPTION_ZAPRET_PROFILE_ID_KEY,
+        "Specific Zapret strategy profile ID used for this application (empty uses global strategy).",
+        OPT_TYPE_STRING,
+        json!(""),
+        221,
+        "General",
+    ))?;
+
+    config.register(base(
+        "Zapret Custom Arguments",
+        CFG_OPTION_ZAPRET_CUSTOM_ARGS_KEY,
+        "Optional custom nfqws2/winws2 arguments overriding the selected strategy for this application.",
+        OPT_TYPE_STRING,
+        json!(""),
+        222,
+        "General",
     ))?;
 
     Ok(())

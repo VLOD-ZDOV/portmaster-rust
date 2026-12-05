@@ -1,0 +1,260 @@
+//! HTTP REST API endpoints for Zapret v2 and Flowseal management.
+
+use std::sync::Arc;
+
+use pm_api::{Api, Endpoint, PERMIT_ADMIN, PERMIT_USER};
+use serde_json::{json, Value};
+
+use crate::model::{ZapretFlavor, ZapretProfile};
+use crate::Zapret;
+
+/// Registers `/api/v1/zapret/*` endpoints on `api`.
+pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
+    let st = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new("zapret/status", "Zapret Status", "Returns current Zapret DPI bypass status.")
+            .with_read(PERMIT_USER)
+            .with_struct(move |_| serde_json::to_value(st.status()).map_err(pm_api::ApiError::Json)),
+    )?;
+
+    let start = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new("zapret/start", "Start Zapret", "Starts Zapret DPI bypass.")
+            .with_write(PERMIT_ADMIN)
+            .with_write_method("POST")
+            .with_struct(move |_| {
+                start.start().map_err(crate::Error::api)?;
+                serde_json::to_value(start.status()).map_err(pm_api::ApiError::Json)
+            }),
+    )?;
+
+    let stop = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new("zapret/stop", "Stop Zapret", "Stops Zapret DPI bypass.")
+            .with_write(PERMIT_ADMIN)
+            .with_write_method("POST")
+            .with_struct(move |_| {
+                stop.stop();
+                serde_json::to_value(stop.status()).map_err(pm_api::ApiError::Json)
+            }),
+    )?;
+
+    let restart = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new("zapret/restart", "Restart Zapret", "Restarts Zapret DPI bypass.")
+            .with_write(PERMIT_ADMIN)
+            .with_write_method("POST")
+            .with_struct(move |_| {
+                restart.restart().map_err(crate::Error::api)?;
+                serde_json::to_value(restart.status()).map_err(pm_api::ApiError::Json)
+            }),
+    )?;
+
+    let dl = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/download",
+            "Download Zapret",
+            "Downloads/updates Zapret v2 (bol-van/zapret2) or Flowseal (Windows).",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            let body: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                req.body_json()?
+            };
+            let flavor_raw = body
+                .get("flavor")
+                .and_then(Value::as_str)
+                .unwrap_or("zapret2");
+            let flavor = ZapretFlavor::parse(flavor_raw);
+            let tag = dl.download_and_install(flavor).map_err(|e| {
+                tracing::warn!(%e, flavor = flavor.as_str(), "zapret: download failed");
+                e.api()
+            })?;
+            serde_json::to_value(json!({
+                "success": true,
+                "flavor": flavor.as_str(),
+                "tag": tag,
+            }))
+            .map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let upd = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/updates",
+            "Check Zapret Updates",
+            "Checks GitHub releases for Zapret v2 and Flowseal updates.",
+        )
+        .with_read(PERMIT_USER)
+        .with_struct(move |req| {
+            let force = req.query.get("force").is_some_and(|v| v == "1" || v == "true");
+            Ok(upd.check_updates(force))
+        }),
+    )?;
+
+    let profs = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/profiles",
+            "Zapret Profiles",
+            "Lists built-in, Flowseal-imported, and custom Zapret strategy profiles.",
+        )
+        .with_read(PERMIT_USER)
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            if req.method.eq_ignore_ascii_case("POST") {
+                let mut profile: ZapretProfile = req.body_json()?;
+                if profile.id.trim().is_empty() {
+                    profile.id = format!("custom-{}", crate::now_unix());
+                }
+                let saved = profs.save_custom_profile(profile).map_err(crate::Error::api)?;
+                return serde_json::to_value(saved).map_err(pm_api::ApiError::Json);
+            }
+            serde_json::to_value(profs.list_profiles()).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let prof_item = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/profiles/{id}",
+            "Zapret Profile",
+            "Updates or deletes a custom Zapret strategy profile.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("PUT")
+        .with_write_method("DELETE")
+        .with_struct(move |req| {
+            let id = req.param("id").unwrap_or_default().to_string();
+            if req.method.eq_ignore_ascii_case("DELETE") {
+                prof_item.delete_custom_profile(&id).map_err(crate::Error::api)?;
+                return Ok(json!({ "deleted": id }));
+            }
+            let mut profile: ZapretProfile = req.body_json()?;
+            profile.id = id;
+            let saved = prof_item
+                .save_custom_profile(profile)
+                .map_err(crate::Error::api)?;
+            serde_json::to_value(saved).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let sel = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/select-profile",
+            "Select Zapret Profile",
+            "Selects the active Zapret strategy profile and optionally starts/restarts it.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            let body: Value = req.body_json()?;
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if id.is_empty() {
+                return Err(pm_api::ApiError::WithStatus {
+                    status: 400,
+                    message: "missing profile id".into(),
+                });
+            }
+            let flavor = body
+                .get("flavor")
+                .and_then(Value::as_str)
+                .map(ZapretFlavor::parse);
+            let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(true);
+            sel.select_profile(id, flavor, apply)
+                .map_err(crate::Error::api)?;
+            serde_json::to_value(sel.status()).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let tune_start = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/autotune/start",
+            "Start Zapret Auto-Tune",
+            "Benchmarks candidate strategies against YouTube and Discord.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            let body: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                req.body_json()?
+            };
+            let flavor = body
+                .get("flavor")
+                .and_then(Value::as_str)
+                .map(ZapretFlavor::parse)
+                .unwrap_or_else(|| tune_start.flavor());
+            let youtube = body.get("youtube").and_then(Value::as_bool).unwrap_or(true);
+            let discord = body.get("discord").and_then(Value::as_bool).unwrap_or(true);
+            let auto_apply = body.get("autoApply").and_then(Value::as_bool).unwrap_or(true);
+            let status = crate::autotune::start_autotune(
+                Arc::clone(&tune_start),
+                flavor,
+                youtube,
+                discord,
+                auto_apply,
+            )
+            .map_err(crate::Error::api)?;
+            serde_json::to_value(status).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let tune_st = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/autotune/status",
+            "Zapret Auto-Tune Status",
+            "Returns progress and ranked results of strategy auto-tuning.",
+        )
+        .with_read(PERMIT_USER)
+        .with_struct(move |_| {
+            let st = tune_st
+                .autotune
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            serde_json::to_value(st).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let tune_stop = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/autotune/stop",
+            "Stop Zapret Auto-Tune",
+            "Cancels running strategy auto-tuning.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |_| {
+            tune_stop
+                .autotune
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            let st = tune_stop
+                .autotune
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            serde_json::to_value(st).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    Ok(())
+}
