@@ -20,6 +20,10 @@
 
 #include "PortmasterBackend.h"
 
+#ifndef Q_OS_WIN
+#include <unistd.h>
+#endif
+
 int main(int argc, char* argv[]) {
     bool background = false;
     bool noTray = false;
@@ -68,17 +72,16 @@ int main(int argc, char* argv[]) {
     const QString ipcName = QStringLiteral("portmaster-qt-ui-ipc");
 #else
     QString rtDir = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
-    if (rtDir.isEmpty()) rtDir = QDir::tempPath();
-    const QString ipcName = rtDir + QStringLiteral("/portmaster-qt-ui.sock");
+    const QString ipcName = rtDir.isEmpty()
+        ? QStringLiteral("%1/portmaster-qt-ui-%2.sock").arg(QDir::tempPath()).arg(static_cast<qulonglong>(geteuid()))
+        : (rtDir + QStringLiteral("/portmaster-qt-ui.sock"));
 #endif
     if (!isolatedMode) {
         QLocalSocket probe;
         probe.connectToServer(ipcName);
         if (probe.waitForConnected(250)) {
-            if (!background) {
-                probe.write("show\n");
-                probe.waitForBytesWritten(250);
-            }
+            probe.write(background ? "background\n" : "show\n");
+            probe.waitForBytesWritten(250);
             return 0;
         }
     }
@@ -96,9 +99,12 @@ int main(int argc, char* argv[]) {
     if (!isolatedMode) {
         QObject::connect(&ipcServer, &QLocalServer::newConnection, &backend, [&ipcServer, &backend]() {
             while (auto* conn = ipcServer.nextPendingConnection()) {
-                conn->readAll();
+                conn->waitForReadyRead(150);
+                const QByteArray msg = conn->readAll().trimmed().toLower();
                 conn->deleteLater();
-                emit backend.showWindowRequested();
+                if (msg == "show") {
+                    emit backend.showWindowRequested();
+                }
             }
         });
     }

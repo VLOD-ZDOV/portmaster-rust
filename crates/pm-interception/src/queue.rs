@@ -206,10 +206,19 @@ async fn run(
                 }
             }
             guard = fd.readable_mut() => {
+                const MAX_RECV_BATCH: usize = 64;
                 let mut guard = guard?;
+                let mut batch = 0usize;
                 loop {
+                    if batch >= MAX_RECV_BATCH {
+                        // Yield back to select! so shutdown, verdict, and timer branches cannot starve under load.
+                        break;
+                    }
                     let msg = match guard.get_inner_mut().recv() {
-                        Ok(msg) => msg,
+                        Ok(msg) => {
+                            batch += 1;
+                            msg
+                        }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             guard.clear_ready();
                             break;

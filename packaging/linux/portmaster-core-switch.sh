@@ -10,7 +10,7 @@ PILOT_WEB=${PILOT_WEB:-${SCRIPT_DIR}/../../pilot/leptos/web}
 
 BIN_DIR=/usr/lib/portmaster
 DATA_DIR=/var/lib/portmaster
-PILOT_DEST_DIR=${DATA_DIR}/pilot-web
+PILOT_DEST_DIR=${BIN_DIR}/pilot-web
 UNIT=portmaster.service
 DROPIN_DIR=/etc/systemd/system/${UNIT}.d
 DROPIN=${DROPIN_DIR}/50-rust-core.conf
@@ -67,7 +67,7 @@ newest_backup() {
 # API port can be overridden by core/listenAddress in config.json.
 api_port() {
 	local port
-	port=$(python3 -c 'import json,os,sys;d=json.load(open(os.argv[1]));addr=d.get("core",{}).get("listenAddress") if isinstance(d.get("core"),dict) else None;addr=addr or d.get("core/listenAddress","127.0.0.1:817");print(str(addr).rsplit(":",1)[-1])' "${DATA_DIR}/config.json" 2>/dev/null) || port=""
+	port=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));addr=d.get("core",{}).get("listenAddress") if isinstance(d.get("core"),dict) else None;addr=addr or d.get("core/listenAddress","127.0.0.1:817");print(str(addr).rsplit(":",1)[-1])' "${DATA_DIR}/config.json" 2>/dev/null) || port=""
 	printf '%s' "${port:-817}"
 }
 
@@ -82,8 +82,18 @@ restart() {
 }
 
 wait_ready() {
-	local i url="http://127.0.0.1:$(api_port)/api/v1/ready"
+	local i url="http://127.0.0.1:$(api_port)/api/v1/ready" sock=""
 	for i in $(seq 1 10); do
+		for candidate in /run/portmaster/api.sock /var/lib/portmaster/api.sock; do
+			if [[ -S "${candidate}" ]]; then
+				sock=${candidate}
+				break
+			fi
+		done
+		if [[ -n "${sock}" ]] && curl --unix-socket "${sock}" -fsS --max-time 2 "http://localhost/api/v1/ready" >/dev/null 2>&1; then
+			echo "ready: $(curl --unix-socket "${sock}" -fsS --max-time 2 "http://localhost/api/v1/ready")"
+			return 0
+		fi
 		if curl -fsS --max-time 2 "${url}" >/dev/null 2>&1; then
 			echo "ready: $(curl -fsS --max-time 2 "${url}")"
 			return 0
@@ -96,11 +106,11 @@ wait_ready() {
 
 rollback() {
 	echo "Rolling back to the Go core..." >&2
+	systemctl stop "${UNIT}" 2>/dev/null || true
 	rm -f "${DROPIN}"
 	rmdir --ignore-fail-on-non-empty "${DROPIN_DIR}" || true
-	restart || echo "WARNING: could not restart ${UNIT}; start it manually" >&2
 	if [[ -z ${BACKUP_PATH} ]]; then
-		BACKUP_PATH=$(latest_backup)
+		BACKUP_PATH=$(newest_backup)
 	fi
 	if [[ -n ${BACKUP_PATH} ]]; then
 		# The Rust core may already have rewritten these files; restore the
@@ -114,6 +124,7 @@ rollback() {
 		fi
 		echo "restored config.json and databases/core from ${BACKUP_PATH}" >&2
 	fi
+	restart || echo "WARNING: could not restart ${UNIT}; start it manually" >&2
 }
 
 cmd=${1:-}

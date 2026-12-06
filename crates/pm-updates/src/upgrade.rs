@@ -141,12 +141,15 @@ impl Upgrader {
 
         if let Some(ref ts) = trust_store {
             let index_path = Path::new(&self.config.download_directory).join(&self.config.index_file);
-            if index_path.exists() {
-                let content = std::fs::read(&index_path)
-                    .map_err(|error| UpgradeError::MoveIndexFile(index_path.display().to_string(), error.to_string()))?;
-                pm_jess::verify_json_signature(&content, ts)
-                    .map_err(|error| UpgradeError::Verify(format!("index signature verification failed: {error}")))?;
+            if !index_path.exists() {
+                return Err(UpgradeError::Verify(
+                    "downloaded index file missing for signature verification".to_string(),
+                ));
             }
+            let content = std::fs::read(&index_path)
+                .map_err(|error| UpgradeError::MoveIndexFile(index_path.display().to_string(), error.to_string()))?;
+            pm_jess::verify_json_signature(&content, ts)
+                .map_err(|error| UpgradeError::Verify(format!("index signature verification failed: {error}")))?;
         } else if (self.config.auto_download || self.config.auto_apply || !self.config.index_urls.is_empty())
             && self.config.name != "test"
         {
@@ -189,7 +192,8 @@ impl Upgrader {
                     }
 
                     let destination = purge.join(&name);
-                    self.move_file(&source, &destination, "", PUBLIC_READ_PERMISSION)
+                    let mode = read_file_mode(&source, PUBLIC_READ_PERMISSION);
+                    self.move_file(&source, &destination, "", mode)
                         .map_err(|error| UpgradeError::MoveCurrentFile(name.clone(), error))?;
                 }
             }
@@ -248,8 +252,9 @@ impl Upgrader {
             let name = entry.file_name();
             let purged_file = purge.join(&name);
             let active_file = Path::new(&self.config.directory).join(&name);
+            let mode = read_file_mode(&purged_file, PUBLIC_READ_PERMISSION);
             if let Err(error) =
-                self.move_file(&purged_file, &active_file, "", PUBLIC_READ_PERMISSION)
+                self.move_file(&purged_file, &active_file, "", mode)
             {
                 // Recover as many files as possible.
                 tracing::warn!(
@@ -379,6 +384,22 @@ fn ensure_directory(dir: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     set_file_mode(dir, mode);
     Ok(())
+}
+
+/// Reads the existing Unix mode bits of `path`, falling back to `default_mode`.
+fn read_file_mode(path: &Path, default_mode: u32) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(default_mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        default_mode
+    }
 }
 
 /// Sets the file permissions on Unix.

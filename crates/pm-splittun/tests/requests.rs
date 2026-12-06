@@ -278,3 +278,21 @@ fn missing_local_ip_is_an_error() {
         .expect_err("no local ip");
     assert_eq!(error, "connection has no local IP");
 }
+
+#[test]
+fn tcp_and_udp_same_local_port_do_not_collide() {
+    let queue = RequestQueue::new();
+    let env = FakeEnv::default();
+    let mut tcp_conn = connection(4, 40020);
+    tcp_conn.ip_protocol = pm_network::protocol::TCP;
+    let mut udp_conn = connection(4, 40020);
+    udp_conn.ip_protocol = pm_network::protocol::UDP;
+
+    queue.await_request(&tcp_conn, "eth0", "", &env).expect("tcp");
+    queue.await_request(&udp_conn, "eth0", "", &env).expect("udp");
+
+    assert_eq!(queue.len(), 2);
+    assert!(queue.consume_proto(pm_network::protocol::TCP, "192.168.1.5:40020").is_ok());
+    assert!(queue.consume_proto(pm_network::protocol::UDP, "192.168.1.5:40020").is_ok());
+    assert!(queue.is_empty());
+}

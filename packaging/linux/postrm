@@ -11,19 +11,22 @@ fi
 #
 # Remove selinux permissions for portmaster-core if we have semanage available.
 #
-if command -V semanage >/dev/null 2>&1; then
+if command -v semanage >/dev/null 2>&1; then
     echo "[ ] Removing SELinux permissions"
     semanage fcontext --delete $(realpath /usr/lib)'/portmaster/portmaster-core' || :
     restorecon -R /usr/lib/portmaster/portmaster-core 2>/dev/null >&2 || :
 fi
 
 echo "[ ] Stopping and disabling service"
-systemctl stop portmaster.service
-systemctl disable portmaster.service
+systemctl stop portmaster.service 2>/dev/null || true
+systemctl disable portmaster.service 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
 
 echo "[ ] Removing files"
-# Remove binaries folder
+# Remove binaries folder and symlinks
 rm -fr /usr/lib/portmaster
+[ -L /usr/bin/portmaster ] && rm -f /usr/bin/portmaster
+[ -L /usr/bin/portmaster-qt ] && rm -f /usr/bin/portmaster-qt
 # Remove data folder only on purge (DEB: purge); preserve user config/data on standard remove
 if [ "$1" = "purge" ]; then
     echo "[ ] Purging user data and configuration in /var/lib/portmaster"

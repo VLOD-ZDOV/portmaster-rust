@@ -79,5 +79,9 @@ fi
 echo "[ ] Enabling service"
 systemctl daemon-reload
 systemctl enable portmaster.service
+if [ -d /run/systemd/system ]; then
+    echo "[ ] Starting service"
+    systemctl start portmaster.service || true
+fi
 
-echo "[ ] Done. Please reboot your system"
+echo "[ ] Done."

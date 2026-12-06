@@ -398,6 +398,7 @@ export class Netquery {
           'profile',
           'verdict',
         ],
+        pageSize: 2000,
         query: query,
       },
 
@@ -412,6 +413,7 @@ export class Netquery {
         groupBy: [
           'profile',
         ],
+        pageSize: 2000,
         query: query,
       },
 
@@ -425,6 +427,7 @@ export class Netquery {
           'profile',
           'exit_node',
         ],
+        pageSize: 2000,
         query: {
           ...query,
           exit_node: {
@@ -504,6 +507,9 @@ export class Netquery {
         return Array.from(statsMap.values())
       }),
       mergeMap(stats => {
+        if (stats.length === 0) {
+          return of([]);
+        }
         return forkJoin(stats.map(p => {
           if (profileCache.has(p.ID)) {
             return of(profileCache.get(p.ID)!);

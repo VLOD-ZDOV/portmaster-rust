@@ -174,14 +174,17 @@ impl ProcessCache {
             _ => {}
         }
 
-        let info = self.reader.read(pid)?;
-        let key = process_key(pid, info.created_at);
-        if let Some(process) = self.get_from_storage(&key) {
-            return Ok(process);
+        if let Ok(created_at) = self.reader.read_created_at(pid) {
+            let key = process_key(pid, created_at);
+            if let Some(process) = self.get_from_storage(&key) {
+                return Ok(process);
+            }
         }
 
         // Loads are serialized, like Go's single-flight group per process key.
         let _guard = self.load_lock.lock().unwrap_or_else(|error| error.into_inner());
+        let info = self.reader.read(pid)?;
+        let key = process_key(pid, info.created_at);
         if let Some(process) = self.get_from_storage(&key) {
             return Ok(process);
         }

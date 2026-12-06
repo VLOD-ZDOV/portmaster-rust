@@ -15,11 +15,11 @@ use std::time::Duration;
 use pm_config::Config;
 use pm_firewall::inspection::InspectorRegistry;
 use pm_firewall::packet::{
-    BandwidthSink, ConntrackControl, ExternalVerdict, LayeredProfileLookup, PacketEnv,
-    PacketHandler, QueuedPacket, SystemConntrack,
+    BandwidthMethod, BandwidthSink, BandwidthUpdate, ConntrackControl, ExternalVerdict,
+    LayeredProfileLookup, PacketEnv, PacketHandler, QueuedPacket, SystemConntrack,
 };
 #[cfg(target_os = "linux")]
-use pm_firewall::packet::{BandwidthMethod, BandwidthUpdate, NfqPacket};
+use pm_firewall::packet::NfqPacket;
 use pm_firewall::{
     create_prompt, endpoint_rule, CustomLists, FirewallEnv, LocalNetwork, MulticastRequest,
     PromptEnv, PromptProfile, ServiceCustomLists, SplitTunnelEnv, CANCEL_PROMPT,
@@ -730,7 +730,7 @@ impl CoreFirewallEnv {
         if is_http {
             (format!("http://127.0.0.1:{port}"), false)
         } else {
-            (format!("socks5://127.0.0.1:{port}"), true)
+            (format!("socks5h://127.0.0.1:{port}"), true)
         }
     }
 }
@@ -889,11 +889,16 @@ impl PacketEnv for CoreFirewallEnv {
         // `filter/blockInternet` or `filter/defaultAction` reach the internet
         // through Xray when explicitly set to VPN mode (filter lists still block).
         let app_internet_blocked = conn.verdict == pm_network::Verdict::Block
+            && conn.prompt.is_none()
             && matches!(
                 conn.reason.option_key.as_str(),
                 "filter/blockInternet" | "filter/defaultAction"
             );
         let blocked_via_vpn_allowed = app_internet_blocked && self.blocked_apps_via_vpn();
+        let is_global = conn
+            .entity
+            .as_ref()
+            .is_some_and(|entity| entity.ip_scope.is_global());
 
         if is_localhost
             || conn.inbound
@@ -905,7 +910,28 @@ impl PacketEnv for CoreFirewallEnv {
             return;
         }
 
+        // Fail closed when `check_connection_scope` deferred `filter/blockInternet`
+        // for VPN override, if tunneling is currently unavailable or inapplicable.
+        let fail_closed_if_blocked = |conn: &mut pm_network::Connection, layered: Option<&LayeredProfile>| {
+            if is_global
+                && conn.verdict == pm_network::Verdict::Accept
+                && conn.reason.option_key != pm_profile::options::CFG_OPTION_ENDPOINTS_KEY
+                && conn.reason.option_key != pm_firewall::NO_REASON_OPTION_KEY
+                && layered.is_some_and(|lp| lp.block_scope_internet())
+            {
+                conn.deny(
+                    "Internet access blocked",
+                    pm_profile::options::CFG_OPTION_BLOCK_SCOPE_INTERNET_KEY,
+                );
+            }
+        };
+
         if !self.config.get_as_bool("spn/enable", false)() {
+            let layered = conn
+                .process
+                .as_ref()
+                .and_then(|p| self.profiles.layered_for(p));
+            fail_closed_if_blocked(conn, layered.as_deref());
             return;
         }
 
@@ -936,6 +962,7 @@ impl PacketEnv for CoreFirewallEnv {
         conn.profile_revision_counter = layered.revision();
 
         if is_attached_lan && !self.node_ignores_lan(&layered.xray_node_id()) {
+            fail_closed_if_blocked(conn, Some(&layered));
             return;
         }
 
@@ -944,7 +971,10 @@ impl PacketEnv for CoreFirewallEnv {
         };
         match layered.should_tunnel_entity(entity) {
             Ok((true, _)) => {}
-            Ok((false, _)) => return,
+            Ok((false, _)) => {
+                fail_closed_if_blocked(conn, Some(&layered));
+                return;
+            }
             Err(_) => {
                 conn.save_when_finished = true;
                 conn.failed(
@@ -1888,13 +1918,31 @@ impl Firewall {
         }
 
         let handler = Arc::clone(&self.handler);
+        let network = Arc::clone(&self.network);
+        let netquery = Arc::clone(&self.netquery);
         let cancel_loop = cancel.clone();
         let kext_worker = Arc::clone(&kext);
         let metrics = Arc::clone(&self.metrics);
         let recorder = self.metrics_enabled.then(|| metrics.recorder());
 
         let loop_handle = tokio::task::spawn_blocking(move || {
-            windows_verdict_loop(kext_worker, handler, cancel_loop, recorder);
+            windows_verdict_loop(kext_worker, handler, network, netquery, cancel_loop, recorder);
+        });
+
+        let bw_poller = matches!(kext.backend(), Some(pm_winkext::Backend::V2)).then(|| {
+            let kext_bw = Arc::clone(&kext);
+            let cancel_bw = cancel.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(2));
+                loop {
+                    tokio::select! {
+                        () = cancel_bw.cancelled() => break,
+                        _ = interval.tick() => {
+                            let _ = kext_bw.send_bandwidth_stats_request();
+                        }
+                    }
+                }
+            })
         });
 
         let udp_cleaner = {
@@ -1920,6 +1968,9 @@ impl Firewall {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         tasks.push(loop_handle);
+        if let Some(bw_task) = bw_poller {
+            tasks.push(bw_task);
+        }
         tasks.push(udp_cleaner);
 
         Ok(())
@@ -2214,6 +2265,7 @@ struct WinPacket {
     raw: Vec<u8>,
     cached_icmp: pm_firewall::packet::IcmpType,
     id: u64,
+    info_only: bool,
     kext: Arc<pm_winkext::Kext>,
     verdict_set: AtomicBool,
     started: std::time::Instant,
@@ -2287,8 +2339,98 @@ impl pm_firewall::packet::QueuedPacket for WinPacket {
 #[cfg(windows)]
 impl Drop for WinPacket {
     fn drop(&mut self) {
-        if !self.verdict_set.load(Ordering::Acquire) {
+        if !self.info_only && !self.verdict_set.load(Ordering::Acquire) {
             let _ = self.set_verdict(pm_interception::Verdict::Block);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn end_windows_connection(
+    network: &Network,
+    netquery: &pm_netquery::Manager,
+    protocol: u8,
+    local_ip: IpAddr,
+    local_port: u16,
+    remote_ip: IpAddr,
+    remote_port: u16,
+) {
+    let conn_id = pm_network::create_connection_id(
+        protocol,
+        Some(local_ip),
+        local_port,
+        Some(remote_ip),
+        remote_port,
+        false,
+    );
+    if let Some(shared) = network.get_connection(&conn_id) {
+        let mut conn = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if conn.ended == 0 {
+            conn.ended = pm_database::now();
+            network.save_locked(&shared, &mut conn);
+            drop(conn);
+            netquery.push_connection(&shared);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn handle_windows_bandwidth_stats(
+    network: &Network,
+    handler: &PacketHandler,
+    netquery: &pm_netquery::Manager,
+    stats: &pm_winkext::BandwidthStatsArray,
+) {
+    let mut updates = Vec::with_capacity(stats.values_v4.len() + stats.values_v6.len());
+    let mut dirty = Vec::with_capacity(stats.values_v4.len() + stats.values_v6.len());
+    for v in &stats.values_v4 {
+        if v.received_bytes == 0 && v.transmitted_bytes == 0 {
+            continue;
+        }
+        let conn_id = pm_network::create_connection_id(
+            stats.protocol,
+            Some(IpAddr::V4(v.local_ip.into())),
+            v.local_port,
+            Some(IpAddr::V4(v.remote_ip.into())),
+            v.remote_port,
+            false,
+        );
+        if let Some(shared) = network.get_connection(&conn_id) {
+            updates.push(BandwidthUpdate {
+                conn_id,
+                bytes_received: v.received_bytes,
+                bytes_sent: v.transmitted_bytes,
+                method: BandwidthMethod::Additive,
+            });
+            dirty.push(shared);
+        }
+    }
+    for v in &stats.values_v6 {
+        if v.received_bytes == 0 && v.transmitted_bytes == 0 {
+            continue;
+        }
+        let conn_id = pm_network::create_connection_id(
+            stats.protocol,
+            Some(IpAddr::V6(v.local_ip.into())),
+            v.local_port,
+            Some(IpAddr::V6(v.remote_ip.into())),
+            v.remote_port,
+            false,
+        );
+        if let Some(shared) = network.get_connection(&conn_id) {
+            updates.push(BandwidthUpdate {
+                conn_id,
+                bytes_received: v.received_bytes,
+                bytes_sent: v.transmitted_bytes,
+                method: BandwidthMethod::Additive,
+            });
+            dirty.push(shared);
+        }
+    }
+    if !updates.is_empty() {
+        handler.update_bandwidth_batch(&updates);
+        for shared in &dirty {
+            netquery.push_connection(shared);
         }
     }
 }
@@ -2297,6 +2439,8 @@ impl Drop for WinPacket {
 fn windows_verdict_loop(
     kext: Arc<pm_winkext::Kext>,
     handler: Arc<PacketHandler>,
+    network: Arc<Network>,
+    netquery: Arc<pm_netquery::Manager>,
     cancel: CancellationToken,
     recorder: Option<pm_firewall::packet::VerdictRecorder>,
 ) {
@@ -2334,6 +2478,7 @@ fn windows_verdict_loop(
                         raw: conn.payload,
                         cached_icmp,
                         id: conn.id,
+                        info_only: false,
                         kext: Arc::clone(&kext),
                         verdict_set: AtomicBool::new(false),
                         started: std::time::Instant::now(),
@@ -2373,6 +2518,7 @@ fn windows_verdict_loop(
                         raw: conn.payload,
                         cached_icmp,
                         id: conn.id,
+                        info_only: false,
                         kext: Arc::clone(&kext),
                         verdict_set: AtomicBool::new(false),
                         started: std::time::Instant::now(),
@@ -2387,8 +2533,31 @@ fn windows_verdict_loop(
                 Ok(Some(pm_winkext::Info::LogLine(line))) => {
                     tracing::debug!(line = %line.line, "kext");
                 }
-                Ok(Some(pm_winkext::Info::ConnectionEndV4(_)) | Some(pm_winkext::Info::ConnectionEndV6(_))) => {}
-                Ok(Some(pm_winkext::Info::BandwidthStats(_))) => {}
+                Ok(Some(pm_winkext::Info::ConnectionEndV4(end))) => {
+                    end_windows_connection(
+                        &network,
+                        &netquery,
+                        end.protocol,
+                        IpAddr::V4(end.local_ip.into()),
+                        end.local_port,
+                        IpAddr::V4(end.remote_ip.into()),
+                        end.remote_port,
+                    );
+                }
+                Ok(Some(pm_winkext::Info::ConnectionEndV6(end))) => {
+                    end_windows_connection(
+                        &network,
+                        &netquery,
+                        end.protocol,
+                        IpAddr::V6(end.local_ip.into()),
+                        end.local_port,
+                        IpAddr::V6(end.remote_ip.into()),
+                        end.remote_port,
+                    );
+                }
+                Ok(Some(pm_winkext::Info::BandwidthStats(stats))) => {
+                    handle_windows_bandwidth_stats(&network, &handler, &netquery, &stats);
+                }
                 Ok(None) => {
                     tracing::info!("filter: windows kext connection closed");
                     break;
@@ -2409,11 +2578,11 @@ fn windows_verdict_loop(
                     let (src, dst) = if req.ip_v6 == 1 {
                         let mut l = [0u8; 16];
                         for (i, part) in req.local_ip.iter().enumerate() {
-                            l[i * 4..(i + 1) * 4].copy_from_slice(&part.to_ne_bytes());
+                            l[i * 4..(i + 1) * 4].copy_from_slice(&part.to_be_bytes());
                         }
                         let mut r = [0u8; 16];
                         for (i, part) in req.remote_ip.iter().enumerate() {
-                            r[i * 4..(i + 1) * 4].copy_from_slice(&part.to_ne_bytes());
+                            r[i * 4..(i + 1) * 4].copy_from_slice(&part.to_be_bytes());
                         }
                         if inbound {
                             (IpAddr::V6(r.into()), IpAddr::V6(l.into()))
@@ -2421,8 +2590,8 @@ fn windows_verdict_loop(
                             (IpAddr::V6(l.into()), IpAddr::V6(r.into()))
                         }
                     } else {
-                        let l = req.local_ip[0].to_ne_bytes();
-                        let r = req.remote_ip[0].to_ne_bytes();
+                        let l = req.local_ip[0].to_be_bytes();
+                        let r = req.remote_ip[0].to_be_bytes();
                         if inbound {
                             (IpAddr::V4(r.into()), IpAddr::V4(l.into()))
                         } else {
@@ -2456,6 +2625,7 @@ fn windows_verdict_loop(
                         raw,
                         cached_icmp,
                         id: req.id as u64,
+                        info_only: req.info_only(),
                         kext: Arc::clone(&kext),
                         verdict_set: AtomicBool::new(false),
                         started: std::time::Instant::now(),

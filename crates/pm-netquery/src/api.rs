@@ -409,7 +409,7 @@ fn active_chart_sql(payload: &Value) -> Result<(String, Option<BTreeMap<String, 
         format!("WHERE ( {clause})")
     };
     let sql = format!(
-        "\nWITH RECURSIVE epoch(x) AS (\n\tSELECT strftime('%s')-600\n\tUNION ALL\n\t\tSELECT x+1 FROM epoch WHERE x+1 < strftime('%s')+0\n)\nSELECT x as timestamp, SUM(verdict IN (2, 5, 6)) AS value, SUM(verdict NOT IN (2, 5, 6)) as countBlocked\n\tFROM epoch\n\tJOIN connections\n\t\tON strftime('%s', connections.started)+0 <= timestamp+0 AND (connections.ended IS NULL OR strftime('%s', connections.ended)+0 >= timestamp+0)\n\t{where_sql}\n\tGROUP BY round(timestamp/10, 0)*10;"
+        "\nWITH RECURSIVE epoch(x) AS (\n\tSELECT strftime('%s')-600\n\tUNION ALL\n\t\tSELECT x+1 FROM epoch WHERE x+1 < strftime('%s')+0\n)\nSELECT x as timestamp, SUM(verdict IN (2, 5, 6, 8)) AS value, SUM(verdict NOT IN (2, 5, 6, 8)) as countBlocked\n\tFROM epoch\n\tJOIN connections\n\t\tON strftime('%s', connections.started)+0 <= timestamp+0 AND (connections.ended IS NULL OR strftime('%s', connections.ended)+0 >= timestamp+0)\n\t{where_sql}\n\tGROUP BY round(timestamp/10, 0)*10;"
     );
     if clause.is_empty() {
         return Ok((sql, Some(BTreeMap::new())));

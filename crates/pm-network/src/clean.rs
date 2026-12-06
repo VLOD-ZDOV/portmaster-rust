@@ -95,7 +95,7 @@ impl Network {
 
         for shared in self.dns_conns.list() {
             let mut conn = shared.lock().unwrap_or_else(|error| error.into_inner());
-            if conn.ended < delete_older_than {
+            if conn.ended > 0 && conn.ended < delete_older_than {
                 self.delete_locked(&mut conn);
             }
         }

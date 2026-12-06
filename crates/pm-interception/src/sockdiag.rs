@@ -64,7 +64,8 @@ impl SockDiag {
         family: Family,
         entries: &mut Vec<TcpCounter>,
     ) -> io::Result<()> {
-        let req = build_tcp_diag_request(self.next_seq(), family);
+        let expected_seq = self.next_seq();
+        let req = build_tcp_diag_request(expected_seq, family);
         sendto(
             &self.fd,
             &req,
@@ -78,7 +79,10 @@ impl SockDiag {
         loop {
             let (n, _) = recv(&self.fd, &mut self.rx_buf[..], RecvFlags::empty())?;
             let mut done = false;
-            for (kind, _seq, payload) in messages(&self.rx_buf[..n]) {
+            for (kind, seq, payload) in messages(&self.rx_buf[..n]) {
+                if seq != expected_seq {
+                    continue;
+                }
                 match kind {
                     NLMSG_DONE => done = true,
                     NLMSG_ERROR => check_error(payload)?,

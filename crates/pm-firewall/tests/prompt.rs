@@ -165,6 +165,12 @@ fn endpoint_rules_match_go() {
         endpoint_rule("sub.example.com.", ip, ALLOW_DOMAIN_ALL).unwrap(),
         ("+ .sub.example.com".to_string(), false)
     );
+    // Domain rules must work even when connection has no resolved IP (e.g. initial DNS prompt).
+    assert_eq!(
+        endpoint_rule("_dmarc.example.com", None, "allow-domain-distinct").unwrap(),
+        ("+ _dmarc.example.com".to_string(), false)
+    );
+    assert!(endpoint_rule(domain, None, ALLOW_IP).is_err());
 }
 
 #[test]

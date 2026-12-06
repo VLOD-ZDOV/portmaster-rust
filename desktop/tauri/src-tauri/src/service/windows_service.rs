@@ -99,6 +99,8 @@ impl super::ServiceManager for Arc<Mutex<WindowsServiceManager>> {
                         }
                     },
                     Err(err) => {
+                        // Drop stale handle so the next poll reopens the service if reinstalled.
+                        manager.service = None;
                         return Err(super::ServiceManagerError::WindowsError(err.to_string()));
                     }
                 }
@@ -110,10 +112,12 @@ impl super::ServiceManager for Arc<Mutex<WindowsServiceManager>> {
 
     fn start(&self) -> super::Result<super::status::StatusResult> {
         if let Ok(mut service_manager) = self.lock() {
-            // Check if service is installed.
-            if let None = &service_manager.service {
-                if let Err(_) = service_manager.open_service() {
-                    return Ok(super::status::StatusResult::NotFound);
+            // Check if service is installed before triggering UAC elevation.
+            if service_manager.service.is_none() {
+                match service_manager.open_service() {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(super::status::StatusResult::NotFound),
+                    Err(err) => return Err(err),
                 }
             }
 

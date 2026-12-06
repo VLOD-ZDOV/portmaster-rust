@@ -279,7 +279,10 @@ impl Nameserver {
         );
 
         // Handle requests for localhost and the hostname.
-        if q.fqdn.ends_with("localhost.") || q.fqdn == self.deps.env.hostname() {
+        if q.fqdn == "localhost."
+            || q.fqdn.ends_with(".localhost.")
+            || q.fqdn == self.deps.env.hostname()
+        {
             tracing::trace!("nameserver: returning localhost records");
             return self
                 .send(request, &StaticResponder::localhost::<&str>(&[]), &[])

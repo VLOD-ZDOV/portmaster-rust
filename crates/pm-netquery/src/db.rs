@@ -50,6 +50,7 @@ impl Database {
     /// missing) and applies the schema (Go `NewInMemory` + `ApplyMigrations`).
     pub fn open(history_file: &Path) -> Result<Database, DbError> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(std::time::Duration::from_millis(10_000))?;
         conn.execute(
             "ATTACH DATABASE ?1 AS history",
             [history_file.to_string_lossy().as_ref()],
@@ -70,7 +71,8 @@ impl Database {
         // journal_mode returns a row, so it cannot go through execute_batch.
         conn.query_row("PRAGMA history.journal_mode=WAL", [], |_| Ok(()))?;
         conn.execute_batch(
-            "PRAGMA history.synchronous=NORMAL;
+            "PRAGMA foreign_keys=ON;
+             PRAGMA history.synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;
              PRAGMA main.cache_size=-2000;
              PRAGMA history.cache_size=-4000;",

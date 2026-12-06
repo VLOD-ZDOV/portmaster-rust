@@ -172,13 +172,6 @@ impl Conntrack {
         let mut attrs = Vec::new();
         put_attr(&mut attrs, CTA_MARK, &mark.to_be_bytes());
         put_attr(&mut attrs, CTA_MARK_MASK, &u32::MAX.to_be_bytes());
-        let msg = self.message(
-            IPCTNL_MSG_CT_GET,
-            NLM_F_REQUEST | NLM_F_DUMP,
-            family,
-            &attrs,
-        );
-        self.send(&msg)?;
 
         let mut entries = Vec::new();
         self.dump_messages(family, &attrs, |payload| {
@@ -227,6 +220,7 @@ impl Conntrack {
             family,
             attrs,
         );
+        let expected_seq = self.seq;
         self.send(&msg)?;
 
         if self.rx_buf.len() < (1 << 16) {
@@ -235,7 +229,10 @@ impl Conntrack {
         loop {
             let (n, _) = recv(&self.fd, &mut self.rx_buf[..], RecvFlags::empty())?;
             let mut done = false;
-            for (kind, _seq, payload) in messages(&self.rx_buf[..n]) {
+            for (kind, seq, payload) in messages(&self.rx_buf[..n]) {
+                if seq != expected_seq {
+                    continue;
+                }
                 match kind {
                     NLMSG_DONE => done = true,
                     NLMSG_ERROR => check_error(payload)?,

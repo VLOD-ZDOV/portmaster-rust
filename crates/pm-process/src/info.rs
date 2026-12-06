@@ -1,9 +1,10 @@
 //! Reading process details from the proc file system.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use pm_netstate::ProcFs;
 
@@ -51,6 +52,7 @@ pub struct ProcReader {
     procfs: ProcFs,
     passwd: PathBuf,
     boot_time: Mutex<Option<i64>>,
+    passwd_cache: Mutex<Option<(Option<SystemTime>, HashMap<i32, String>)>>,
 }
 
 impl ProcReader {
@@ -65,11 +67,35 @@ impl ProcReader {
             procfs,
             passwd: passwd.into(),
             boot_time: Mutex::new(None),
+            passwd_cache: Mutex::new(None),
         }
     }
 
     pub fn procfs(&self) -> &ProcFs {
         &self.procfs
+    }
+
+    /// Fast-path lookup of only the process creation timestamp so cache hits
+    /// avoid reading `/proc/<pid>/*` or taking a Windows Toolhelp snapshot.
+    pub fn read_created_at(&self, pid: i32) -> Result<i64> {
+        #[cfg(windows)]
+        {
+            if pid >= 0 {
+                if let Some(created_at) = pm_winplatform::get_process_created_at(pid as u32) {
+                    return Ok(created_at);
+                }
+            }
+        }
+        let dir = self.procfs.root().join(pid.to_string());
+        let stat = fs::read_to_string(dir.join("stat")).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::NoSuchProcess(pid)
+            } else {
+                Error::Io(error)
+            }
+        })?;
+        let stat = parse_stat(&stat)?;
+        Ok((stat.start_ticks / CLOCK_TICKS + self.boot_time()) * 1000)
     }
 
     /// Reads the details of a process.
@@ -155,18 +181,36 @@ impl ProcReader {
         boot_time
     }
 
-    /// Resolves a UID to a username, like Go `user.LookupId`.
+    /// Resolves a UID to a username, like Go `user.LookupId`, caching `/etc/passwd` by mtime.
     fn username(&self, uid: i32) -> String {
-        let Ok(passwd) = fs::read_to_string(&self.passwd) else {
-            return String::new();
-        };
-        for line in passwd.lines() {
-            let fields: Vec<&str> = line.split(':').collect();
-            if fields.len() >= 3 && fields[2].parse::<i32>().ok() == Some(uid) {
-                return fields[0].to_string();
+        let mtime = fs::metadata(&self.passwd)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        let mut cache = self.passwd_cache.lock().unwrap_or_else(|error| error.into_inner());
+        let valid = cache
+            .as_ref()
+            .is_some_and(|(cached_mtime, _)| cached_mtime == &mtime);
+        if !valid {
+            let Ok(passwd) = fs::read_to_string(&self.passwd) else {
+                *cache = None;
+                return String::new();
+            };
+            let mut map = HashMap::new();
+            for line in passwd.lines() {
+                let mut fields = line.split(':');
+                let Some(name) = fields.next() else { continue };
+                let _pw = fields.next();
+                let Some(id_str) = fields.next() else { continue };
+                if let Ok(id) = id_str.parse::<i32>() {
+                    map.entry(id).or_insert_with(|| name.to_string());
+                }
             }
+            *cache = Some((mtime, map));
         }
-        String::new()
+        cache
+            .as_ref()
+            .and_then(|(_, map)| map.get(&uid).cloned())
+            .unwrap_or_default()
     }
 }
 

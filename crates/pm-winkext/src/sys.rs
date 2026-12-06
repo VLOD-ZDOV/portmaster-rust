@@ -120,8 +120,45 @@ mod ffi {
             lp_number_of_bytes_written: *mut u32,
             lp_overlapped: *mut Overlapped,
         ) -> i32;
+        pub fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
         pub fn CloseHandle(h_object: Handle) -> i32;
         pub fn GetLastError() -> u32;
+    }
+
+    /// RAII wrapper holding a Win32 manual-reset event for an `OVERLAPPED` I/O operation.
+    /// Using a dedicated event per call prevents concurrent ReadFile/WriteFile/DeviceIoControl
+    /// operations on the same `FILE_FLAG_OVERLAPPED` handle from racing on the handle's signal.
+    pub struct OverlappedEvent {
+        pub overlapped: Overlapped,
+    }
+
+    impl OverlappedEvent {
+        pub fn new() -> Result<Self> {
+            let h_event = check_handle(unsafe {
+                CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null())
+            })?;
+            Ok(Self {
+                overlapped: Overlapped {
+                    h_event,
+                    ..Overlapped::default()
+                },
+            })
+        }
+    }
+
+    impl Drop for OverlappedEvent {
+        fn drop(&mut self) {
+            if !is_invalid(self.overlapped.h_event) {
+                unsafe {
+                    CloseHandle(self.overlapped.h_event);
+                }
+            }
+        }
     }
 
     #[link(name = "advapi32")]

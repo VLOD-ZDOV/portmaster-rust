@@ -12,9 +12,11 @@ Wants=nss-lookup.target
 Type=simple
 Restart=on-failure
 RestartSec=10
+RestartForceExitStatus=23
 RestartPreventExitStatus=24
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
+# UPX-packed nfqws2 and LuaJIT require writable+executable mappings.
+MemoryDenyWriteExecute=no
 MemoryLow=2G
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -37,7 +39,7 @@ CapabilityBoundingSet=cap_chown cap_kill cap_net_admin cap_net_bind_service cap_
 StateDirectory=portmaster
 # TODO(ppacher): add --disable-software-updates once it's merged and the release process changed.
 WorkingDirectory=/var/lib/portmaster
-ExecStart=/usr/lib/portmaster/portmaster-core --log=${LOGLEVEL} --log-dir=/var/lib/portmaster/log
+ExecStart=/usr/lib/portmaster/portmaster-core --log=${LOGLEVEL} --log-dir=/var/lib/portmaster/log ${PORTMASTER_ARGS}
 ExecStopPost=-/usr/lib/portmaster/portmaster-core --recover-iptables
 
 [Install]

@@ -776,3 +776,22 @@ fn concurrent_active_and_save_no_ab_ba_deadlock() {
         assert!(count > 0);
     }
 }
+
+#[test]
+fn cleaner_keeps_in_flight_dns_connections_with_ended_zero() {
+    let (setup, _) = with_network();
+    let dns_conn = setup.network.new_connection_from_dns_request(
+        "pending.example.",
+        vec![],
+        "dns-pending",
+        ip("192.168.1.5"),
+        44444,
+    );
+    dns_conn.lock().unwrap().ended = 0;
+    setup.network.save(&dns_conn);
+
+    // Advance past DELETE_CONNS_AFTER_ENDED_THRESHOLD and run cleaner: ended == 0 must stay.
+    setup.clock.advance(20 * 60);
+    setup.network.clean_connections();
+    assert!(setup.network.get_dns_connection("dns-pending").is_some());
+}

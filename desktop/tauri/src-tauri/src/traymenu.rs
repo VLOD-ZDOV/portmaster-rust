@@ -37,7 +37,8 @@ pub type ContextMenu = Menu<Wry>;
 
 static SPN_STATE: AtomicBool = AtomicBool::new(false);
 static SPN_USE_STATE: AtomicBool = AtomicBool::new(false);
-pub(crate) static ACTIVE_UI_IS_QT: AtomicBool = AtomicBool::new(true);
+pub(crate) const DEFAULT_UI_FLAVOR: &str = if cfg!(windows) { "angular" } else { "qt" };
+pub(crate) static ACTIVE_UI_IS_QT: AtomicBool = AtomicBool::new(!cfg!(windows));
 static ACTIVE_UI_IS_RUST: AtomicBool = AtomicBool::new(false);
 
 #[derive(Copy, Clone)]
@@ -780,7 +781,7 @@ pub async fn tray_handler(cli: PortAPI, app: tauri::AppHandle) {
                     if let Ok(v) = p.parse::<serde_json::Value>() {
                         let val = v.get("Value").and_then(|x| x.as_str())
                             .or_else(|| v.get("DefaultValue").and_then(|x| x.as_str()))
-                            .unwrap_or("qt");
+                            .unwrap_or(DEFAULT_UI_FLAVOR);
                         let is_qt = val == "qt";
                         ACTIVE_UI_IS_QT.store(is_qt, Ordering::Release);
                         ACTIVE_UI_IS_RUST.store(val == "rust-wasm", Ordering::Release);

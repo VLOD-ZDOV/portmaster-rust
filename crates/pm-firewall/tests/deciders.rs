@@ -82,6 +82,7 @@ struct TestEnv {
     prompts: Cell<u32>,
     bypass_reports: Cell<u32>,
     loaded_profiles: RefCell<Vec<String>>,
+    blocked_apps_via_vpn: bool,
 }
 
 impl Default for TestEnv {
@@ -100,6 +101,7 @@ impl Default for TestEnv {
             prompts: Cell::new(0),
             bypass_reports: Cell::new(0),
             loaded_profiles: RefCell::new(Vec::new()),
+            blocked_apps_via_vpn: false,
         }
     }
 }
@@ -144,6 +146,9 @@ impl FirewallEnv for TestEnv {
     }
     fn prompt(&self, _conn: &mut Connection) {
         self.prompts.set(self.prompts.get() + 1);
+    }
+    fn blocked_apps_via_vpn(&self) -> bool {
+        self.blocked_apps_via_vpn
     }
 }
 
@@ -1267,4 +1272,60 @@ fn binary_specific_domain_permit_overrides_block_internet_only_for_that_binary()
     decide_on_connection(&mut c_wild, Some(&p_wild), &env);
     assert_eq!(c_wild.verdict, Verdict::Block);
     assert_eq!(c_wild.reason.option_key, CFG_OPTION_BLOCK_SCOPE_INTERNET_KEY);
+}
+
+#[test]
+fn vpn_override_still_enforces_endpoint_and_filter_list_blocks() {
+    let fx = fx();
+    fx.lists
+        .store_entry(
+            &ListEntry {
+                type_: "domain".to_string(),
+                entity: "tracker.example.".to_string(),
+                whitelist: false,
+                resources: vec![EntryResource {
+                    source_id: "TRAC".to_string(),
+                    resource_id: "r1".to_string(),
+                }],
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+    let local = Arc::new(Profile::new(Profile {
+        id: "app-vpn-blocked".to_string(),
+        source: SOURCE_LOCAL.to_string(),
+        linked_path: "/usr/bin/app-vpn-blocked".to_string(),
+        config: json!({
+            "filter": {
+                "defaultAction": "block",
+                "blockInternet": true,
+                "lists": ["TRAC"],
+                "endpoints": ["- explicit.example"]
+            },
+            "spn": { "use": true }
+        })
+        .as_object()
+        .cloned()
+        .unwrap(),
+        ..Profile::default()
+    }));
+    let p = LayeredProfile::new(local, &fx.config, &fx.global);
+
+    let mut env_vpn = TestEnv::default();
+    env_vpn.blocked_apps_via_vpn = true;
+
+    let mut c_explicit = fx.conn("explicit.example.", Some("8.8.8.8"), 443);
+    decide_on_connection(&mut c_explicit, Some(&p), &env_vpn);
+    assert_eq!(c_explicit.verdict, Verdict::Block);
+    assert_eq!(c_explicit.reason.option_key, CFG_OPTION_ENDPOINTS_KEY);
+
+    let mut c_list = fx.conn("tracker.example.", Some("8.8.8.8"), 443);
+    decide_on_connection(&mut c_list, Some(&p), &env_vpn);
+    assert_eq!(c_list.verdict, Verdict::Block);
+    assert_eq!(c_list.reason.option_key, CFG_OPTION_FILTER_LISTS_KEY);
+
+    let mut c_clean = fx.conn("clean.example.", Some("8.8.8.8"), 443);
+    decide_on_connection(&mut c_clean, Some(&p), &env_vpn);
+    assert_eq!(c_clean.verdict, Verdict::Block);
+    assert_eq!(c_clean.reason.option_key, CFG_OPTION_DEFAULT_ACTION_KEY);
 }

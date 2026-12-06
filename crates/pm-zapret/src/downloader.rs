@@ -372,6 +372,24 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             .map_err(|e| Error::Process(format!("create {}: {e}", d.display())))?;
     }
 
+    // Remove stale Flowseal executables and .bat profiles from previous releases
+    // while keeping user-editable lists in `lists/*-user.txt`.
+    for exe_name in ["winws.exe", "winws2.exe"] {
+        let old_exe = bin_dest.join(exe_name);
+        if old_exe.exists() {
+            let _ = std::fs::remove_file(&old_exe);
+        }
+    }
+    if let Ok(existing) = std::fs::read_dir(&data_dest) {
+        for entry in existing.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            let low = fname.to_ascii_lowercase();
+            if low.starts_with("general") && low.ends_with(".bat") && entry.path().is_file() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     let mut archive = zip::ZipArchive::new(Cursor::new(payload))
         .map_err(|e| Error::Process(format!("parse {asset_name}: {e}")))?;
 
@@ -409,15 +427,20 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
                 }
             } else if low.ends_with(".bin") {
                 write_file_atomic(&data_bin_dest.join(file_name), &buf, false)?;
+                // Also mirror .bin into bin_dest so exe-relative lookups work too.
+                let _ = write_file_atomic(&bin_dest.join(file_name), &buf, false);
             }
-        } else if (norm.starts_with("lua/") || norm.contains("/lua/")) && file_name.ends_with(".lua") {
+        } else if (norm.starts_with("lua/") || norm.contains("/lua/")) && file_name.to_ascii_lowercase().ends_with(".lua") {
             let mut buf = Vec::new();
             entry
                 .take(4 * 1024 * 1024)
                 .read_to_end(&mut buf)
                 .map_err(|e| Error::Process(format!("extract lua/{file_name}: {e}")))?;
             write_file_atomic(&lua_dest.join(file_name), &buf, false)?;
-        } else if (norm.starts_with("lists/") || norm.contains("/lists/")) && file_name.ends_with(".txt") {
+        } else if (norm.starts_with("lists/") || norm.contains("/lists/"))
+            && (file_name.to_ascii_lowercase().ends_with(".txt")
+                || file_name.to_ascii_lowercase().ends_with(".lst"))
+        {
             let mut buf = Vec::new();
             entry
                 .take(8 * 1024 * 1024)

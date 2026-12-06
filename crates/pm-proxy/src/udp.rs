@@ -127,6 +127,7 @@ pub struct UdpProxy {
     metrics: Arc<ProxyMetrics>,
     egress: Arc<EgressCache>,
     sessions: Arc<Mutex<HashMap<SocketAddr, UdpSession>>>,
+    pending: Arc<Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     running: AtomicBool,
@@ -147,6 +148,7 @@ impl UdpProxy {
             metrics: Arc::new(ProxyMetrics::new()),
             egress: Arc::new(EgressCache::new()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx,
             shutdown_rx,
             running: AtomicBool::new(false),
@@ -256,197 +258,193 @@ impl UdpProxy {
                                 continue;
                             }
 
-                            let decision = match self.decider.decide(local_addr, peer_addr) {
-                                Ok(d) => d,
-                                Err(e) => {
-                                    debug!("udp_proxy: datagram from {} rejected by decider: {}", peer_addr, e);
+                            let datagram = data.to_vec();
+                            {
+                                let mut pending_guard = self.pending.lock().await;
+                                if let Some(queue) = pending_guard.get_mut(&peer_addr) {
+                                    if queue.len() < 16 {
+                                        queue.push(datagram);
+                                    }
+                                    continue;
+                                }
+                                if pending_guard.len() >= 1024 {
+                                    warn!("udp_proxy: too many pending setups, dropping datagram from {}", peer_addr);
                                     self.metrics.inc_errors();
                                     continue;
                                 }
-                            };
-
-                            let target_addr = SocketAddr::new(decision.remote_ip, decision.remote_port);
-                            let binding = decision.binding.clone();
-
-                            let prepared = if let Some(proxy) = binding.as_ref().and_then(|b| b.upstream.as_deref()) {
-                                if !proxy.supports_udp() {
-                                    warn!(
-                                        "udp_proxy: UDP cannot be relayed through {:?} proxy, dropping datagram to {}",
-                                        proxy.scheme,
-                                        target_addr
-                                    );
-                                    self.metrics.inc_errors();
-                                    continue;
-                                }
-                                match open_socks5_udp_upstream(proxy, target_addr, binding.as_ref(), &self.egress).await {
-                                    Ok(prepared) => prepared,
-                                    Err(e) => {
-                                        error!("udp_proxy: failed to associate SOCKS5 UDP for {}: {}", target_addr, e);
-                                        self.metrics.inc_errors();
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                let egress = EgressGuard::new(Arc::clone(&self.egress), target_addr);
-                                let upstream = match connect_udp(target_addr, binding.as_ref()).await {
-                                    Ok(socket) => Arc::new(socket),
-                                    Err(e) => {
-                                        drop(egress);
-                                        error!("udp_proxy: failed to create upstream socket for {}: {}", target_addr, e);
-                                        self.metrics.inc_errors();
-                                        continue;
-                                    }
-                                };
-                                PreparedUdpUpstream {
-                                    socket: upstream,
-                                    socks5_header: None,
-                                    control_stream: None,
-                                    egress,
-                                    control_egress: None,
-                                }
-                            };
-
-                            // Re-check map in case another initial datagram raced while
-                            // SOCKS5 UDP ASSOCIATE was completing.
-                            let race_winner = {
-                                let mut sessions_guard = self.sessions.lock().await;
-                                if let Some(session) = sessions_guard.get_mut(&peer_addr) {
-                                    session.last_activity = Instant::now();
-                                    Some((
-                                        Arc::clone(&session.upstream_socket),
-                                        session.socks5_header.clone(),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((upstream_socket, socks5_header)) = race_winner {
-                                drop(prepared);
-                                if let Err(e) = send_session_datagram(
-                                    &upstream_socket,
-                                    socks5_header.as_deref(),
-                                    data,
-                                )
-                                .await
-                                {
-                                    debug!("udp_proxy: upstream send error: {}", e);
-                                    self.metrics.inc_errors();
-                                } else {
-                                    self.metrics.bytes_tx.fetch_add(len as u64, Ordering::Relaxed);
-                                }
-                                continue;
+                                pending_guard.insert(peer_addr, vec![datagram]);
                             }
 
-                            if let Err(e) = send_session_datagram(
-                                &prepared.socket,
-                                prepared.socks5_header.as_deref(),
-                                data,
-                            )
-                            .await
-                            {
-                                drop(prepared);
-                                error!("udp_proxy: failed to send initial datagram to {}: {}", target_addr, e);
-                                self.metrics.inc_errors();
-                                continue;
-                            }
-                            self.metrics.bytes_tx.fetch_add(len as u64, Ordering::Relaxed);
-                            self.metrics.session_started();
-
-                            let session_cancel = CancellationToken::new();
-                            let is_socks5 = prepared.socks5_header.is_some();
-                            let upstream = Arc::clone(&prepared.socket);
-                            let mut control_stream = prepared.control_stream;
-                            {
-                                let mut sessions_guard = self.sessions.lock().await;
-                                sessions_guard.insert(peer_addr, UdpSession {
-                                    upstream_socket: Arc::clone(&upstream),
-                                    socks5_header: prepared.socks5_header,
-                                    last_activity: Instant::now(),
-                                    cancel: session_cancel.clone(),
-                                    _egress: prepared.egress,
-                                    _control_egress: prepared.control_egress,
-                                });
-                            }
-
-                            // Spawn reply receiver for this upstream socket
-                            let client_sock = Arc::clone(&self.listen_socket);
+                            // Perform decision + SOCKS5 UDP ASSOCIATE asynchronously so the
+                            // main recv_from loop never stalls UDP for other apps.
+                            let decider = Arc::clone(&self.decider);
+                            let egress_cache = Arc::clone(&self.egress);
                             let sessions_ref = Arc::clone(&self.sessions);
+                            let pending_ref = Arc::clone(&self.pending);
+                            let client_sock = Arc::clone(&self.listen_socket);
                             let metrics_ref = Arc::clone(&self.metrics);
-                            let mut reply_shutdown = self.shutdown_rx.clone();
+                            let shutdown_rx_setup = self.shutdown_rx.clone();
 
                             tokio::spawn(async move {
-                                let mut reply_buf = vec![0u8; 65535];
-                                let mut control_buf = [0u8; 64];
-                                loop {
-                                    tokio::select! {
-                                        res = upstream.recv(&mut reply_buf) => {
-                                            match res {
-                                                Ok(reply_len) => {
-                                                    // If this session was evicted while we
-                                                    // were waiting, do not touch the map: a
-                                                    // new session may now occupy the same
-                                                    // peer address.
-                                                    if session_cancel.is_cancelled() {
-                                                        break;
-                                                    }
-                                                    let payload = if is_socks5 {
-                                                        match socks5::decode_udp_packet(&reply_buf[..reply_len]) {
-                                                            Ok(slice) => slice,
-                                                            Err(e) => {
-                                                                debug!("udp_proxy: invalid socks5 udp packet: {}", e);
-                                                                metrics_ref.inc_errors();
-                                                                continue;
-                                                            }
-                                                        }
-                                                    } else {
-                                                        &reply_buf[..reply_len]
-                                                    };
-                                                    metrics_ref.bytes_rx.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                                                    if let Err(e) = client_sock.send_to(payload, peer_addr).await {
-                                                        debug!("udp_proxy: client reply send error: {}", e);
-                                                        metrics_ref.inc_errors();
-                                                        break;
-                                                    }
-                                                    metrics_ref.bytes_tx.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                                                    let mut map = sessions_ref.lock().await;
-                                                    if let Some(s) = map.get_mut(&peer_addr) {
-                                                        // Re-check after acquiring the lock:
-                                                        // eviction holds the same lock.
-                                                        if !s.cancel.is_cancelled() {
-                                                            s.last_activity = Instant::now();
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    debug!("udp_proxy: upstream recv error: {}", e);
-                                                    break;
-                                                }
+                                struct PendingCleanup {
+                                    pending: Arc<Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>>,
+                                    peer: SocketAddr,
+                                    armed: bool,
+                                }
+                                impl Drop for PendingCleanup {
+                                    fn drop(&mut self) {
+                                        if self.armed {
+                                            if let Ok(mut guard) = self.pending.try_lock() {
+                                                guard.remove(&self.peer);
+                                            } else {
+                                                let pending = Arc::clone(&self.pending);
+                                                let peer = self.peer;
+                                                tokio::spawn(async move {
+                                                    pending.lock().await.remove(&peer);
+                                                });
                                             }
                                         }
-                                        _ = async {
-                                            if let Some(ref mut stream) = control_stream {
-                                                loop {
-                                                    match stream.read(&mut control_buf).await {
-                                                        Ok(0) | Err(_) => break,
-                                                        Ok(_) => continue,
-                                                    }
-                                                }
-                                            }
-                                        }, if control_stream.is_some() => {
-                                            debug!("udp_proxy: SOCKS5 UDP control channel closed for {}", peer_addr);
-                                            let mut map = sessions_ref.lock().await;
-                                            if let Some(s) = map.get(&peer_addr) {
-                                                if Arc::ptr_eq(&s.upstream_socket, &upstream) {
-                                                    if let Some(removed) = map.remove(&peer_addr) {
-                                                        removed.cancel.cancel();
-                                                        metrics_ref.session_finished();
-                                                    }
-                                                }
-                                            }
-                                            break;
+                                    }
+                                }
+
+                                let mut cleanup = PendingCleanup {
+                                    pending: Arc::clone(&pending_ref),
+                                    peer: peer_addr,
+                                    armed: true,
+                                };
+
+                                let decision = match decider.decide(local_addr, peer_addr) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        debug!("udp_proxy: datagram from {} rejected by decider: {}", peer_addr, e);
+                                        metrics_ref.inc_errors();
+                                        return;
+                                    }
+                                };
+
+                                let target_addr = SocketAddr::new(decision.remote_ip, decision.remote_port);
+                                let binding = decision.binding.clone();
+
+                                let prepared = if let Some(proxy) = binding.as_ref().and_then(|b| b.upstream.as_deref()) {
+                                    if !proxy.supports_udp() {
+                                        warn!(
+                                            "udp_proxy: UDP cannot be relayed through {:?} proxy, dropping datagram to {}",
+                                            proxy.scheme,
+                                            target_addr
+                                        );
+                                        metrics_ref.inc_errors();
+                                        return;
+                                    }
+                                    match open_socks5_udp_upstream(proxy, target_addr, binding.as_ref(), &egress_cache).await {
+                                        Ok(prepared) => prepared,
+                                        Err(e) => {
+                                            error!("udp_proxy: failed to associate SOCKS5 UDP for {}: {}", target_addr, e);
+                                            metrics_ref.inc_errors();
+                                            return;
                                         }
-                                        _ = reply_shutdown.changed() => break,
-                                        _ = session_cancel.cancelled() => break,
+                                    }
+                                } else {
+                                    let egress = EgressGuard::new(Arc::clone(&egress_cache), target_addr);
+                                    let upstream = match connect_udp(target_addr, binding.as_ref()).await {
+                                        Ok(socket) => Arc::new(socket),
+                                        Err(e) => {
+                                            drop(egress);
+                                            error!("udp_proxy: failed to create upstream socket for {}: {}", target_addr, e);
+                                            metrics_ref.inc_errors();
+                                            return;
+                                        }
+                                    };
+                                    PreparedUdpUpstream {
+                                        socket: upstream,
+                                        socks5_header: None,
+                                        control_stream: None,
+                                        egress,
+                                        control_egress: None,
+                                    }
+                                };
+
+                                let queued = {
+                                    let mut pg = pending_ref.lock().await;
+                                    cleanup.armed = false;
+                                    pg.remove(&peer_addr).unwrap_or_default()
+                                };
+                                if queued.is_empty() {
+                                    return;
+                                }
+
+                                let race_winner = {
+                                    let mut sessions_guard = sessions_ref.lock().await;
+                                    if let Some(session) = sessions_guard.get_mut(&peer_addr) {
+                                        session.last_activity = Instant::now();
+                                        Some((
+                                            Arc::clone(&session.upstream_socket),
+                                            session.socks5_header.clone(),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((upstream_socket, socks5_header)) = race_winner {
+                                    drop(prepared);
+                                    for dgram in queued {
+                                        if let Err(e) = send_session_datagram(
+                                            &upstream_socket,
+                                            socks5_header.as_deref(),
+                                            &dgram,
+                                        )
+                                        .await
+                                        {
+                                            debug!("udp_proxy: upstream send error: {}", e);
+                                            metrics_ref.inc_errors();
+                                        } else {
+                                            metrics_ref.bytes_tx.fetch_add(dgram.len() as u64, Ordering::Relaxed);
+                                        }
+                                    }
+                                    return;
+                                }
+
+                                let session_cancel = CancellationToken::new();
+                                let is_socks5 = prepared.socks5_header.is_some();
+                                let upstream = Arc::clone(&prepared.socket);
+                                let socks5_header = prepared.socks5_header.clone();
+                                let mut control_stream = prepared.control_stream;
+                                {
+                                    let mut sessions_guard = sessions_ref.lock().await;
+                                    sessions_guard.insert(peer_addr, UdpSession {
+                                        upstream_socket: Arc::clone(&upstream),
+                                        socks5_header: prepared.socks5_header,
+                                        last_activity: Instant::now(),
+                                        cancel: session_cancel.clone(),
+                                        _egress: prepared.egress,
+                                        _control_egress: prepared.control_egress,
+                                    });
+                                }
+                                metrics_ref.session_started();
+
+                                spawn_reply_relay(
+                                    Arc::clone(&upstream),
+                                    is_socks5,
+                                    control_stream.take(),
+                                    peer_addr,
+                                    client_sock,
+                                    sessions_ref,
+                                    Arc::clone(&metrics_ref),
+                                    session_cancel,
+                                    shutdown_rx_setup,
+                                );
+
+                                for dgram in queued {
+                                    if let Err(e) = send_session_datagram(
+                                        &upstream,
+                                        socks5_header.as_deref(),
+                                        &dgram,
+                                    )
+                                    .await
+                                    {
+                                        debug!("udp_proxy: failed to send queued datagram to {}: {}", target_addr, e);
+                                        metrics_ref.inc_errors();
+                                    } else {
+                                        metrics_ref.bytes_tx.fetch_add(dgram.len() as u64, Ordering::Relaxed);
                                     }
                                 }
                             });
@@ -474,6 +472,98 @@ impl UdpProxy {
         self.running.store(false, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_reply_relay(
+    upstream: Arc<UdpSocket>,
+    is_socks5: bool,
+    mut control_stream: Option<TcpStream>,
+    peer_addr: SocketAddr,
+    client_sock: Arc<UdpSocket>,
+    sessions_ref: Arc<Mutex<HashMap<SocketAddr, UdpSession>>>,
+    metrics_ref: Arc<ProxyMetrics>,
+    session_cancel: CancellationToken,
+    mut reply_shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut reply_buf = vec![0u8; 65535];
+        let mut control_buf = [0u8; 64];
+        loop {
+            tokio::select! {
+                res = upstream.recv(&mut reply_buf) => {
+                    match res {
+                        Ok(reply_len) => {
+                            if session_cancel.is_cancelled() {
+                                break;
+                            }
+                            let payload = if is_socks5 {
+                                match socks5::decode_udp_packet(&reply_buf[..reply_len]) {
+                                    Ok(slice) => slice,
+                                    Err(e) => {
+                                        debug!("udp_proxy: invalid socks5 udp packet: {}", e);
+                                        metrics_ref.inc_errors();
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                &reply_buf[..reply_len]
+                            };
+                            metrics_ref.bytes_rx.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            if let Err(e) = client_sock.send_to(payload, peer_addr).await {
+                                debug!("udp_proxy: client reply send error: {}", e);
+                                metrics_ref.inc_errors();
+                                break;
+                            }
+                            metrics_ref.bytes_tx.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            let mut map = sessions_ref.lock().await;
+                            if let Some(s) = map.get_mut(&peer_addr) {
+                                if !s.cancel.is_cancelled() {
+                                    s.last_activity = Instant::now();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            #[cfg(windows)]
+                            if e.raw_os_error() == Some(10054) {
+                                // Ignore transient ICMP Port Unreachable (WSAECONNRESET) on Windows connected UDP sockets.
+                                debug!("udp_proxy: ignoring WSAECONNRESET on upstream recv for {}", peer_addr);
+                                continue;
+                            }
+                            debug!("udp_proxy: upstream recv error: {}", e);
+                            break;
+                        }
+                    }
+                }
+                _ = async {
+                    if let Some(ref mut stream) = control_stream {
+                        loop {
+                            match stream.read(&mut control_buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => continue,
+                            }
+                        }
+                    }
+                }, if control_stream.is_some() => {
+                    debug!("udp_proxy: SOCKS5 UDP control channel closed for {}", peer_addr);
+                    break;
+                }
+                _ = reply_shutdown.changed() => break,
+                _ = session_cancel.cancelled() => break,
+            }
+        }
+
+        // Remove the session on any relay exit so dead sockets cannot blackhole peer traffic.
+        let mut map = sessions_ref.lock().await;
+        if let Some(s) = map.get(&peer_addr) {
+            if Arc::ptr_eq(&s.upstream_socket, &upstream) {
+                if let Some(removed) = map.remove(&peer_addr) {
+                    removed.cancel.cancel();
+                    metrics_ref.session_finished();
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -533,6 +623,47 @@ mod tests {
             std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
             echo_addr.port()
         ));
+
+        proxy.stop();
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn dead_upstream_session_is_removed_on_reply_error() {
+        let dead_port = {
+            let tmp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let decider: SharedDecider =
+            Arc::new(move |_, _| Ok(Decision::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), dead_port)));
+        let proxy = Arc::new(
+            UdpProxy::bind("127.0.0.1:0".parse().unwrap(), decider, UdpProxyConfig::default())
+                .await
+                .unwrap(),
+        );
+        let proxy_addr = proxy.local_addr().unwrap();
+        let run_proxy = Arc::clone(&proxy);
+        let proxy_handle = tokio::spawn(async move {
+            let _ = run_proxy.run().await;
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"hello", proxy_addr).await.unwrap();
+        // Give the async setup + reply task time to create and evict the dead session.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = proxy.metrics().snapshot();
+            if snap.total_sessions >= 1 && snap.active_sessions == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dead session was not removed in time: {:?}",
+                snap
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(proxy.metrics().snapshot().active_sessions, 0);
 
         proxy.stop();
         proxy_handle.abort();

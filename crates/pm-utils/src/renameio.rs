@@ -11,12 +11,14 @@
 //! * a failed operation cleans up its temporary file, a successful one does
 //!   not remove the (now renamed) path.
 
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::fs::Permissions;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -82,6 +84,11 @@ pub fn temp_dir(dir: Option<&Path>, dest: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
+    // On Windows, staging temp files in %TEMP% inherits user/TEMP ACLs instead
+    // of the destination folder's ACLs across moves; stay in `dest`'s parent.
+    if cfg!(windows) {
+        return fallback;
+    }
     let base = dest
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -147,6 +154,35 @@ impl PendingFile {
             .ok_or_else(|| io::Error::other("pending file is already closed"))?;
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        {
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            let mut last_err = None;
+            for attempt in 0..5 {
+                match std::fs::rename(&self.temp_path, &self.dest) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e)
+                        if attempt < 4
+                            && matches!(
+                                e.raw_os_error(),
+                                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                            ) =>
+                    {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+        #[cfg(not(windows))]
         std::fs::rename(&self.temp_path, &self.dest)?;
         self.done = true;
         Ok(())

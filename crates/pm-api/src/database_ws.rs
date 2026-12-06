@@ -244,10 +244,14 @@ impl DatabaseApi {
     ) {
         let token = self.shutdown.child_token();
         let op_string = scheme(op);
-        self.subscriptions
+        if let Some(previous) = self
+            .subscriptions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(op_string.clone(), token.clone());
+            .insert(op_string.clone(), token.clone())
+        {
+            previous.cancel();
+        }
 
         let api = Arc::clone(self);
         let op = op.to_vec();
@@ -427,6 +431,8 @@ fn scheme(bytes: &[u8]) -> String {
 /// Builds the request used for the HTTP handshake checks.
 fn handshake_request(parts: &http::request::Parts) -> crate::Request {
     let mut request = crate::Request::new(parts.method.as_str(), parts.uri.path());
+    request.query_string = parts.uri.query().unwrap_or("").to_string();
+    request.query = crate::parse_query(&request.query_string);
     request.host = parts
         .headers
         .get(http::header::HOST)

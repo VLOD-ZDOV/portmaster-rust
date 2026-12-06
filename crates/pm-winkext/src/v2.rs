@@ -17,7 +17,7 @@ mod windows_impl {
         parse_info, simple_command, update_v4_command, update_v6_command, verdict_command, Command,
         Info, KextVerdict, Version, IOCTL_VERSION, MAX_INFO_SIZE,
     };
-    use crate::sys::{self, Handle, Overlapped};
+    use crate::sys::{self, Handle, OverlappedEvent};
     use crate::{Error, Result};
 
     const ERROR_IO_PENDING: i32 = 997;
@@ -94,19 +94,18 @@ mod windows_impl {
 
         /// Reads the next chunk from the driver into `pending`.
         fn refill(&self, state: &mut ReadBuffer) -> Result<bool> {
-            let mut overlapped = Overlapped::default();
+            let mut ev = OverlappedEvent::new()?;
             let mut count = 0_u32;
             let buffer_len = state.buffer.len() as u32;
             // SAFETY: the buffer is owned by self and stays alive for the
-            // (possibly overlapped) read; the count and overlapped structs are
-            // stack locals that outlive the call/wait.
+            // (possibly overlapped) read; `count` and `ev.overlapped` outlive the call/wait.
             let result = unsafe {
                 sys::ReadFile(
                     self.handle,
                     state.buffer.as_mut_ptr().cast::<c_void>(),
                     buffer_len,
                     &mut count,
-                    &mut overlapped,
+                    &mut ev.overlapped,
                 )
             };
             if result == 0 {
@@ -115,9 +114,9 @@ mod windows_impl {
                     return Err(error.into());
                 }
                 let mut transferred = 0_u32;
-                // SAFETY: overlapped describes the read issued above.
+                // SAFETY: `ev.overlapped` describes the read issued above.
                 sys::check(unsafe {
-                    sys::GetOverlappedResult(self.handle, &mut overlapped, &mut transferred, 1)
+                    sys::GetOverlappedResult(self.handle, &mut ev.overlapped, &mut transferred, 1)
                 })?;
                 count = transferred;
             }
@@ -133,17 +132,16 @@ mod windows_impl {
         /// Writes a whole command to the driver (Go `KextFile.Write`).
         fn write_all(&self, bytes: &[u8]) -> Result<()> {
             let _guard = self.writer.lock().map_err(|_| Error::KextNotReady)?;
-            let mut overlapped = Overlapped::default();
+            let mut ev = OverlappedEvent::new()?;
             let mut written = 0_u32;
-            // SAFETY: `bytes` is a live slice, count and overlapped are locals
-            // that outlive the call/wait.
+            // SAFETY: `bytes` is a live slice, `written` and `ev.overlapped` outlive the call/wait.
             let result = unsafe {
                 sys::WriteFile(
                     self.handle,
                     bytes.as_ptr().cast::<c_void>(),
                     bytes.len() as u32,
                     &mut written,
-                    &mut overlapped,
+                    &mut ev.overlapped,
                 )
             };
             if result == 0 {
@@ -152,9 +150,9 @@ mod windows_impl {
                     return Err(error.into());
                 }
                 let mut transferred = 0_u32;
-                // SAFETY: overlapped describes the write issued above.
+                // SAFETY: `ev.overlapped` describes the write issued above.
                 sys::check(unsafe {
-                    sys::GetOverlappedResult(self.handle, &mut overlapped, &mut transferred, 1)
+                    sys::GetOverlappedResult(self.handle, &mut ev.overlapped, &mut transferred, 1)
                 })?;
                 written = transferred;
             }
@@ -168,8 +166,8 @@ mod windows_impl {
     /// Reads the driver version via `IOCTL_VERSION` (Go `ReadVersion`).
     pub fn read_version(file: &KextFile) -> Result<Version> {
         let mut data = [0_u8; 4];
-        let mut overlapped = Overlapped::default();
-        // SAFETY: `data` is a live 4-byte buffer; overlapped is a local.
+        let mut ev = OverlappedEvent::new()?;
+        // SAFETY: `data` is a live 4-byte buffer; `ev.overlapped` is a local.
         let result = unsafe {
             sys::DeviceIoControl(
                 file.handle(),
@@ -179,7 +177,7 @@ mod windows_impl {
                 data.as_mut_ptr().cast::<c_void>(),
                 data.len() as u32,
                 std::ptr::null_mut(),
-                &mut overlapped,
+                &mut ev.overlapped,
             )
         };
         if result == 0 {
@@ -188,10 +186,10 @@ mod windows_impl {
                 return Err(error.into());
             }
             let mut transferred = 0_u32;
-            // SAFETY: `overlapped` describes the ioctl issued above and
+            // SAFETY: `ev.overlapped` describes the ioctl issued above and
             // `file.handle()` is the same overlapped device handle.
             sys::check(unsafe {
-                sys::GetOverlappedResult(file.handle(), &mut overlapped, &mut transferred, 1)
+                sys::GetOverlappedResult(file.handle(), &mut ev.overlapped, &mut transferred, 1)
             })?;
         }
         Ok(Version::from_bytes(data))

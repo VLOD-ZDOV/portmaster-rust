@@ -952,13 +952,23 @@ fn wireguard_profile_from_ini(
         "off" => 0,
         value => value.parse::<u16>().unwrap_or(0),
     };
+    let mut allowed_ips = wg_list(peer, "allowedips");
+    let addresses = wg_list(interface, "address");
+    if allowed_ips.is_empty() {
+        let has_v6 = addresses.iter().any(|a| a.contains(':'));
+        allowed_ips = if addresses.is_empty() || has_v6 {
+            vec!["0.0.0.0/0".to_string(), "::/0".to_string()]
+        } else {
+            vec!["0.0.0.0/0".to_string()]
+        };
+    }
     WireGuardProfile {
         secret_key,
         public_key,
         pre_shared_key: wg_one(peer, "presharedkey"),
         endpoint,
-        allowed_ips: wg_list(peer, "allowedips"),
-        addresses: wg_list(interface, "address"),
+        allowed_ips,
+        addresses,
         dns: wg_list(interface, "dns"),
         mtu,
         keep_alive,
@@ -1012,7 +1022,14 @@ fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, Pa
             .get("allowedips")
             .or_else(|| params.get("allowed_ips"))
             .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
-            .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]);
+            .unwrap_or_else(|| {
+                let has_v6 = addresses.iter().any(|a| a.contains(':'));
+                if addresses.is_empty() || has_v6 {
+                    vec!["0.0.0.0/0".to_string(), "::/0".to_string()]
+                } else {
+                    vec!["0.0.0.0/0".to_string()]
+                }
+            });
         let dns = params
             .get("dns")
             .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())

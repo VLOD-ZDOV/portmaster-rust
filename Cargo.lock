@@ -2116,6 +2116,7 @@ dependencies = [
  "pm-netutils",
  "pm-query",
  "pm-record",
+ "pm-winplatform",
  "psl",
  "quinn",
  "rcgen",

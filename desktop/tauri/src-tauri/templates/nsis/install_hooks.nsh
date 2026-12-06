@@ -70,7 +70,7 @@ var dataDir
   ;   4. Start Type: "2" for SERVICE_AUTO_START
   ;   5. Binary Path: Executable with arguments.
   ;   6 & 7. Dependencies and account info (empty uses defaults).
-  SimpleSC::InstallService "PortmasterCore" "Portmaster Core" 16 2 '"$INSTDIR\portmaster-core.exe" --log-dir=%PROGRAMDATA%\Portmaster\logs' "" "" ""
+  SimpleSC::InstallService "PortmasterCore" "Portmaster Core" 16 2 '"$INSTDIR\portmaster-core.exe" --bin-dir="$INSTDIR" --data-dir="$COMMONPROGRAMDATA\Portmaster" --log-dir="$COMMONPROGRAMDATA\Portmaster\logs"' "" "" ""
   Pop $0  ; returns error code (0 on success)
   ${If} $0 != 0
     SimpleSC::GetErrorMessage $0
@@ -80,6 +80,10 @@ var dataDir
   ${EndIf}
 
   SimpleSC::SetServiceDescription "PortmasterCore" "Portmaster Application Firewall - Core Service"
+  nsExec::ExecToLog 'sc.exe failure PortmasterCore reset= 60 actions= restart/2000/restart/5000/restart/10000'
+  Pop $0
+  SimpleSC::StartService "PortmasterCore" "" 30
+  Pop $0
 
   ; 
   ; Auto start the UI
@@ -161,6 +165,14 @@ var dataDir
   ${Else}
     DetailPrint "Service PortmasterCore removed successfully."
   ${EndIf}
+
+  DetailPrint "Stopping and removing kernel driver service"
+  SimpleSC::StopService "PortmasterKext" 1 30
+  Pop $0
+  SimpleSC::RemoveService "PortmasterKext"
+  Pop $0
+  nsExec::ExecToLog 'taskkill /F /IM portmaster-qt.exe /IM xray-rust.exe /IM winws.exe'
+  Pop $0
 !macroend
 
 ;--------------------------------------------------

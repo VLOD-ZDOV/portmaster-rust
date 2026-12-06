@@ -117,15 +117,27 @@ fn decompress_zip(data: &[u8]) -> Result<Vec<u8>> {
     read_limited(&mut file, "read file in zip")
 }
 
-/// Reads at most `MAX_UNPACK_SIZE` bytes from the reader, like Go's `CopyN`.
+/// Reads at most `MAX_UNPACK_SIZE` bytes from the reader, rejecting oversized payloads.
 fn read_limited(mut reader: impl Read, context: &str) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     reader
         .by_ref()
-        .take(crate::MAX_UNPACK_SIZE)
+        .take(crate::MAX_UNPACK_SIZE + 1)
         .read_to_end(&mut data)
         .map_err(|error| Error::Process(format!("{context}: {error}")))?;
+    if data.len() as u64 > crate::MAX_UNPACK_SIZE {
+        return Err(Error::Process(format!(
+            "{context}: unpacked payload exceeds {} bytes",
+            crate::MAX_UNPACK_SIZE
+        )));
+    }
     Ok(data)
+}
+
+fn append_temp_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 /// Downloads indexes and artifacts, like Go `Downloader`.
@@ -286,7 +298,7 @@ impl Downloader {
                 )));
             };
 
-            let temporary = destination.with_extension("download");
+            let temporary = append_temp_suffix(&destination, ".download");
             std::fs::write(&temporary, &artifact_data).map_err(|error| {
                 Error::Process(format!(
                     "write {} to temp file: {error}",
@@ -347,7 +359,7 @@ pub fn copy_and_check_sha256_sum(
         check_sha256_sum(&data, sha256sum)?;
     }
 
-    let temporary = destination.with_extension("copy");
+    let temporary = append_temp_suffix(destination, ".copy");
     std::fs::write(&temporary, &data)
         .map_err(|error| Error::Process(format!("write temp dst file: {error}")))?;
     set_file_mode(&temporary, mode);

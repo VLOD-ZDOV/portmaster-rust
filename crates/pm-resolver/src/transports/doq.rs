@@ -183,24 +183,26 @@ impl DoqResolver {
         let wire_bytes = query_msg.to_vec()?;
 
         for attempt in 0..2 {
-            let (conn, was_cached) = {
+            let (conn, conn_id, was_cached) = {
                 let mut guard = self.active.lock().await;
                 if let Some(existing) = guard.as_ref() {
                     if existing.conn.close_reason().is_none() {
-                        (existing.conn.clone(), true)
+                        (existing.conn.clone(), existing.conn.stable_id(), true)
                     } else {
                         existing.endpoint.close(0u32.into(), b"reconnect");
                         *guard = None;
                         let fresh = self.dial().await?;
                         let conn = fresh.conn.clone();
+                        let id = conn.stable_id();
                         *guard = Some(fresh);
-                        (conn, false)
+                        (conn, id, false)
                     }
                 } else {
                     let fresh = self.dial().await?;
                     let conn = fresh.conn.clone();
+                    let id = conn.stable_id();
                     *guard = Some(fresh);
-                    (conn, false)
+                    (conn, id, false)
                 }
             };
 
@@ -216,8 +218,10 @@ impl DoqResolver {
                 Ok(Err(err)) => {
                     {
                         let mut guard = self.active.lock().await;
-                        if let Some(old) = guard.take() {
-                            old.endpoint.close(0u32.into(), b"error");
+                        if guard.as_ref().is_some_and(|cur| cur.conn.stable_id() == conn_id) {
+                            if let Some(old) = guard.take() {
+                                old.endpoint.close(0u32.into(), b"error");
+                            }
                         }
                     }
                     if was_cached && attempt == 0 {
@@ -227,8 +231,10 @@ impl DoqResolver {
                 }
                 Err(_) => {
                     let mut guard = self.active.lock().await;
-                    if let Some(old) = guard.take() {
-                        old.endpoint.close(0u32.into(), b"timeout");
+                    if guard.as_ref().is_some_and(|cur| cur.conn.stable_id() == conn_id) {
+                        if let Some(old) = guard.take() {
+                            old.endpoint.close(0u32.into(), b"timeout");
+                        }
                     }
                     return Err(ResolveError::Timeout);
                 }

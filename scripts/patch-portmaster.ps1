@@ -38,13 +38,13 @@ function Invoke-PortmasterPatch {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]'Tls12'
     }
 
-    # Self-healing helper: ensure network & DNS are functional
+    # Self-healing helper: only used after PortmasterCore stops, or when downloads fail.
     function Repair-NetworkState {
-        # Unhang any orphaned kernel driver from previous crashed/stopped sessions
+        # Unhang any orphaned kernel driver left behind by a stopped/crashed session
         & sc.exe stop PortmasterKext 2>$null | Out-Null
         & sc.exe delete PortmasterKext 2>$null | Out-Null
 
-        # If internet is unreachable, reset adapter DNS to DHCP / default
+        # Only reset DNS to DHCP if the adapter is stuck pointing at Portmaster's local DNS (127.0.0.1 / ::1)
         $canConnect = $false
         try {
             $tcp = New-Object System.Net.Sockets.TcpClient
@@ -58,10 +58,17 @@ function Invoke-PortmasterPatch {
         } catch {}
 
         if (-not $canConnect) {
-            Write-Host "[*] Connectivity issue detected; resetting DNS to DHCP..." -ForegroundColor Yellow
-            Get-NetAdapter | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress -ResetServerAddresses -ErrorAction SilentlyContinue
-            & ipconfig /flushdns 2>$null | Out-Null
-            Start-Sleep -Seconds 1
+            $loopbackDnsAdapters = Get-DnsClientServerAddress -ErrorAction SilentlyContinue | Where-Object {
+                $_.ServerAddresses -and ($_.ServerAddresses | Where-Object { $_ -in @("127.0.0.1", "127.0.0.17", "::1") })
+            }
+            if ($loopbackDnsAdapters) {
+                Write-Host "[*] Connectivity issue detected with local Portmaster DNS; resetting affected adapters to DHCP..." -ForegroundColor Yellow
+                $loopbackDnsAdapters | ForEach-Object {
+                    Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue
+                }
+                & ipconfig /flushdns 2>$null | Out-Null
+                Start-Sleep -Seconds 1
+            }
         }
     }
 
@@ -71,9 +78,6 @@ function Invoke-PortmasterPatch {
         Write-Error "Administrator privileges are required. Please run PowerShell as Administrator."
         return
     }
-
-    # Pre-patch network self-healing
-    Repair-NetworkState
 
     $Repo = "VLOD-ZDOV/portmaster-rust"
     $InstallDir = "C:\Program Files\Portmaster"
@@ -154,6 +158,9 @@ function Invoke-PortmasterPatch {
 
         Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
+        & sc.exe stop PortmasterKext 2>$null | Out-Null
+        & sc.exe delete PortmasterKext 2>$null | Out-Null
+        Get-Process -Name "portmaster-core-rs", "portmaster-core", "portmaster-qt" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
         if (Test-Path (Join-Path $latestBackup "portmaster-core.exe")) {
             Copy-Item -Path (Join-Path $latestBackup "portmaster-core.exe") -Destination (Join-Path $InstallDir "portmaster-core.exe") -Force
@@ -162,8 +169,17 @@ function Invoke-PortmasterPatch {
             Get-Process -Name "*portmaster*" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notlike "*core*" } | Stop-Process -Force -ErrorAction SilentlyContinue
             Copy-Item -Path (Join-Path $latestBackup "portmaster.exe") -Destination (Join-Path $InstallDir "portmaster.exe") -Force
         }
+        if (Test-Path (Join-Path $latestBackup "qt\portmaster-qt.exe")) {
+            $qtBackupSrc = Join-Path $latestBackup "qt"
+            $qtDestDir = Join-Path $InstallDir "qt"
+            New-Item -ItemType Directory -Path $qtDestDir -Force | Out-Null
+            Copy-Item -Path (Join-Path $qtBackupSrc "*") -Destination $qtDestDir -Recurse -Force
+        }
         if (Test-Path (Join-Path $latestBackup "portmaster.zip")) {
             Copy-Item -Path (Join-Path $latestBackup "portmaster.zip") -Destination (Join-Path $InstallDir "portmaster.zip") -Force
+        }
+        if (Test-Path (Join-Path $latestBackup "assets.zip")) {
+            Copy-Item -Path (Join-Path $latestBackup "assets.zip") -Destination (Join-Path $InstallDir "assets.zip") -Force
         }
         foreach ($xbin in @("xray-rust.exe", "xray.exe")) {
             if (Test-Path (Join-Path $latestBackup $xbin)) {
@@ -363,6 +379,16 @@ function Invoke-PortmasterPatch {
         if (Test-Path $existingZip) {
             Copy-Item -Path $existingZip -Destination (Join-Path $currentBackup "portmaster.zip") -Force
         }
+        $existingAssetsZip = Join-Path $InstallDir "assets.zip"
+        if (Test-Path $existingAssetsZip) {
+            Copy-Item -Path $existingAssetsZip -Destination (Join-Path $currentBackup "assets.zip") -Force
+        }
+        $existingQtDir = Join-Path $InstallDir "qt"
+        if (Test-Path (Join-Path $existingQtDir "portmaster-qt.exe")) {
+            $qtBackupDest = Join-Path $currentBackup "qt"
+            New-Item -ItemType Directory -Path $qtBackupDest -Force | Out-Null
+            Copy-Item -Path (Join-Path $existingQtDir "*") -Destination $qtBackupDest -Recurse -Force
+        }
         foreach ($xbin in @("xray-rust.exe", "xray.exe")) {
             $existingXray = Join-Path $InstallDir $xbin
             if (Test-Path $existingXray) {
@@ -533,13 +559,17 @@ function Invoke-PortmasterPatch {
                     $kextTmp = Join-Path $tempDir "portmaster-kext.download"
                     if (Invoke-DownloadWithRetry -Uri $kextArtifact.URLs[0] -OutFile $kextTmp -Label "signed portmaster-kext.sys" -Required $false) {
                         if ($kextArtifact.URLs[0] -like "*.gz") {
-                            $fsIn = [System.IO.File]::OpenRead($kextTmp)
-                            $gz = New-Object System.IO.Compression.GzipStream($fsIn, [System.IO.Compression.CompressionMode]::Decompress)
-                            $fsOut = [System.IO.File]::Create($installKext)
-                            $gz.CopyTo($fsOut)
-                            $fsOut.Close()
-                            $gz.Close()
-                            $fsIn.Close()
+                            $fsIn = $null; $gz = $null; $fsOut = $null
+                            try {
+                                $fsIn = [System.IO.File]::OpenRead($kextTmp)
+                                $gz = New-Object System.IO.Compression.GzipStream($fsIn, [System.IO.Compression.CompressionMode]::Decompress)
+                                $fsOut = [System.IO.File]::Create($installKext)
+                                $gz.CopyTo($fsOut)
+                            } finally {
+                                if ($fsOut) { $fsOut.Dispose() }
+                                if ($gz) { $gz.Dispose() }
+                                if ($fsIn) { $fsIn.Dispose() }
+                            }
                         } else {
                             Copy-Item -Path $kextTmp -Destination $installKext -Force
                         }
@@ -602,14 +632,17 @@ function Invoke-PortmasterPatch {
             New-Service -Name $ServiceName -BinaryPathName $svcBinaryPath -DisplayName "Portmaster Core" -StartupType Automatic
             $serviceRunning = $true
         } else {
-            $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
-            if (Test-Path $svcRegPath) {
-                Set-ItemProperty -Path $svcRegPath -Name "ImagePath" -Value $svcBinaryPath
-            } else {
-                $escapedBinPath = $svcBinaryPath.Replace('"', '\"')
-                & sc.exe config $ServiceName binPath= $escapedBinPath | Out-Null
+            $escapedBinPath = $svcBinaryPath.Replace('"', '\"')
+            & sc.exe config $ServiceName binPath= $escapedBinPath | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+                if (Test-Path $svcRegPath) {
+                    Set-ItemProperty -Path $svcRegPath -Name "ImagePath" -Value $svcBinaryPath
+                }
             }
         }
+        # Ensure SCM automatically restarts the service on crash or RESTART_EXIT_CODE (23).
+        & sc.exe failure $ServiceName reset= 60 actions= restart/2000/restart/5000/restart/10000 2>$null | Out-Null
 
         # Register autostart shortcut in Registry for standalone installs
         $runKeyPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
@@ -691,7 +724,26 @@ function Invoke-PortmasterPatch {
         }
         if ($hasApp -and (Test-Path $launchExe)) {
             Write-Host "[*] Starting Portmaster tray UI ($launchExe)..." -ForegroundColor Gray
-            Start-Process -FilePath $launchExe -ArgumentList "--background", "--with-prompts", "--with-notifications"
+            # Launch via a temporary non-elevated scheduled task so the desktop UI does not inherit admin tokens.
+            $trayLaunched = $false
+            $taskName = "PortmasterTrayLaunch-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+            try {
+                $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                $taskCmd = "`"$launchExe`" --background --with-prompts --with-notifications"
+                & schtasks.exe /Create /TN $taskName /TR $taskCmd /SC ONCE /ST 00:00 /RU $currentUser /RL LIMITED /F 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    & schtasks.exe /Run /TN $taskName 2>$null | Out-Null
+                    if ($LASTEXITCODE -eq 0) {
+                        $trayLaunched = $true
+                    }
+                    & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+                }
+            } catch {
+                & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+            }
+            if (-not $trayLaunched) {
+                Start-Process -FilePath $launchExe -ArgumentList "--background", "--with-prompts", "--with-notifications"
+            }
         }
 
         Write-Host ""

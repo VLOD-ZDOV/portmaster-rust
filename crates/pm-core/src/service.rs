@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.51";
+pub const PORTMASTER_VERSION: &str = "2.2.52";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -228,6 +228,17 @@ impl Service {
                 "xray-rust.exe".to_string(),
                 "xray".to_string(),
                 "xray.exe".to_string(),
+                "zapret2".to_string(),
+                "zapret-flowseal".to_string(),
+                "rust-ui".to_string(),
+                "pilot-web".to_string(),
+                "qt".to_string(),
+                "portmaster-qt".to_string(),
+                "portmaster-qt.exe".to_string(),
+                "portmaster-core-rs".to_string(),
+                "portmaster-core-rs.exe".to_string(),
+                "portmaster-core-go".to_string(),
+                "portmaster-core-go.exe".to_string(),
             ],
             index_urls: pm_updates::binary_update_url_list("stable"),
             index_file: "index.json".to_string(),
@@ -519,7 +530,12 @@ impl Service {
         let parsed_addr: std::net::SocketAddr = listen_address
             .parse()
             .map_err(|error| anyhow::anyhow!("invalid listen address {listen_address}: {error}"))?;
-        let keep_api_port_open = config.get_as_bool(CFG_KEEP_API_PORT_OPEN, true)();
+        let keep_api_port_open = if cfg!(unix) {
+            config.get_as_bool(CFG_KEEP_API_PORT_OPEN, true)()
+        } else {
+            // Non-Unix builds have no Unix socket IPC; disabling TCP would cut off all UIs.
+            true
+        };
         let (initial_listener, local_addr) = if keep_api_port_open {
             let listener = crate::ui::bind_tcp_listener(parsed_addr).map_err(|error| {
                 anyhow::anyhow!("failed to bind api socket on {listen_address}: {error}")
@@ -872,7 +888,6 @@ impl Service {
             .register_api(&api)
             .map_err(|error| anyhow::anyhow!("register zapret api: {error}"))?;
         zapret.sync_app_overrides(firewall.profiles.collect_zapret_overrides());
-        zapret.start_if_enabled();
 
         // Watch for external changes to `spn/enable` / `xray/*` (e.g. from UI, CLI, or tray)
         let xray_watcher = Arc::clone(&xray);
@@ -928,7 +943,7 @@ impl Service {
                                 recovery_failures = 0;
                             } else {
                                 tracing::warn!(recovery_failures, "xray process is not running while spn/enable is true; reconnecting");
-                                match xray_watcher.connect_last() {
+                                match xray_watcher.connect_last_for_recovery() {
                                     Ok(status) if status.connected => {
                                         stable_since = Some(std::time::Instant::now());
                                         last_state = true;
@@ -1190,6 +1205,7 @@ impl Service {
         let update_module = Arc::clone(&self.filter_lists_module);
         let update_lists = Arc::clone(&self.filter_lists);
         let update_geoip = Arc::clone(&self.geoip);
+        let zapret_refresh = Arc::clone(&self.zapret);
         let mut changes = self
             .profile_changes
             .lock()
@@ -1197,6 +1213,28 @@ impl Service {
             .take()
             .ok_or_else(|| anyhow::anyhow!("service is already running"))?;
         let refresher = tokio::spawn(async move {
+            #[derive(PartialEq, Eq)]
+            struct ZapretCfg {
+                enable: bool,
+                flavor: String,
+                active_profile: String,
+                game_filter: bool,
+                custom_hostlist: Vec<String>,
+                exclude_hostlist: Vec<String>,
+            }
+            let read_zapret_cfg = |cfg: &Arc<Config>| ZapretCfg {
+                enable: cfg.get_as_bool(pm_zapret::CFG_ZAPRET_ENABLE, false)(),
+                flavor: cfg.get_as_string(pm_zapret::CFG_ZAPRET_FLAVOR, "zapret2")(),
+                active_profile: cfg.get_as_string(
+                    pm_zapret::CFG_ZAPRET_ACTIVE_PROFILE,
+                    "zapret2-youtube-discord-multisplit",
+                )(),
+                game_filter: cfg.get_as_bool(pm_zapret::CFG_ZAPRET_GAME_FILTER, false)(),
+                custom_hostlist: cfg.get_as_string_array(pm_zapret::CFG_ZAPRET_CUSTOM_HOSTLIST, &[])(),
+                exclude_hostlist: cfg.get_as_string_array(pm_zapret::CFG_ZAPRET_EXCLUDE_HOSTLIST, &[])(),
+            };
+            let mut prev_zapret = read_zapret_cfg(&config);
+
             while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
                 changes.recv().await
             {
@@ -1213,7 +1251,12 @@ impl Service {
                 // reparse core/apiKeys on every config change so keys added or
                 // removed via the settings UI take effect without a restart.
                 api_for_keys.update_api_keys(&config.get_as_string_array(CFG_API_KEYS, &[])());
-                port_ctrl_refresh.set_keep_open(config.get_as_bool(CFG_KEEP_API_PORT_OPEN, true)());
+                let keep_open = if cfg!(unix) {
+                    config.get_as_bool(CFG_KEEP_API_PORT_OPEN, true)()
+                } else {
+                    true
+                };
+                port_ctrl_refresh.set_keep_open(keep_open);
                 firewall_env.refresh_options(&config);
                 if let Err(error) = firewall_profiles.refresh() {
                     tracing::warn!(%error, "profile: failed to reload local profiles");
@@ -1258,6 +1301,22 @@ impl Service {
                     config.get_as_bool("filter/dnsQueryInterception", true)(),
                     resolver_for_compat.is_disabled(),
                 );
+                let curr_zapret = read_zapret_cfg(&config);
+                if curr_zapret != prev_zapret {
+                    prev_zapret = curr_zapret;
+                    let zap = Arc::clone(&zapret_refresh);
+                    let enable = prev_zapret.enable;
+                    tokio::task::spawn_blocking(move || {
+                        let running = zap.manager.is_running();
+                        if !enable && running {
+                            zap.manager.stop();
+                        } else if enable {
+                            if let Err(err) = zap.restart() {
+                                tracing::warn!(%err, "zapret: failed to apply updated config");
+                            }
+                        }
+                    });
+                }
             }
         });
 
@@ -1644,6 +1703,12 @@ impl Service {
         self.interop_env
             .set_interception_started(self.firewall.is_running());
 
+        // Start Zapret only after firewall iptables chains exist so activate() does not flush them.
+        {
+            let zapret_start = Arc::clone(&self.zapret);
+            let _ = tokio::task::spawn_blocking(move || zapret_start.start_if_enabled()).await;
+        }
+
         // Publish readiness only now that the API is fully wired and packet
         // interception startup has been attempted. A failed start (for example
         // without root privileges) is not fatal: the core keeps serving the
@@ -1706,8 +1771,9 @@ impl Service {
         self.split_proxies.stop();
         self.compat.stop();
 
-        // 2. Stop Xray: stop child process, kill process tree on Windows, clean temporary config files
+        // 2. Stop Xray & Zapret: stop child processes and clean temporary rules/files
         self.xray.stop();
+        self.zapret.shutdown();
 
         // 3. Stop DNS: stop systemd DNS monitor, stop DNS nameserver listeners (closing port 53) and resolver
         self.stop_dns_monitor();
@@ -1751,7 +1817,7 @@ impl Service {
         self.split_proxies.stop();
         self.compat.stop();
         self.xray.stop();
-        self.zapret.stop();
+        self.zapret.shutdown();
         self.stop_dns_monitor();
         self.dns.shutdown().await;
         if let Some(archives) = self.api.ui_archives() {
@@ -1774,7 +1840,7 @@ impl Service {
         self.split_proxies.stop();
         self.compat.stop();
         self.xray.stop();
-        self.zapret.stop();
+        self.zapret.shutdown();
         self.stop_dns_monitor();
         self.dns.stop();
         if let Some(archives) = self.api.ui_archives() {

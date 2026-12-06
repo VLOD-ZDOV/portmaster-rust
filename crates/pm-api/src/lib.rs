@@ -668,7 +668,7 @@ impl Api {
             headers.insert(
                 http::HeaderName::from_static("content-security-policy"),
                 HeaderValue::from_static(
-                    "default-src 'self'; connect-src https://*.safing.io 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:",
+                    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src https://*.safing.io 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:",
                 ),
             );
         }

@@ -16,7 +16,7 @@ mod windows_impl {
         IOCTL_GET_CONNECTIONS_STAT, IOCTL_GET_PAYLOAD, IOCTL_RECV_VERDICT_REQ, IOCTL_SET_VERDICT,
         IOCTL_SHUTDOWN_REQUEST, IOCTL_UPDATE_VERDICT,
     };
-    use crate::sys::{self, Handle, Overlapped};
+    use crate::sys::{self, Handle, OverlappedEvent};
     use crate::{Error, Result};
 
     /// Maximum number of connection statistics returned in one ioctl.
@@ -173,7 +173,7 @@ mod windows_impl {
         input: Option<&[u8]>,
         output: Option<&mut [u8]>,
     ) -> Result<u32> {
-        let mut overlapped = Overlapped::default();
+        let mut ev = OverlappedEvent::new()?;
         let in_ptr = input.map_or(ptr::null_mut(), |bytes| bytes.as_ptr() as *mut c_void);
         let in_size = input.map_or(0, |bytes| bytes.len() as u32);
         let out_ptr = output.as_deref().map_or(ptr::null_mut(), |bytes| {
@@ -182,10 +182,10 @@ mod windows_impl {
         let out_size = output.as_deref().map_or(0, |bytes| bytes.len() as u32);
 
         // SAFETY: pointer/size pairs are either null+0 or derived from live
-        // slices that outlive the call; `overlapped` is local and alive.
+        // slices that outlive the call; `ev.overlapped` is local and alive.
         let result = unsafe {
             sys::DeviceIoControl(
-                handle, code, in_ptr, in_size, out_ptr, out_size, ptr::null_mut(), &mut overlapped,
+                handle, code, in_ptr, in_size, out_ptr, out_size, ptr::null_mut(), &mut ev.overlapped,
             )
         };
         if result == 0 {
@@ -196,10 +196,10 @@ mod windows_impl {
         }
 
         let mut bytes_returned = 0_u32;
-        // SAFETY: `overlapped` belongs to the completed (or pending) ioctl and
+        // SAFETY: `ev.overlapped` belongs to the completed (or pending) ioctl and
         // `handle` is the same device handle used to issue it.
         sys::check(unsafe {
-            sys::GetOverlappedResult(handle, &mut overlapped, &mut bytes_returned, 1)
+            sys::GetOverlappedResult(handle, &mut ev.overlapped, &mut bytes_returned, 1)
         })?;
         Ok(bytes_returned)
     }

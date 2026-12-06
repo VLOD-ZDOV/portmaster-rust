@@ -34,15 +34,16 @@ pub struct PortAPI {
 /// The map type used to store message subscribers.
 type SubscriberMap = RwLock<HashMap<usize, Sender<Response>>>;
 
-/// Locate Portmaster's local Unix Domain Socket (`api.sock`), if present.
+/// Locate Portmaster's local Unix Domain Socket (`api.sock`) candidates, if present.
 #[cfg(unix)]
-pub fn find_api_socket() -> Option<std::path::PathBuf> {
+pub fn find_api_sockets() -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
     if let Ok(custom) = std::env::var("PORTMASTER_API_SOCKET") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             let p = std::path::PathBuf::from(trimmed);
             if p.exists() {
-                return Some(p);
+                found.push(p);
             }
         }
     }
@@ -53,11 +54,17 @@ pub fn find_api_socket() -> Option<std::path::PathBuf> {
     ];
     for c in candidates {
         let p = std::path::PathBuf::from(c);
-        if p.exists() {
-            return Some(p);
+        if p.exists() && !found.contains(&p) {
+            found.push(p);
         }
     }
-    None
+    found
+}
+
+/// Locate Portmaster's primary local Unix Domain Socket (`api.sock`), if present.
+#[cfg(unix)]
+pub fn find_api_socket() -> Option<std::path::PathBuf> {
+    find_api_sockets().into_iter().next()
 }
 
 #[cfg(unix)]
@@ -65,10 +72,14 @@ fn post_api_port_lease(lease: &str) {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
-    let Some(sock) = find_api_socket() else {
-        return;
-    };
-    let Ok(mut stream) = UnixStream::connect(&sock) else {
+    let mut stream_opt = None;
+    for sock in find_api_sockets() {
+        if let Ok(stream) = UnixStream::connect(&sock) {
+            stream_opt = Some(stream);
+            break;
+        }
+    }
+    let Some(mut stream) = stream_opt else {
         return;
     };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(600)));
@@ -135,12 +146,14 @@ pub async fn connect(uri: &str) -> Result<PortAPI, Error> {
         Ok((client, _)) => Ok(spawn_ws_loop(client)),
         Err(tcp_err) => {
             #[cfg(unix)]
-            if let Some(sock_path) = find_api_socket() {
+            for sock_path in find_api_sockets() {
                 if let Ok(unix_stream) = tokio::net::UnixStream::connect(&sock_path).await {
-                    let (client, _) = ClientBuilder::from_uri(parsed)
+                    if let Ok((client, _)) = ClientBuilder::from_uri(parsed.clone())
                         .connect_on(unix_stream)
-                        .await?;
-                    return Ok(spawn_ws_loop(client));
+                        .await
+                    {
+                        return Ok(spawn_ws_loop(client));
+                    }
                 }
             }
             Err(tcp_err)

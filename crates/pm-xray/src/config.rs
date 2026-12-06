@@ -550,18 +550,34 @@ fn build_inbound(tag: &str, inbound: InboundProtocol, port: u16) -> Value {
     })
 }
 
+fn is_catch_all_cidr(s: &str) -> bool {
+    let t = s.trim();
+    t == "0.0.0.0/0" || t == "::/0"
+}
+
+fn specific_wg_ips(allowed_ips: &[String]) -> Vec<String> {
+    allowed_ips
+        .iter()
+        .filter(|cidr| !is_catch_all_cidr(cidr))
+        .cloned()
+        .collect()
+}
+
 fn wg_dns_servers(profile: &ParsedProfile) -> Vec<String> {
     let wg = profile.wireguard.as_ref().expect("wireguard profile");
     if wg.dns.is_empty() {
-        [
-            "1.1.1.1",
-            "1.0.0.1",
-            "2606:4700:4700::1111",
-            "2606:4700:4700::1001",
-        ]
-        .iter()
-        .map(|ip| (*ip).to_string())
-        .collect()
+        let has_v6 = wg.addresses.iter().any(|a| a.contains(':'));
+        if has_v6 {
+            ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
+                .iter()
+                .map(|ip| (*ip).to_string())
+                .collect()
+        } else {
+            ["1.1.1.1", "1.0.0.1"]
+                .iter()
+                .map(|ip| (*ip).to_string())
+                .collect()
+        }
     } else {
         wg.dns.clone()
     }
@@ -604,15 +620,28 @@ pub fn generate_config_with_extras(
     let mut inbounds = vec![build_inbound("socks-in", inbound, inbound_port)];
     let mut extra_outbounds = Vec::new();
     let mut extra_rules = Vec::new();
-    // WireGuard AllowedIPs from a node's own inbound take precedence over `- LAN`
-    // direct rules, so remote private networks behind the peer stay reachable.
+    // WireGuard DNS servers (often private peer IPs) must route into the tunnel
+    // BEFORE `- LAN` (geoip:private) even for Xray's own internal DNS queries
+    // which carry no `inboundTag`. Non-catch-all AllowedIPs (e.g. remote LAN
+    // subnets, excluding 0.0.0.0/0 and ::/0) also precede `- LAN`.
+    let mut wg_dns_rules = Vec::new();
     let mut wg_priority_rules = Vec::new();
     if let Some(wg) = profile.wireguard.as_ref().filter(|_| is_wireguard) {
-        if !wg.allowed_ips.is_empty() {
+        if let Some(ref servers) = dns_servers {
+            if !servers.is_empty() {
+                wg_dns_rules.push(json!({
+                    "type": "field",
+                    "ip": servers,
+                    "outboundTag": "proxy",
+                }));
+            }
+        }
+        let specific = specific_wg_ips(&wg.allowed_ips);
+        if !specific.is_empty() {
             wg_priority_rules.push(json!({
                 "type": "field",
                 "inboundTag": ["socks-in"],
-                "ip": wg.allowed_ips,
+                "ip": specific,
                 "outboundTag": "proxy",
             }));
         }
@@ -643,16 +672,27 @@ pub fn generate_config_with_extras(
         any_fragment |= extra_fragment;
         if extra_profile.protocol == Protocol::Wireguard {
             any_wireguard = true;
-            if let Some(wg) = extra_profile.wireguard.as_ref().filter(|wg| !wg.allowed_ips.is_empty()) {
-                wg_priority_rules.push(json!({
+            let extra_dns = wg_dns_servers(&extra_profile);
+            if !extra_dns.is_empty() {
+                wg_dns_rules.push(json!({
                     "type": "field",
-                    "inboundTag": [in_tag.clone()],
-                    "ip": wg.allowed_ips,
+                    "ip": extra_dns,
                     "outboundTag": out_tag.clone(),
                 }));
             }
+            if let Some(wg) = extra_profile.wireguard.as_ref() {
+                let specific = specific_wg_ips(&wg.allowed_ips);
+                if !specific.is_empty() {
+                    wg_priority_rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [in_tag.clone()],
+                        "ip": specific,
+                        "outboundTag": out_tag.clone(),
+                    }));
+                }
+            }
             if dns_servers.is_none() {
-                dns_servers = Some(wg_dns_servers(&extra_profile));
+                dns_servers = Some(extra_dns);
             }
         }
         if extra_node.ignore_lan {
@@ -734,7 +774,8 @@ pub fn generate_config_with_extras(
         }
     }
 
-    let mut routing_rules = wg_priority_rules;
+    let mut routing_rules = wg_dns_rules;
+    routing_rules.extend(wg_priority_rules);
     routing_rules.extend(direct_or_block_rules);
     routing_rules.extend(extra_rules);
     routing_rules.extend(proxy_rules);
@@ -1014,5 +1055,63 @@ mod tests {
             assert!(matches!(err, Error::Config(_)), "{bad}: {err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wireguard_routing_preserves_direct_rules_and_protects_private_dns() {
+        let ini = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.64.0.2/32\nDNS = 10.64.0.1\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 1.2.3.4:51820\n";
+        let rules = vec![
+            "- LAN".to_string(),
+            "- ya.ru".to_string(),
+            "+ .example.com".to_string(),
+        ];
+        let cfg = generate_config_full(&node(ini), 1080, InboundProtocol::Socks, 0, Some(&rules)).unwrap();
+        let routing_rules = cfg["routing"]["rules"].as_array().unwrap();
+
+        // Rule 0: private WG DNS server (10.64.0.1) without inboundTag so Xray internal DNS matches.
+        assert_eq!(routing_rules[0]["ip"], json!(["10.64.0.1"]));
+        assert_eq!(routing_rules[0]["outboundTag"], "proxy");
+        assert!(routing_rules[0].get("inboundTag").is_none());
+
+        // Catch-all 0.0.0.0/0 must NOT appear before `- LAN` / `- ya.ru`.
+        let lan_pos = routing_rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "direct"
+                    && r["ip"].as_array().is_some_and(|a| a.contains(&json!("192.168.0.0/16")))
+            })
+            .expect("direct LAN rule present");
+        let fallback_pos = routing_rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "proxy"
+                    && r["ip"].as_array().is_some_and(|a| a.contains(&json!("0.0.0.0/0")))
+            })
+            .expect("WG catch-all fallback rule present");
+        assert!(
+            fallback_pos > lan_pos,
+            "catch-all 0.0.0.0/0 rule ({fallback_pos}) must come AFTER `- LAN` ({lan_pos})"
+        );
+    }
+
+    #[test]
+    fn wireguard_ipv4_only_defaults_to_ipv4_dns_and_preserves_specific_allowed_ips() {
+        let ini = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nAllowedIPs = 10.99.0.0/16\nEndpoint = 1.2.3.4:51820\n";
+        let rules = vec!["- LAN".to_string()];
+        let cfg = generate_config_full(&node(ini), 1080, InboundProtocol::Socks, 0, Some(&rules)).unwrap();
+        assert_eq!(cfg["dns"]["servers"], json!(["1.1.1.1", "1.0.0.1"]));
+        let routing_rules = cfg["routing"]["rules"].as_array().unwrap();
+        let spec_pos = routing_rules
+            .iter()
+            .position(|r| r["outboundTag"] == "proxy" && r["ip"] == json!(["10.99.0.0/16"]))
+            .expect("specific WG subnet rule present");
+        let lan_pos = routing_rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "direct"
+                    && r["ip"].as_array().is_some_and(|a| a.contains(&json!("192.168.0.0/16")))
+            })
+            .expect("direct LAN rule present");
+        assert!(spec_pos < lan_pos, "specific WG subnet must precede `- LAN`");
     }
 }

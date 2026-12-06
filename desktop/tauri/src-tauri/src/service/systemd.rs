@@ -104,16 +104,13 @@ impl ServiceManager for SystemdServiceManager {
             }
 
             Err(e) => {
-                if let ServiceManagerError::Other(_err, ref output) = e {
-                    let mut copy = output.to_owned();
-                    trim_newline(&mut copy);
-
-                    if copy == "inactive" {
-                        return Ok(StatusResult::Stopped);
+                let state = match e {
+                    ServiceManagerError::Other(_err, ref output) => output.trim().to_string(),
+                    _ => {
+                        error!("failed to run 'systemctl is-active': {}", e);
+                        String::new()
                     }
-                } else {
-                    error!("failed to run 'systemctl is-active': {}", e);
-                }
+                };
 
                 // Failed to check if the unit is running
                 match systemctl("cat", name, false) {
@@ -129,16 +126,14 @@ impl ServiceManager for SystemdServiceManager {
                     }
 
                     // Any other error type means something went completely wrong while running systemctl altogether.
-                    Err(e) => Err(e),
+                    Err(err) => Err(err),
 
-                    // Fine, systemctl cat worked so if the output is "inactive" we know the service is installed
-                    // but stopped.
+                    // Unit exists: treat inactive/failed/deactivating/activating as Stopped so UI can start it.
                     Ok(_) => {
-                        // Unit seems to be installed so check the output of result
-                        let mut stderr = e.to_string();
-                        trim_newline(&mut stderr);
-
-                        if stderr == "inactive" {
+                        if matches!(
+                            state.as_str(),
+                            "inactive" | "failed" | "deactivating" | "activating" | "dead"
+                        ) {
                             Ok(StatusResult::Stopped)
                         } else {
                             Err(e)

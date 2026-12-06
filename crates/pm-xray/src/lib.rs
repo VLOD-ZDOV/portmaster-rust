@@ -1771,9 +1771,13 @@ impl Xray {
     pub fn check_node_speed_with_mode(
         &self,
         node_id: &str,
-        mode: PingMode,
+        mut mode: PingMode,
     ) -> Result<LatencyResult> {
         let node = self.store.get_node(node_id)?;
+        // WireGuard is UDP-only, so TCP ping targets a closed TCP port on the WG endpoint.
+        if matches!(node.protocol, crate::model::Protocol::Wireguard) && mode == PingMode::Tcp {
+            mode = PingMode::Icmp;
+        }
         if node.address.trim().is_empty() || node.port == 0 {
             return Err(Error::InvalidRequest(
                 "node has no address or port to check".into(),
@@ -2695,12 +2699,25 @@ impl Xray {
         node_id: &str,
         inbound_port_override: Option<u16>,
     ) -> Result<XrayStatus> {
+        self.connect_node_inner(node_id, inbound_port_override, true)
+    }
+
+    fn connect_node_inner(
+        self: &Arc<Self>,
+        node_id: &str,
+        inbound_port_override: Option<u16>,
+        reset_on_error: bool,
+    ) -> Result<XrayStatus> {
         if !self.is_enabled() {
-            self.reset_vpn_config();
+            if reset_on_error {
+                self.reset_vpn_config();
+            }
             return Err(crate::Error::Disabled);
         }
         if !self.manager.binary_available() {
-            self.reset_vpn_config();
+            if reset_on_error {
+                self.reset_vpn_config();
+            }
             return Err(crate::Error::Process(format!("binary not found: {XRAY_BINARY_NAME}")));
         }
 
@@ -2713,7 +2730,9 @@ impl Xray {
                     self.store.clear_last_node();
                 }
                 self.store.clear_active();
-                self.reset_vpn_config();
+                if reset_on_error {
+                    self.reset_vpn_config();
+                }
                 return Err(error);
             }
         };
@@ -2731,7 +2750,9 @@ impl Xray {
             &extra_nodes,
         ) {
             self.store.clear_active();
-            self.reset_vpn_config();
+            if reset_on_error {
+                self.reset_vpn_config();
+            }
             return Err(error);
         }
 
@@ -2766,7 +2787,20 @@ impl Xray {
                 self.reset_vpn_config();
                 crate::Error::Process("no previous active node found to connect".into())
             })?;
-        self.connect_node(&node_id, None)
+        self.connect_node_inner(&node_id, None, true)
+    }
+
+    /// Reconnects to the last active node during health recovery without clearing `spn/enable`
+    /// on transient failures so the core retry counter can reach its threshold.
+    pub fn connect_last_for_recovery(self: &Arc<Self>) -> Result<XrayStatus> {
+        if !self.is_enabled() {
+            return Err(crate::Error::Disabled);
+        }
+        let node_id = self
+            .store
+            .last_node_id()
+            .ok_or_else(|| crate::Error::Process("no previous active node found to connect".into()))?;
+        self.connect_node_inner(&node_id, None, false)
     }
 
     /// Disconnects Xray and resets proxy/spn config while preserving last_node_id in database.

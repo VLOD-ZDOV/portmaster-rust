@@ -25,7 +25,7 @@ impl Endpoint {
                 _ => no_match(),
             },
             EndpointKind::IpRange(net) => match entity.ip {
-                Some(eip) if net.contains(eip) => {
+                Some(eip) if net.contains(eip.to_canonical()) => {
                     self.result(entity, net.to_string(), "IP is in", None)
                 }
                 _ => no_match(),

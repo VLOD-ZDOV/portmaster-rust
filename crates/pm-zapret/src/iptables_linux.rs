@@ -94,6 +94,19 @@ fn cleanup_table_family(bin: &str) {
     delete_rule_all(
         bin,
         "mangle",
+        "PORTMASTER-INGEST-OUTPUT",
+        &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
+    );
+    delete_rule_all(
+        bin,
+        "filter",
+        "PORTMASTER-FILTER",
+        &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
+    );
+    // Clean up legacy top-level OUTPUT bypass rules if present from earlier versions.
+    delete_rule_all(
+        bin,
+        "mangle",
         "OUTPUT",
         &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
     );
@@ -167,26 +180,12 @@ pub fn apply_slot_rules(slots: &[(u8, String, String)]) {
             return;
         }
         for bin in ["iptables", "ip6tables"] {
-            // 1. Ensure reinjected/fake packets marked with 0x40000000 bypass Portmaster filtering.
-            ensure_rule_at_top(
-                bin,
-                "mangle",
-                "OUTPUT",
-                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
-            );
-            ensure_rule_at_top(
-                bin,
-                "filter",
-                "OUTPUT",
-                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
-            );
-
-            // 2. Create and link PORTMASTER-ZAPRET in mangle POSTROUTING.
+            // 1. Create and link PORTMASTER-ZAPRET in mangle POSTROUTING.
             let _ = run_ipt(bin, &["-t", "mangle", "-N", CHAIN_ZAPRET]);
             let _ = run_ipt(bin, &["-t", "mangle", "-F", CHAIN_ZAPRET]);
             ensure_rule_at_top(bin, "mangle", "POSTROUTING", &["-j", CHAIN_ZAPRET]);
 
-            // 3. Wire per-slot connmark bypass & NFQUEUE dispatch.
+            // 2. Wire per-slot connmark bypass & NFQUEUE dispatch.
             for (slot, tcp_ports, udp_ports) in slots {
                 let mark_str = (ZAPRET_MARK_BASE + u32::from(*slot)).to_string();
                 let qnum_str = (ZAPRET_MARK_BASE + u32::from(*slot)).to_string();
@@ -309,6 +308,22 @@ pub fn apply_slot_rules(slots: &[(u8, String, String)]) {
                     );
                 }
             }
+
+            // 3. Ensure reinjected/fake packets marked with 0x40000000 sit at Rule #1 inside
+            // Portmaster chains so ensure_jump_rules_at_top() never displaces them or leaks
+            // 0x40000000 into CONNMARK --save-mark / --restore-mark.
+            ensure_rule_at_top(
+                bin,
+                "mangle",
+                "PORTMASTER-INGEST-OUTPUT",
+                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
+            );
+            ensure_rule_at_top(
+                bin,
+                "filter",
+                "PORTMASTER-FILTER",
+                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
+            );
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -333,13 +348,13 @@ pub fn set_autotune_probe_rules(target_ips: &[String], enable: bool) {
             ensure_rule_at_top(
                 bin,
                 "mangle",
-                "OUTPUT",
+                "PORTMASTER-INGEST-OUTPUT",
                 &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
             );
             ensure_rule_at_top(
                 bin,
                 "filter",
-                "OUTPUT",
+                "PORTMASTER-FILTER",
                 &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
             );
             let _ = run_ipt(bin, &["-t", "mangle", "-N", "PORTMASTER-ZAPRET-TUNE"]);

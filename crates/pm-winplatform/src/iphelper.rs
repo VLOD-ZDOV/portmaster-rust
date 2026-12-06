@@ -527,8 +527,20 @@ pub struct WinAdapter {
     pub mac: Option<String>,
     pub unicast_addresses: Vec<(IpAddr, u8)>,
     pub gateways: Vec<IpAddr>,
+    pub dns_servers: Vec<IpAddr>,
     pub ipv4_metric: u32,
     pub ipv6_metric: u32,
+}
+
+#[cfg(windows)]
+fn is_site_local_ipv6_dns_placeholder(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => matches!(
+            v6.segments(),
+            [0xfec0, 0, 0, 0xffff, 0, 0, 0, 1..=3]
+        ),
+        IpAddr::V4(_) => false,
+    }
 }
 
 #[cfg(windows)]
@@ -542,6 +554,7 @@ pub fn get_adapters() -> Result<Vec<WinAdapter>> {
     let mut size: u32 = 16384;
     let mut buf: Vec<u8> = vec![0u8; size as usize];
     let flags = GAA_FLAG_INCLUDE_GATEWAYS;
+    let mut succeeded = false;
 
     for _ in 0..MAX_TRIES {
         let ret = unsafe {
@@ -560,7 +573,14 @@ pub fn get_adapters() -> Result<Vec<WinAdapter>> {
         if ret != NO_ERROR {
             return Err(TableError::Unexpected { code: ret });
         }
+        succeeded = true;
         break;
+    }
+
+    if !succeeded {
+        return Err(TableError::Unexpected {
+            code: ERROR_BUFFER_OVERFLOW,
+        });
     }
 
     let mut adapters = Vec::new();
@@ -615,6 +635,18 @@ pub fn get_adapters() -> Result<Vec<WinAdapter>> {
                 gw_curr = gw_ref.Next;
             }
 
+            let mut dns_servers = Vec::new();
+            let mut dns_curr = addr_ref.FirstDnsServerAddress;
+            while !dns_curr.is_null() {
+                let dns_ref = &*dns_curr;
+                if let Some(ip) = sockaddr_to_ip(dns_ref.Address.lpSockaddr) {
+                    if !is_site_local_ipv6_dns_placeholder(ip) && !dns_servers.contains(&ip) {
+                        dns_servers.push(ip);
+                    }
+                }
+                dns_curr = dns_ref.Next;
+            }
+
             adapters.push(WinAdapter {
                 name,
                 friendly_name,
@@ -627,6 +659,7 @@ pub fn get_adapters() -> Result<Vec<WinAdapter>> {
                 mac,
                 unicast_addresses,
                 gateways,
+                dns_servers,
                 ipv4_metric: addr_ref.Ipv4Metric,
                 ipv6_metric: addr_ref.Ipv6Metric,
             });

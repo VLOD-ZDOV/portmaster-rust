@@ -99,7 +99,11 @@ pub(crate) async fn resolve_peers(
     port: u16,
     timeout: Duration,
 ) -> io::Result<Vec<SocketAddr>> {
-    let target = format!("{}:{}", host, port);
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    };
     let addresses = tokio::time::timeout(timeout, tokio::net::lookup_host(target.as_str()))
         .await
         .map_err(|_| timeout_error("proxy address resolution timed out"))??;

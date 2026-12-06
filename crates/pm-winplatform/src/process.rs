@@ -18,6 +18,46 @@ pub struct WinProcessInfo {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
+pub fn get_process_created_at(pid: u32) -> Option<i64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 || pid == 4 {
+        return Some(0);
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let intervals = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+        if intervals > 116_444_736_000_000_000 {
+            Some(((intervals - 116_444_736_000_000_000) / 10_000) as i64)
+        } else {
+            Some(0)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_process_created_at(_pid: u32) -> Option<i64> {
+    None
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
 pub fn get_process_info(pid: u32) -> Option<WinProcessInfo> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{

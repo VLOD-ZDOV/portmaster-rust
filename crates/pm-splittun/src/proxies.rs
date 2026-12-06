@@ -72,8 +72,14 @@ impl Proxies {
     ) -> Result<(), String> {
         self.stop();
 
-        let decider: SharedDecider = Arc::new(move |_local: SocketAddr, peer: SocketAddr| {
-            let request = queue.consume(&peer.to_string())?;
+        let tcp_queue = Arc::clone(&queue);
+        let tcp_decider: SharedDecider = Arc::new(move |_local: SocketAddr, peer: SocketAddr| {
+            let request = tcp_queue.consume_proto(protocol::TCP, &peer.to_string())?;
+            Ok(Decision::new(request.dest_ip, request.dest_port).with_binding(request.binding))
+        });
+        let udp_queue = queue;
+        let udp_decider: SharedDecider = Arc::new(move |_local: SocketAddr, peer: SocketAddr| {
+            let request = udp_queue.consume_proto(protocol::UDP, &peer.to_string())?;
             Ok(Decision::new(request.dest_ip, request.dest_port).with_binding(request.binding))
         });
 
@@ -97,14 +103,14 @@ impl Proxies {
         let result: Result<(), String> = async {
             let tcp4 = TcpProxy::bind(
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-                Arc::clone(&decider),
+                Arc::clone(&tcp_decider),
                 TcpProxyConfig::default(),
             )
             .await
             .map_err(|error| format!("failed to start TCPv4 proxy: {error}"))?;
             let udp4 = UdpProxy::bind(
                 SocketAddr::new(udp4_ip, port),
-                Arc::clone(&decider),
+                Arc::clone(&udp_decider),
                 UdpProxyConfig::default(),
             )
             .await
@@ -113,7 +119,7 @@ impl Proxies {
             let (tcp6, udp6) = if env.ipv6_enabled() {
                 let tcp6 = match TcpProxy::bind(
                     SocketAddr::new(IpAddr::V6(tcp6_ip), port),
-                    Arc::clone(&decider),
+                    Arc::clone(&tcp_decider),
                     TcpProxyConfig::default(),
                 )
                 .await
@@ -126,7 +132,7 @@ impl Proxies {
                 };
                 let udp6 = match UdpProxy::bind(
                     SocketAddr::new(udp6_ip, port),
-                    Arc::clone(&decider),
+                    Arc::clone(&udp_decider),
                     UdpProxyConfig::default(),
                 )
                 .await
@@ -280,12 +286,19 @@ impl Proxies {
                     .is_some_and(|proxy| proxy.has_proxied_egress(ip, port))
             }
             protocol::UDP => {
-                let proxy = match conn.ip_version {
-                    4 => self.udp4.lock().unwrap_or_else(|error| error.into_inner()).clone(),
-                    6 => self.udp6.lock().unwrap_or_else(|error| error.into_inner()).clone(),
-                    _ => return false,
-                };
-                proxy.is_some_and(|proxy| proxy.has_proxied_egress(ip, port))
+                let udp4 = self.udp4.lock().unwrap_or_else(|error| error.into_inner());
+                if udp4
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.has_proxied_egress(ip, port))
+                {
+                    return true;
+                }
+                drop(udp4);
+                self.udp6
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.has_proxied_egress(ip, port))
             }
             _ => false,
         }

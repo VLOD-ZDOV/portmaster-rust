@@ -18,10 +18,16 @@ ACTION="patch"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --core)
+      [[ $# -ge 2 ]] || { echo "Missing value for --core" >&2; exit 1; }
       TARGET_CORE="$2"
+      if [[ "${TARGET_CORE}" != "rs" && "${TARGET_CORE}" != "go" ]]; then
+        echo "Invalid --core value: ${TARGET_CORE} (expected rs or go)" >&2
+        exit 1
+      fi
       shift 2
       ;;
     --tag)
+      [[ $# -ge 2 ]] || { echo "Missing value for --tag" >&2; exit 1; }
       TAG="$2"
       shift 2
       ;;
@@ -82,6 +88,7 @@ if [[ "${ACTION}" == "restore" ]]; then
   if [[ -f "${LATEST_BACKUP}/portmaster" ]]; then
     cp -af "${LATEST_BACKUP}/portmaster" "${INSTALL_DIR}/portmaster"
     chmod 755 "${INSTALL_DIR}/portmaster"
+    ln -sf "${INSTALL_DIR}/portmaster" "/usr/bin/portmaster" || true
   fi
   if [[ -f "${LATEST_BACKUP}/portmaster-qt" ]]; then
     cp -af "${LATEST_BACKUP}/portmaster-qt" "${INSTALL_DIR}/portmaster-qt"
@@ -96,6 +103,9 @@ if [[ "${ACTION}" == "restore" ]]; then
   done
   if [[ -f "${LATEST_BACKUP}/portmaster.zip" ]]; then
     cp -af "${LATEST_BACKUP}/portmaster.zip" "${INSTALL_DIR}/portmaster.zip"
+  fi
+  if [[ -f "${LATEST_BACKUP}/assets.zip" ]]; then
+    cp -af "${LATEST_BACKUP}/assets.zip" "${INSTALL_DIR}/assets.zip"
   fi
   if [[ -f "${LATEST_BACKUP}/config.json" ]]; then
     cp -af "${LATEST_BACKUP}/config.json" "${DATA_DIR}/config.json"
@@ -257,7 +267,9 @@ for exe_link in /proc/[0-9]*/exe; do
     pid="${exe_link#/proc/}"
     pid="${pid%/exe}"
     TRAY_PID_LIST+=("${pid}")
-    TRAY_EXE_LIST+=("${exe_target}")
+    if [[ "${exe_base}" != "portmaster-qt" ]]; then
+      TRAY_EXE_LIST+=("${exe_target}")
+    fi
     if [[ -z "${TRAY_USER}" ]]; then
       TRAY_USER=$(ps -p "${pid}" -o user= 2>/dev/null | xargs || true)
       if [[ "${exe_base}" == "portmaster-qt" && -x "${INSTALL_DIR}/portmaster" ]]; then
@@ -310,7 +322,7 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 CURRENT_BACKUP="${BACKUP_DIR}/${STAMP}"
 mkdir -p "${CURRENT_BACKUP}"
 
-for target_file in portmaster-core portmaster-core-rs portmaster-core-go portmaster portmaster-qt portmaster.zip xray-rust xray; do
+for target_file in portmaster-core portmaster-core-rs portmaster-core-go portmaster portmaster-qt portmaster.zip assets.zip xray-rust xray; do
   if [[ -f "${INSTALL_DIR}/${target_file}" ]]; then
     cp -af "${INSTALL_DIR}/${target_file}" "${CURRENT_BACKUP}/"
   fi
@@ -352,10 +364,14 @@ RestartSec=10
 RestartForceExitStatus=23
 RestartPreventExitStatus=24
 LockPersonality=yes
+# UPX-packed nfqws2 and LuaJIT require writable+executable mappings.
+MemoryDenyWriteExecute=no
 NoNewPrivileges=yes
 PrivateTmp=yes
 Environment=LOGLEVEL=info
 Environment=MALLOC_ARENA_MAX=2
+Environment=PORTMASTER_ARGS=
+EnvironmentFile=-/etc/default/portmaster
 ProtectSystem=true
 ReadWritePaths=${INSTALL_DIR} ${DATA_DIR}
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
@@ -369,7 +385,7 @@ AmbientCapabilities=cap_chown cap_kill cap_net_admin cap_net_bind_service cap_ne
 CapabilityBoundingSet=cap_chown cap_kill cap_net_admin cap_net_bind_service cap_net_broadcast cap_net_raw cap_sys_module cap_sys_ptrace cap_dac_override cap_fowner cap_fsetid cap_sys_resource cap_bpf cap_perfmon
 StateDirectory=portmaster
 WorkingDirectory=${DATA_DIR}
-ExecStart=${INSTALL_DIR}/portmaster-core --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log
+ExecStart=${INSTALL_DIR}/portmaster-core --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log \${PORTMASTER_ARGS}
 ExecStopPost=-${INSTALL_DIR}/portmaster-core --recover-iptables
 
 [Install]
@@ -416,8 +432,9 @@ if [[ "${TARGET_CORE}" == "rs" ]]; then
     cat > "${DROPIN_DIR}/50-rust-core.conf" <<EOF
 [Service]
 ExecStart=
-ExecStart=${TARGET_BIN_PATH} --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log-dir=${DATA_DIR}/log
+ExecStart=${TARGET_BIN_PATH} --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log \${PORTMASTER_ARGS}
 ReadWritePaths=${INSTALL_DIR} ${DATA_DIR}
+MemoryDenyWriteExecute=no
 Environment=MALLOC_ARENA_MAX=2
 ProtectKernelTunables=no
 RestartForceExitStatus=23

@@ -72,8 +72,9 @@ pub struct PendingRequest {
 #[derive(Debug, Default)]
 pub struct RequestQueue {
     /// Shared with the deferred cleanup task so it can sweep without keeping
-    /// the whole queue alive.
-    pending: Arc<Mutex<HashMap<String, PendingRequest>>>,
+    /// the whole queue alive. Keyed by `(ip_protocol, local IP:port)` so
+    /// concurrent TCP and UDP flows sharing a local port do not collide.
+    pending: Arc<Mutex<HashMap<(u8, String), PendingRequest>>>,
     /// Guards against spawning more than one cleanup task, like Go's
     /// `cleanupScheduled` atomic.
     cleanup_scheduled: Arc<AtomicBool>,
@@ -167,7 +168,10 @@ impl RequestQueue {
         let Some(local_ip) = conn.local_ip else {
             return Err("connection has no local IP".to_string());
         };
-        let key = SocketAddr::new(local_ip, conn.local_port).to_string();
+        let key = (
+            conn.ip_protocol,
+            SocketAddr::new(local_ip, conn.local_port).to_string(),
+        );
 
         let Some(entity) = &conn.entity else {
             return Err("connection has no entity".to_string());
@@ -179,7 +183,7 @@ impl RequestQueue {
         let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(existing) = pending.get(&key) {
             if existing.expires_at > Instant::now() {
-                return Err(format!("a pending request for {key} already exists"));
+                return Err(format!("a pending request for {} already exists", key.1));
             }
             pending.remove(&key);
         }
@@ -211,6 +215,29 @@ impl RequestQueue {
         Ok(context)
     }
 
+    /// Retrieves and removes a pending request for the given protocol and address.
+    pub fn consume_proto(&self, protocol: u8, address: &str) -> Result<PendingRequest, String> {
+        self.consume_proto_at(protocol, address, Instant::now())
+    }
+
+    /// Retrieves and removes a pending request for the given protocol and address
+    /// at `now`.
+    pub fn consume_proto_at(
+        &self,
+        protocol: u8,
+        address: &str,
+        now: Instant,
+    ) -> Result<PendingRequest, String> {
+        let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(request) = pending.remove(&(protocol, address.to_string())) else {
+            return Err(format!("no pending request for {address}"));
+        };
+        if now > request.expires_at {
+            return Err(format!("pending request for {address} has expired"));
+        }
+        Ok(request)
+    }
+
     /// Retrieves and removes a pending request for the given address.
     pub fn consume(&self, address: &str) -> Result<PendingRequest, String> {
         self.consume_at(address, Instant::now())
@@ -221,9 +248,16 @@ impl RequestQueue {
     /// The explicit time makes expiry testable without sleeping.
     pub fn consume_at(&self, address: &str, now: Instant) -> Result<PendingRequest, String> {
         let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(request) = pending.remove(address) else {
+        let matching_key = pending
+            .keys()
+            .find(|(_, addr)| addr == address)
+            .cloned();
+        let Some(key) = matching_key else {
             return Err(format!("no pending request for {address}"));
         };
+        let request = pending
+            .remove(&key)
+            .expect("key was just looked up in pending map");
         if now > request.expires_at {
             return Err(format!("pending request for {address} has expired"));
         }
@@ -334,5 +368,10 @@ fn redacted_upstream(upstream: &UpstreamProxy) -> String {
         pm_proxy::UpstreamScheme::Socks5 => "socks5",
         pm_proxy::UpstreamScheme::Socks5h => "socks5h",
     };
-    format!("{scheme}://{}:{}", upstream.host, upstream.port)
+    let host = if upstream.host.contains(':') && !upstream.host.starts_with('[') {
+        format!("[{}]", upstream.host)
+    } else {
+        upstream.host.clone()
+    };
+    format!("{scheme}://{host}:{}", upstream.port)
 }

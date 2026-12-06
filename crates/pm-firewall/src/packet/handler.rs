@@ -520,6 +520,15 @@ impl HandlerCore {
         {
             return false;
         }
+        // Exempt Portmaster's own managed tunnel/DPI daemons (e.g. xray-rust, nfqws2)
+        // so their internal DNS lookups (such as private WireGuard DNS) are not hijacked.
+        if conn
+            .process
+            .as_ref()
+            .is_some_and(|p| self.env.is_internal_tunnel_process(p))
+        {
+            return false;
+        }
         // Packets to our own nameserver are fine.
         let Some(dst) = info.dst else {
             return false;

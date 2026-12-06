@@ -132,6 +132,7 @@ struct TestEnv {
     my_ips: Vec<IpAddr>,
     api: Option<(IpAddr, u16)>,
     permanent_off: AtomicBool,
+    tunnel_pids: Mutex<Vec<i32>>,
     dns_check_domains: Mutex<Vec<String>>,
     cache_updates: Mutex<Vec<(String, usize, i32)>>,
     removed_prompts: AtomicU32,
@@ -169,6 +170,9 @@ impl FirewallEnv for TestEnv {
         Err("unavailable".into())
     }
     fn prompt(&self, _conn: &mut Connection) {}
+    fn is_internal_tunnel_process(&self, process: &Process) -> bool {
+        self.tunnel_pids.lock().unwrap().contains(&process.pid)
+    }
 }
 
 impl PacketEnv for TestEnv {
@@ -1320,4 +1324,20 @@ fn packet_after_a_reset_gets_the_new_permanent_mark() {
     let next = FakePacket::tcp("93.184.216.34", 443);
     fx.handler.handle_packet(&next);
     assert_eq!(next.verdicts(), vec![PktVerdict::PermanentBlock]);
+}
+
+#[test]
+fn internal_tunnel_process_is_exempt_from_rogue_dns_hijacking() {
+    let env = TestEnv::default();
+    env.interception.store(true, Ordering::SeqCst);
+    env.tunnel_pids.lock().unwrap().push(4242);
+    let fx = fx_with(env, permit());
+
+    let pkt = FakePacket::udp("10.64.0.1", 53);
+    fx.handler.handle_packet(&pkt);
+    assert_ne!(
+        pkt.last(),
+        PktVerdict::RerouteToNameserver,
+        "internal tunnel process DNS query must not be hijacked as rogue DNS"
+    );
 }

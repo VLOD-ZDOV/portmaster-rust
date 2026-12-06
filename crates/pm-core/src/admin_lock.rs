@@ -70,6 +70,8 @@ struct UnlockedSession {
 struct LockState {
     config: PersistedLockConfig,
     sessions: HashMap<String, UnlockedSession>,
+    failed_attempts: u32,
+    locked_until: u64,
 }
 
 /// Optional administrator lock guarding mutating `PERMIT_ADMIN` operations
@@ -103,12 +105,65 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn hash_password(salt_hex: &str, password: &str) -> String {
+const ADMIN_HASH_ITERATIONS: u32 = 100_000;
+const ADMIN_MAX_FAILED_ATTEMPTS: u32 = 5;
+const ADMIN_LOCKOUT_SECS: u64 = 30;
+
+fn hash_password_v1(salt_hex: &str, password: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt_hex.as_bytes());
     hasher.update(b":pm-admin-v1:");
     hasher.update(password.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn hash_password(salt_hex: &str, password: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt_hex.as_bytes());
+    hasher.update(b":pm-admin-v2:");
+    hasher.update(password.as_bytes());
+    let mut digest = hasher.finalize();
+    for _ in 1..ADMIN_HASH_ITERATIONS {
+        let mut round = Sha256::new();
+        round.update(digest);
+        round.update(salt_hex.as_bytes());
+        digest = round.finalize();
+    }
+    format!("v2:{}", hex::encode(digest))
+}
+
+fn verify_password(salt_hex: &str, password: &str, stored_hash: &str) -> bool {
+    let candidate = if stored_hash.starts_with("v2:") {
+        hash_password(salt_hex, password)
+    } else {
+        hash_password_v1(salt_hex, password)
+    };
+    constant_time_eq(candidate.as_bytes(), stored_hash.as_bytes())
+}
+
+fn verify_password_with_ratelimit(
+    state: &mut LockState,
+    now: u64,
+    password: &str,
+    invalid_msg: &'static str,
+) -> std::result::Result<(), &'static str> {
+    if state.locked_until > now {
+        return Err("Слишком много неверных попыток, попробуйте позже");
+    }
+    if state.locked_until != 0 && state.locked_until <= now {
+        state.locked_until = 0;
+        state.failed_attempts = 0;
+    }
+    if !verify_password(&state.config.salt_hex, password, &state.config.hash_hex) {
+        state.failed_attempts = state.failed_attempts.saturating_add(1);
+        if state.failed_attempts >= ADMIN_MAX_FAILED_ATTEMPTS {
+            state.locked_until = now.saturating_add(ADMIN_LOCKOUT_SECS);
+        }
+        return Err(invalid_msg);
+    }
+    state.failed_attempts = 0;
+    state.locked_until = 0;
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -171,6 +226,8 @@ impl AdminLock {
             state: RwLock::new(LockState {
                 config,
                 sessions: HashMap::new(),
+                failed_attempts: 0,
+                locked_until: 0,
             }),
         })
     }
@@ -272,10 +329,12 @@ impl AdminLock {
         if !state.config.enabled || state.config.hash_hex.is_empty() {
             return Ok((String::new(), 0));
         }
-        let candidate = hash_password(&state.config.salt_hex, password);
-        if !constant_time_eq(candidate.as_bytes(), state.config.hash_hex.as_bytes()) {
-            return Err("Неверный пароль администратора");
-        }
+        verify_password_with_ratelimit(
+            &mut state,
+            now,
+            password,
+            "Неверный пароль администратора",
+        )?;
         let token = random_hex(24);
         let ttl = state.config.session_ttl_secs.clamp(60, 86_400);
         let expires_at = now.saturating_add(ttl);
@@ -458,11 +517,15 @@ impl AdminLock {
 
                 if currently_set && !already_unlocked {
                     let cur = payload.current_password.as_deref().unwrap_or("");
-                    let cand = hash_password(&state.config.salt_hex, cur);
-                    if !constant_time_eq(cand.as_bytes(), state.config.hash_hex.as_bytes()) {
+                    if let Err(msg) = verify_password_with_ratelimit(
+                        &mut state,
+                        now,
+                        cur,
+                        "Неверный текущий пароль администратора",
+                    ) {
                         return Err(ApiError::WithStatus {
                             status: 403,
-                            message: "Неверный текущий пароль администратора".to_string(),
+                            message: msg.to_string(),
                         });
                     }
                 }
@@ -549,5 +612,53 @@ impl AdminLock {
         )?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_hash_differs_from_v1_and_both_verify() {
+        let salt = "0123456789abcdef";
+        let pw = "secret-admin-pass";
+        let v1 = hash_password_v1(salt, pw);
+        let v2 = hash_password(salt, pw);
+        assert!(v2.starts_with("v2:"));
+        assert_ne!(v1, v2);
+        assert!(verify_password(salt, pw, &v1));
+        assert!(verify_password(salt, pw, &v2));
+        assert!(!verify_password(salt, "wrong", &v1));
+        assert!(!verify_password(salt, "wrong", &v2));
+    }
+
+    #[test]
+    fn unlock_locks_out_after_five_failures() {
+        let lock = AdminLock {
+            file_path: PathBuf::from("/nonexistent"),
+            state: RwLock::new(LockState {
+                config: PersistedLockConfig {
+                    enabled: true,
+                    salt_hex: "0123456789abcdef".to_string(),
+                    hash_hex: hash_password("0123456789abcdef", "correct"),
+                    ..Default::default()
+                },
+                sessions: HashMap::new(),
+                failed_attempts: 0,
+                locked_until: 0,
+            }),
+        };
+
+        for _ in 0..5 {
+            assert_eq!(
+                lock.unlock("wrong", None).unwrap_err(),
+                "Неверный пароль администратора"
+            );
+        }
+        assert_eq!(
+            lock.unlock("correct", None).unwrap_err(),
+            "Слишком много неверных попыток, попробуйте позже"
+        );
     }
 }

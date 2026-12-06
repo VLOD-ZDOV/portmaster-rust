@@ -186,6 +186,7 @@ fn active_chart_counts_verdicts() {
     let t = now() - 100;
     s.db.save(&conn("a", "local/x", t, "a.test.", 2), false).unwrap();
     s.db.save(&conn("b", "local/x", t, "b.test.", 3), false).unwrap();
+    s.db.save(&conn("st", "local/x", t, "split.test.", 8), false).unwrap();
     let r = call(&s.api, "POST", "netquery/charts/connection-active", "", r#"{"query":{"domain":"a.test."}}"#);
     assert_eq!(r.status, 200, "{}", r.body_string());
     let v = json_body(&r);
@@ -194,6 +195,11 @@ fn active_chart_counts_verdicts() {
     let rows = v["results"].as_array().unwrap();
     assert!(rows.len() >= 9);
     assert!(rows.iter().any(|r| r["value"].as_i64().unwrap_or(0) > 0 && r["countBlocked"] == 0));
+
+    let r_split = call(&s.api, "POST", "netquery/charts/connection-active", "", r#"{"query":{"domain":"split.test."}}"#);
+    assert_eq!(r_split.status, 200, "{}", r_split.body_string());
+    let split_rows = json_body(&r_split)["results"].as_array().unwrap().clone();
+    assert!(split_rows.iter().any(|r| r["value"].as_i64().unwrap_or(0) > 0 && r["countBlocked"] == 0));
 
     let r = call(&s.api, "POST", "netquery/charts/connection-active", "", "{}");
     let v = json_body(&r);

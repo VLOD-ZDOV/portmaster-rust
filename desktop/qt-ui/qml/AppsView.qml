@@ -16,15 +16,15 @@ Item {
 
     function matchesFilter(app) {
         if (searchQuery !== "") {
-            var q = searchQuery.toLowerCase()
+            var q = searchQuery.trim().toLowerCase()
             var n = (app.name || "").toLowerCase()
             var p = (app.path || "").toLowerCase()
-            if (n.indexOf(q) < 0 && p.indexOf(q) < 0) return false
+            if (q !== "" && n.indexOf(q) < 0 && p.indexOf(q) < 0) return false
         }
         if (routingFilter === "active") return pm.onlyNowApps ? (app.alive > 0) : (app.alive > 0 || (app.sessionConns || 0) > 0)
-        if (routingFilter === "offline") return app.alive <= 0
+        if (routingFilter === "offline") return pm.onlyNowApps ? (app.alive <= 0) : (app.alive <= 0 && (app.sessionConns || 0) <= 0)
         if (routingFilter === "vpn") return app.effectiveVpn
-        if (routingFilter === "blocked") return app.action === "block"
+        if (routingFilter === "blocked") return !!(app.blockInternet || app.action === "block")
         return true
     }
 

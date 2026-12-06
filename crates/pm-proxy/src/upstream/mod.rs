@@ -67,15 +67,20 @@ impl UpstreamProxy {
             )
         })?;
 
-        let host = parsed.host_str().ok_or("proxy URL is missing the host")?.to_string();
+        let raw_host = parsed.host_str().ok_or("proxy URL is missing the host")?;
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(raw_host)
+            .to_string();
         let port = parsed.port().ok_or("proxy URL is missing a valid port")?;
 
         let username = if parsed.username().is_empty() {
             None
         } else {
-            Some(parsed.username().to_string())
+            Some(percent_decode(parsed.username()))
         };
-        let password = parsed.password().map(|p| p.to_string());
+        let password = parsed.password().map(percent_decode);
 
         Ok(Self {
             scheme,
@@ -250,6 +255,26 @@ fn is_valid_hostname(s: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || c == b'_')
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +300,14 @@ mod tests {
 
         proxy.target_host_override = Some("bad host\r\n".to_string());
         assert_eq!(proxy.host_to_send("1.1.1.1"), "1.1.1.1");
+    }
+
+    #[test]
+    fn parses_percent_encoded_credentials_and_ipv6_host() {
+        let proxy = UpstreamProxy::parse("socks5://user%40a:p%40ss%3A1@[::1]:1080").unwrap();
+        assert_eq!(proxy.host, "::1");
+        assert_eq!(proxy.port, 1080);
+        assert_eq!(proxy.username.as_deref(), Some("user@a"));
+        assert_eq!(proxy.password.as_deref(), Some("p@ss:1"));
     }
 }

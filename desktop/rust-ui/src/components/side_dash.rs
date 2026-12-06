@@ -34,8 +34,52 @@ pub fn SideDash() -> impl IntoView {
             .unwrap_or(true)
     };
 
+    let global_block_internet = move || {
+        settings
+            .get()
+            .iter()
+            .find(|setting| setting.key == "filter/blockInternet")
+            .and_then(|setting| setting.effective_value().as_bool())
+            .unwrap_or(false)
+    };
+
     let (scout_search, set_scout_search) = signal(String::new());
     let (sort_by, set_sort_by) = signal("Activity".to_string());
+
+    let filtered_profiles = Memo::new(move |_| {
+        let query = scout_search.get().trim().to_lowercase();
+        let list = profiles.get();
+        let mut filtered: Vec<_> = list
+            .into_iter()
+            .filter(|p| {
+                if query.is_empty() {
+                    true
+                } else {
+                    p.display_name().to_lowercase().contains(&query)
+                        || p.name.to_lowercase().contains(&query)
+                        || p.presentation_path.to_lowercase().contains(&query)
+                        || p.id.to_lowercase().contains(&query)
+                }
+            })
+            .collect();
+
+        match sort_by.get().as_str() {
+            "Name" => filtered.sort_by_key(|a| a.display_name().to_lowercase()),
+            "Blocked" => filtered.sort_by(|a, b| {
+                let b_bl = b.stats.map(|s| s.blocked_count).unwrap_or(0);
+                let a_bl = a.stats.map(|s| s.blocked_count).unwrap_or(0);
+                b_bl.cmp(&a_bl)
+                    .then_with(|| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()))
+            }),
+            _ => filtered.sort_by(|a, b| {
+                let b_act = b.stats.map(|s| s.connections_count).unwrap_or(0);
+                let a_act = a.stats.map(|s| s.connections_count).unwrap_or(0);
+                b_act.cmp(&a_act)
+                    .then_with(|| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()))
+            }),
+        }
+        filtered
+    });
 
     view! {
         <aside
@@ -267,7 +311,15 @@ pub fn SideDash() -> impl IntoView {
                 <div class="flex items-center justify-between text-[11px] text-[#888888] px-0.5">
                     <span class="font-medium uppercase tracking-wider text-[10px]">"Network Scout"</span>
                     <span class="text-[10px] text-[#ababab]">
-                        {move || format!("{} APPS", profiles.get().len())}
+                        {move || {
+                            let filtered_len = filtered_profiles.get().len();
+                            let total = profiles.get().len();
+                            if scout_search.get().trim().is_empty() {
+                                format!("{} APPS", total)
+                            } else {
+                                format!("{}/{} APPS", filtered_len, total)
+                            }
+                        }}
                     </span>
                 </div>
 
@@ -316,33 +368,7 @@ pub fn SideDash() -> impl IntoView {
                     {
                         let state = state.clone();
                         move || {
-                            let query = scout_search.get().to_lowercase();
-                            let list = profiles.get();
-                            let mut filtered: Vec<_> = list
-                                .into_iter()
-                                .filter(|p| {
-                                    if query.is_empty() {
-                                        true
-                                    } else {
-                                        p.name.to_lowercase().contains(&query)
-                                            || p.id.to_lowercase().contains(&query)
-                                    }
-                                })
-                                .collect();
-
-                            match sort_by.get().as_str() {
-                                "Name" => filtered.sort_by_key(|a| a.display_name().to_lowercase()),
-                                "Blocked" => filtered.sort_by(|a, b| {
-                                    let b_bl = b.stats.map(|s| s.blocked_count).unwrap_or(0);
-                                    let a_bl = a.stats.map(|s| s.blocked_count).unwrap_or(0);
-                                    b_bl.cmp(&a_bl)
-                                }),
-                                _ => filtered.sort_by(|a, b| {
-                                    let b_act = b.stats.map(|s| s.connections_count).unwrap_or(0);
-                                    let a_act = a.stats.map(|s| s.connections_count).unwrap_or(0);
-                                    b_act.cmp(&a_act)
-                                }),
-                            }
+                            let filtered = filtered_profiles.get();
 
                             if filtered.is_empty() {
                                 return view! {
@@ -353,14 +379,16 @@ pub fn SideDash() -> impl IntoView {
                             }
 
                             let state = state.clone();
+                            let g_blk = global_block_internet();
                             filtered
                                 .into_iter()
                                 .map(|p| {
                                     let app_id = p.id.clone();
                                     let app_name = p.display_name().to_string();
-                                    let initials = p.name.chars().take(2).collect::<String>().to_uppercase();
+                                    let initials = app_name.chars().take(2).collect::<String>().to_uppercase();
                                     let is_vpn = p.route_via_vpn_with_default(state.route_by_default.get());
-                                    let is_blocked = p.default_action() == "block";
+                                    let is_blocked = p.default_action() == "block"
+                                        || p.block_internet_override().unwrap_or(g_blk);
                                     let conn_count = p.count_alive_connections();
 
                                     let s_click = state.clone();

@@ -214,15 +214,46 @@ impl ResolverService {
         if current.requesting_new {
             return;
         }
+        let key = query_id(q);
+        {
+            let mut refreshing = self
+                .inner
+                .async_refreshing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !refreshing.insert(key.clone()) {
+                return;
+            }
+        }
         current.requesting_new = true;
-        tracing::trace!("resolver: refreshing {} async", query_id(q));
+        tracing::trace!("resolver: refreshing {} async", key);
 
+        struct AsyncRefreshGuard {
+            inner: Arc<crate::service::Inner>,
+            key: String,
+        }
+        impl Drop for AsyncRefreshGuard {
+            fn drop(&mut self) {
+                let mut refreshing = self
+                    .inner
+                    .async_refreshing
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                refreshing.remove(&self.key);
+            }
+        }
+
+        let guard = AsyncRefreshGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+        };
         let service = self.clone();
         let q = q.clone();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         handle.spawn(async move {
+            let _guard = guard;
             let cancel = service.inner.shutdown.child_token();
             match service.resolve_and_cache(&q, None, &cancel).await {
                 Ok(_) => tracing::info!("resolver: async query for {} succeeded", query_id(&q)),

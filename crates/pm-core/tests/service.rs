@@ -1328,11 +1328,11 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
         .insert("node-app-1".to_string(), 19091);
     assert_eq!(
         service.firewall.env.xray_upstream_proxy_for_node("node-app-1"),
-        ("socks5://127.0.0.1:19091".to_string(), true)
+        ("socks5h://127.0.0.1:19091".to_string(), true)
     );
     assert_eq!(
         service.firewall.env.xray_upstream_proxy_for_node("unknown-node"),
-        ("socks5://127.0.0.1:1080".to_string(), true)
+        ("socks5h://127.0.0.1:1080".to_string(), true)
     );
     let blocked_extra = service
         .firewall

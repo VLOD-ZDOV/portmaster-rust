@@ -249,7 +249,11 @@ pub fn build_flavors_report(
 ) -> UiFlavorsReport {
     let default_flavor = if cfg!(windows) { "angular" } else { "qt" };
     let active_flavor = config.get_as_string(CFG_UI_FLAVOR, default_flavor)();
-    let keep_api_port_open = config.get_as_bool(CFG_KEEP_API_PORT_OPEN, true)();
+    let keep_api_port_open = if cfg!(unix) {
+        config.get_as_bool(CFG_KEEP_API_PORT_OPEN, true)()
+    } else {
+        true
+    };
 
     let angular_installed = bin_dir.join("portmaster.zip").is_file();
 
@@ -436,6 +440,13 @@ pub fn register_ui_control_api(
         .with_struct(move |request| {
             let payload: serde_json::Value = request.body_json()?;
             if let Some(keep_open) = payload.get("keepOpen").and_then(|v| v.as_bool()) {
+                if !cfg!(unix) && !keep_open {
+                    return Err(pm_api::ApiError::WithStatus {
+                        status: 400,
+                        message: "cannot disable TCP API port on platforms without Unix socket IPC"
+                            .to_string(),
+                    });
+                }
                 cfg_port
                     .set_config_option(CFG_KEEP_API_PORT_OPEN, serde_json::Value::Bool(keep_open))
                     .map_err(|e| pm_api::ApiError::Message(e.to_string()).with_status(400))?;
@@ -485,6 +496,9 @@ pub fn register_ui_control_api(
                 });
             }
             let repo = cfg_inst.get_as_string(CFG_GITHUB_RELEASE_REPO, "VLOD-ZDOV/portmaster-rust")();
+            if let Some(arch) = &archives_inst {
+                arch.close_archives();
+            }
             install_ui_bundle_from_github(&repo, flavor, &data_inst, &bin_inst)
                 .map_err(|msg| pm_api::ApiError::Message(msg).with_status(502))?;
             if let Some(arch) = &archives_inst {
@@ -514,6 +528,9 @@ pub fn register_ui_control_api(
             let flavor = payload.get("flavor").and_then(|v| v.as_str()).unwrap_or("").trim();
             match flavor {
                 "angular" => {
+                    if let Some(arch) = &archives_uninst {
+                        arch.close_archives();
+                    }
                     for p in [bin_uninst.join("portmaster.zip"), data_uninst.join("portmaster.zip")] {
                         if p.is_file() {
                             std::fs::remove_file(&p)
@@ -688,12 +705,8 @@ fn install_ui_bundle_from_github(
             return Err("portmaster.zip is missing index.html".to_string());
         }
         let final_path = bin_dir.join("portmaster.zip");
-        let tmp_path = bin_dir.join("portmaster.zip.tmp");
-        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("write portmaster.zip: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("install portmaster.zip: {e}"));
-        }
+        pm_utils::renameio::write_file(&final_path, &bytes, 0o644)
+            .map_err(|e| format!("install portmaster.zip: {e}"))?;
 
         // Also install assets.zip alongside portmaster.zip if missing and present in release.
         if !bin_dir.join("assets.zip").is_file()
@@ -709,14 +722,9 @@ fn install_ui_bundle_from_github(
                 "assets.zip",
                 64 * 1024 * 1024,
             )?;
-            let assets_tmp = bin_dir.join("assets.zip.tmp");
             let assets_final = bin_dir.join("assets.zip");
-            std::fs::write(&assets_tmp, &assets_bytes)
-                .map_err(|e| format!("write assets.zip: {e}"))?;
-            if let Err(e) = std::fs::rename(&assets_tmp, &assets_final) {
-                let _ = std::fs::remove_file(&assets_tmp);
-                return Err(format!("install assets.zip: {e}"));
-            }
+            pm_utils::renameio::write_file(&assets_final, &assets_bytes, 0o644)
+                .map_err(|e| format!("install assets.zip: {e}"))?;
         }
 
         // Clean up any legacy copies in data_dir so bin_dir stays the single source of truth.
@@ -785,12 +793,26 @@ fn install_ui_bundle_from_github(
         let _ = std::fs::remove_dir_all(&tmp_dest);
         return Err("rust-ui.zip did not extract index.html".to_string());
     }
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest).map_err(|e| format!("remove previous rust-ui: {e}"))?;
+    let backup_dest = bin_dir.join(format!("{RUST_UI_ASSET_DIR}.old"));
+    if backup_dest.exists() {
+        let _ = std::fs::remove_dir_all(&backup_dest);
     }
+    let moved_old = if dest.exists() {
+        std::fs::rename(&dest, &backup_dest)
+            .map_err(|e| format!("backup previous rust-ui: {e}"))?;
+        true
+    } else {
+        false
+    };
     if let Err(e) = std::fs::rename(&tmp_dest, &dest) {
+        if moved_old {
+            let _ = std::fs::rename(&backup_dest, &dest);
+        }
         let _ = std::fs::remove_dir_all(&tmp_dest);
         return Err(format!("install rust-ui: {e}"));
+    }
+    if moved_old {
+        let _ = std::fs::remove_dir_all(&backup_dest);
     }
     let legacy_rust = data_dir.join(RUST_UI_ASSET_DIR);
     if legacy_rust.is_dir() {

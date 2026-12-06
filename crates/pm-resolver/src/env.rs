@@ -162,16 +162,48 @@ fn system_interface_addresses() -> Vec<(IpAddr, IpAddr)> {
         .collect()
 }
 
-/// `getifaddrs` is Unix-only; Windows has no interface source in this port yet.
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn prefix_to_netmask(ip: IpAddr, prefix: u8) -> IpAddr {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    match ip {
+        IpAddr::V4(_) => {
+            let p = prefix.min(32);
+            let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+            IpAddr::V4(Ipv4Addr::from(mask))
+        }
+        IpAddr::V6(_) => {
+            let p = prefix.min(128);
+            let mask = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+            IpAddr::V6(Ipv6Addr::from(mask))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn system_interface_addresses() -> Vec<(IpAddr, IpAddr)> {
+    let Ok(adapters) = pm_winplatform::iphelper::get_adapters() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for adapter in adapters {
+        if !adapter.oper_status_up {
+            continue;
+        }
+        for (ip, prefix) in adapter.unicast_addresses {
+            out.push((ip, prefix_to_netmask(ip, prefix)));
+        }
+    }
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
 fn system_interface_addresses() -> Vec<(IpAddr, IpAddr)> {
     Vec::new()
 }
 
 /// The environment of the running system: `pm-netenv` for the online state,
-/// `/etc/resolv.conf` for nameservers and interface addresses (`getifaddrs`) for local networks.
-///
-/// Nameservers from D-Bus (NetworkManager) and Windows are not read;
+/// `/etc/resolv.conf` (Unix) or IP Helper DNS addresses (Windows) for nameservers,
+/// and interface addresses for local networks.
 #[derive(Debug, Default)]
 pub struct SystemEnvironment;
 
@@ -192,6 +224,34 @@ impl Environment for SystemEnvironment {
     }
 
     fn nameservers(&self) -> Vec<Nameserver> {
+        #[cfg(windows)]
+        {
+            match pm_winplatform::iphelper::get_adapters() {
+                Ok(adapters) => {
+                    let mut list = Vec::new();
+                    for adapter in adapters {
+                        if !adapter.oper_status_up || adapter.is_loopback {
+                            continue;
+                        }
+                        for ip in adapter.dns_servers {
+                            let canonical = ip.to_canonical();
+                            if !canonical.is_loopback() && !canonical.is_unspecified() {
+                                list.push(Nameserver {
+                                    ip: canonical,
+                                    search: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    dedupe_nameservers(list)
+                }
+                Err(err) => {
+                    tracing::warn!("resolver: could not read Windows adapter DNS servers: {err}");
+                    Vec::new()
+                }
+            }
+        }
+        #[cfg(not(windows))]
         match std::fs::read_to_string("/etc/resolv.conf") {
             Ok(content) => dedupe_nameservers(parse_resolv_conf(&content)),
             Err(err) => {

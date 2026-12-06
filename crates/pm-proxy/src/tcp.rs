@@ -1,8 +1,9 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -132,6 +133,7 @@ impl TcpProxy {
 
                             let metrics = Arc::clone(&self.metrics);
                             let connect_timeout = self.config.connect_timeout;
+                            let idle_timeout = self.config.idle_timeout;
                             let mut session_shutdown = self.shutdown_rx.clone();
                             let egress = Arc::clone(&self.egress);
 
@@ -141,6 +143,7 @@ impl TcpProxy {
                                     client_stream,
                                     decision,
                                     connect_timeout,
+                                    idle_timeout,
                                     &metrics,
                                     &mut session_shutdown,
                                     egress,
@@ -180,6 +183,7 @@ async fn handle_tcp_session(
     mut client: TcpStream,
     decision: crate::decider::Decision,
     connect_timeout: Duration,
+    idle_timeout: Duration,
     metrics: &ProxyMetrics,
     shutdown: &mut watch::Receiver<bool>,
     egress: Arc<EgressCache>,
@@ -247,16 +251,120 @@ async fn handle_tcp_session(
         let _ = socket2::SockRef::from(&upstream).set_tcp_quickack(true);
     }
 
-    let result = tokio::select! {
-        res = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, 65536, 65536) => {
-            let (tx, rx) = res?;
-            metrics.add_bytes(tx, rx);
-            Ok(())
+    let result = if idle_timeout.is_zero() {
+        tokio::select! {
+            res = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, 65536, 65536) => {
+                let (tx, rx) = res?;
+                metrics.add_bytes(tx, rx);
+                Ok(())
+            }
+            _ = shutdown.changed() => {
+                Ok(())
+            }
         }
-        _ = shutdown.changed() => {
-            Ok(())
+    } else {
+        let started = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let (cr, cw) = tokio::io::split(client);
+        let (ur, uw) = tokio::io::split(upstream);
+
+        let copy_one_way = |mut r: tokio::io::ReadHalf<TcpStream>,
+                            mut w: tokio::io::WriteHalf<TcpStream>,
+                            activity: Arc<AtomicU64>| async move {
+            let mut buf = vec![0u8; 65536];
+            let mut total = 0u64;
+            loop {
+                let n = r.read(&mut buf).await?;
+                if n == 0 {
+                    let _ = w.shutdown().await;
+                    return Ok::<u64, io::Error>(total);
+                }
+                activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                w.write_all(&buf[..n]).await?;
+                total += n as u64;
+            }
+        };
+
+        let check_interval = (idle_timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        let idle_limit_ms = idle_timeout.as_millis() as u64;
+        let activity_watch = Arc::clone(&last_activity_ms);
+        let watchdog = async move {
+            let mut ticker = tokio::time::interval(check_interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let now_ms = started.elapsed().as_millis() as u64;
+                let last_ms = activity_watch.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) >= idle_limit_ms {
+                    return;
+                }
+            }
+        };
+
+        tokio::select! {
+            res = async {
+                tokio::try_join!(
+                    copy_one_way(cr, uw, Arc::clone(&last_activity_ms)),
+                    copy_one_way(ur, cw, Arc::clone(&last_activity_ms))
+                )
+            } => {
+                let (tx, rx) = res?;
+                metrics.add_bytes(tx, rx);
+                Ok(())
+            }
+            _ = watchdog => {
+                debug!("tcp_session closed due to idle timeout ({:?})", idle_timeout);
+                Ok(())
+            }
+            _ = shutdown.changed() => {
+                Ok(())
+            }
         }
     };
     drop(egress_guard);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decider::Decision;
+
+    #[tokio::test]
+    async fn closes_idle_session_after_idle_timeout() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_s, _) = upstream.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let decider: SharedDecider =
+            Arc::new(move |_, _| Ok(Decision::new(upstream_addr.ip(), upstream_addr.port())));
+        let cfg = TcpProxyConfig {
+            idle_timeout: Duration::from_millis(80),
+            ..TcpProxyConfig::default()
+        };
+        let proxy = Arc::new(
+            TcpProxy::bind("127.0.0.1:0".parse().unwrap(), decider, cfg)
+                .await
+                .unwrap(),
+        );
+        let proxy_addr = proxy.local_addr().unwrap();
+        let run_proxy = Arc::clone(&proxy);
+        let handle = tokio::spawn(async move {
+            let _ = run_proxy.run().await;
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("idle session must close promptly")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        proxy.stop();
+        handle.abort();
+    }
 }

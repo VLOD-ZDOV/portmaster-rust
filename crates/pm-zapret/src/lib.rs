@@ -422,6 +422,11 @@ impl Zapret {
             .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(false));
     }
 
+    /// Stops Zapret processes and iptables rules during core shutdown without altering `zapret/enable`.
+    pub fn shutdown(&self) {
+        self.manager.stop();
+    }
+
     pub fn restart(&self) -> Result<()> {
         let flavor = self.flavor();
         let (specs, app_map) = self.compute_slot_plan(flavor);
@@ -578,7 +583,7 @@ impl Zapret {
             per_app_isolation: if cfg!(target_os = "linux") {
                 "nfqueue".to_string()
             } else {
-                "profile-rules".to_string()
+                "global-only".to_string()
             },
             pids: self.manager.pids(),
             active_slots: self.manager.active_slots(),

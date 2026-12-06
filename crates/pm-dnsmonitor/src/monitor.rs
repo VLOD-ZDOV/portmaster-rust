@@ -194,7 +194,12 @@ impl MonitorState {
                     ips.push(ip);
                 }
             } else if let Some(name) = rr.name.as_ref() {
-                cnames.insert(domain.to_string(), name.clone());
+                let owner = if rr.key.name.trim().is_empty() {
+                    domain
+                } else {
+                    rr.key.name.as_str()
+                };
+                cnames.insert(fqdn(owner), fqdn(name));
             }
         }
 
@@ -319,6 +324,7 @@ impl DnsMonitor {
         let state = Arc::clone(&self.state);
 
         let handle = thread::spawn(move || {
+            let mut backoff_secs = 1u64;
             for attempt in 1..=RESTART_LIMIT + 1 {
                 if thread_cancel.load(Ordering::SeqCst) {
                     return;
@@ -327,6 +333,16 @@ impl DnsMonitor {
                     Ok(()) => return,
                     Err(error) => {
                         tracing::warn!(%error, attempt, "dnsmonitor: resolver event listener failed");
+                        if attempt <= RESTART_LIMIT {
+                            // Sleep in short slices so stop() cancels promptly instead of blocking 30s.
+                            for _ in 0..(backoff_secs * 10) {
+                                if thread_cancel.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            backoff_secs = (backoff_secs * 2).min(30);
+                        }
                     }
                 }
             }

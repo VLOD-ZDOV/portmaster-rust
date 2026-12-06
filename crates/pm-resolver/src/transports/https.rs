@@ -13,6 +13,7 @@ use crate::model::Resolver;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MIME_DNS_MESSAGE: &str = "application/dns-message";
+const MAX_DOH_RESPONSE_BYTES: usize = 65_535;
 
 /// DoH (DNS over HTTPS) resolver implementing RFC 8484 via reqwest with pure rustls.
 pub struct HttpsResolver {
@@ -82,14 +83,20 @@ impl HttpsResolver {
 
         // The URL carries the verified domain (SNI and certificate name); the
         // connection itself goes to ServerAddress via the client's resolve override.
-        let base = format!(
-            "https://{}:{}",
-            self.resolver.info.domain, self.resolver.info.port
-        );
+        let base = if !self.resolver.info.domain.is_empty() {
+            let domain = self.resolver.info.domain.trim_matches(|c| c == '[' || c == ']');
+            if domain.contains(':') {
+                format!("https://[{}]:{}", domain, self.resolver.info.port)
+            } else {
+                format!("https://{}:{}", domain, self.resolver.info.port)
+            }
+        } else {
+            format!("https://{}", self.resolver.server_address)
+        };
         // Path exactly as configured (Go uses Resolver.Path unchanged).
         let path = self.resolver.path.as_str();
 
-        let response = if self.use_post {
+        let mut response = if self.use_post {
             let url = format!("{}{}", base, path);
             client
                 .post(&url)
@@ -123,10 +130,29 @@ impl HttpsResolver {
             )));
         }
 
-        let body_bytes = response
-            .bytes()
+        if let Some(len) = response.content_length() {
+            if len > MAX_DOH_RESPONSE_BYTES as u64 {
+                return Err(ResolveError::Protocol(format!(
+                    "DoH response exceeds {} bytes",
+                    MAX_DOH_RESPONSE_BYTES
+                )));
+            }
+        }
+
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| ResolveError::Http(format!("failed to read response body: {}", e)))?;
+            .map_err(|e| ResolveError::Http(format!("failed to read response body: {}", e)))?
+        {
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_DOH_RESPONSE_BYTES {
+                return Err(ResolveError::Protocol(format!(
+                    "DoH response exceeds {} bytes",
+                    MAX_DOH_RESPONSE_BYTES
+                )));
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
 
         // No block detection here: Go's HTTPS resolver does not run it.
         Ok(Message::from_vec(&body_bytes)?)

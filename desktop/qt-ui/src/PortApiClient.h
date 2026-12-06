@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -53,6 +54,10 @@ private slots:
 private:
     void httpRequest(const QString& method, const QString& path, const QByteArray& body, const QString& contentType, HttpCallback cb);
     void httpOverUnixSocket(const QString& sockPath, const QString& method, const QString& path, const QByteArray& body, const QString& contentType, HttpCallback cb);
+    void httpOverTcp(const QString& method, const QString& path, const QByteArray& body, const QString& contentType, HttpCallback cb);
+    void connectTcpWs();
+    void markUnixSocketFailed(const QString& sockPath);
+    bool isUnixSocketSkipped(const QString& sockPath) const;
     void sendRawWsText(const QString& text);
     void handleWireMessage(const QString& line);
     void replaySubscriptions();
@@ -74,6 +79,7 @@ private:
     quint8 m_fragOpcode = 0;
     QString m_activeTransport;
     QString m_adminToken;
+    QHash<QString, qint64> m_failedUnixSockets;
 
     quint64 m_counter = 0;
     struct SubEntry {

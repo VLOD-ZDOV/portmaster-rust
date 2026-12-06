@@ -204,9 +204,14 @@ impl Storage for SqliteStorage {
 
     fn query(&self, query: &Query, local: bool, internal: bool) -> Result<Vec<Record>> {
         self.with_conn(|conn| {
-            let like = format!("{}%", query.database_key_prefix());
+            let escaped = query
+                .database_key_prefix()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let like = format!("{escaped}%");
             let mut stmt = conn.prepare(&format!(
-                "{SELECT_COLUMNS} FROM records WHERE key LIKE ?1 ORDER BY rowid"
+                "{SELECT_COLUMNS} FROM records WHERE key LIKE ?1 ESCAPE '\\' ORDER BY rowid"
             ))?;
             let rows = stmt.query_map([like], |row| row_to_record(&self.name, row))?;
 

@@ -1502,6 +1502,22 @@ void PortmasterBackend::onConnectionChanged(bool connected, const QString&) {
     } else {
         m_historyLoaded = false;
         m_historyFetching = false;
+        m_notifications.clear();
+        m_connections.clear();
+        m_connSeqById.clear();
+        m_connHeadSeq = 0;
+        m_liveBwBins.clear();
+        m_liveInetBwBins.clear();
+        m_lastXrayStatusBytes.clear();
+        m_lastXrayNodesBytes.clear();
+        m_lastXraySubsBytes.clear();
+        m_lastZapretStatusBytes.clear();
+        m_lastZapretProfilesBytes.clear();
+        m_lastUiReportBytes.clear();
+        m_lastAdminLockBytes.clear();
+        rebuildNotificationsCache();
+        rebuildConnectionsCache();
+        rebuildAppsCache();
     }
 }
 
@@ -1537,7 +1553,10 @@ void PortmasterBackend::startSubscriptions() {
         k.remove(QStringLiteral("config:"));
         m_settings.insert(k, val.toObject());
         scheduleSettingsRebuild();
-        if (k == QLatin1String("spn/use") || k == QLatin1String("splittun/use") || k == QLatin1String("filter/defaultAction") || k == QLatin1String("filter/blockInternet")) {
+        if (k == QLatin1String("spn/use") || k == QLatin1String("spn/enable") ||
+            k == QLatin1String("xray/blockedAppsViaVpn") || k == QLatin1String("splittun/use") ||
+            k == QLatin1String("zapret/enable") || k == QLatin1String("filter/defaultAction") ||
+            k == QLatin1String("filter/blockInternet")) {
             scheduleAppsRebuild();
         }
     });
@@ -1548,8 +1567,25 @@ void PortmasterBackend::startSubscriptions() {
         rebuildNotificationsCache();
     });
 
-    m_api->qsub(QStringLiteral("query runtime:netquery/data/"), [this](const QString& op, const QString&, const QJsonValue& val) {
-        if (op == QLatin1String("del") || !val.isObject()) return;
+    m_api->qsub(QStringLiteral("query runtime:netquery/data/"), [this](const QString& op, const QString& key, const QJsonValue& val) {
+        if (op == QLatin1String("del")) {
+            QString delId = val.isObject() ? val.toObject().value(QStringLiteral("ID")).toString() : QString();
+            if (delId.isEmpty()) {
+                delId = key.section(QStringLiteral("netquery/data/"), -1);
+            }
+            if (!delId.isEmpty()) {
+                auto it = m_connSeqById.constFind(delId);
+                if (it != m_connSeqById.cend()) {
+                    const qint64 idx = m_connHeadSeq - it.value();
+                    if (idx >= 0 && static_cast<size_t>(idx) < m_connections.size()) {
+                        m_connections[static_cast<size_t>(idx)].active = false;
+                        scheduleConnsRebuild();
+                    }
+                }
+            }
+            return;
+        }
+        if (!val.isObject()) return;
         ConnRecord rec = normalizeConnRecord(val.toObject(), true);
         const QString id = rec.id;
         if (!id.isEmpty()) {
@@ -2169,6 +2205,8 @@ void PortmasterBackend::rebuildAppsCache() {
     m_appsDirty = false;
     bool gVpn = globalVpn();
     bool gSplit = globalSplit();
+    bool blockedViaVpn = effectiveValue(QStringLiteral("xray/blockedAppsViaVpn")).toBool(false);
+    bool spnEnabled = effectiveValue(QStringLiteral("spn/enable")).toBool(false);
     m_activeAppsCache.clear();
     m_offlineAppsCache.clear();
     m_allAppsCache.clear();
@@ -2185,8 +2223,8 @@ void PortmasterBackend::rebuildAppsCache() {
         int xraySession = 0;
         int directSession = 0;
         int blockedSession = 0;
-        qint64 maxRx = 0;
-        qint64 maxTx = 0;
+        qint64 sumRx = 0;
+        qint64 sumTx = 0;
     };
     QHash<QString, ConnAgg> aggById;
     QHash<QString, ConnAgg> aggByName;
@@ -2195,7 +2233,13 @@ void PortmasterBackend::rebuildAppsCache() {
 
     for (const auto& c : m_connections) {
         const QString& cp = c.profile;
-        const QString bareCp = cp.contains('/') ? cp.section('/', -1) : cp;
+        QString scopedCp = cp;
+        if (scopedCp.startsWith(QLatin1String("core:profiles/"))) {
+            scopedCp = scopedCp.mid(14);
+        }
+        if (!scopedCp.isEmpty() && !scopedCp.contains('/')) {
+            scopedCp = QStringLiteral("local/") + scopedCp;
+        }
         const QString pName = c.profileName.toLower();
         const qint64 rxVal = c.rx;
         const qint64 txVal = c.tx;
@@ -2204,7 +2248,7 @@ void PortmasterBackend::rebuildAppsCache() {
         const QString& vd = c.verdict;
         const bool isBlk = (vd == QLatin1String("block") || vd == QLatin1String("drop") || vd == QLatin1String("failed"));
         const bool isXray = !isBlk && (c.tunneled || vd == QLatin1String("tunneled"));
-        const bool isDirect = !isBlk && !isXray;
+        const bool isDirect = !isBlk && !isXray && (vd == QLatin1String("accept") || vd == QLatin1String("splittun"));
 
         auto accum = [&](ConnAgg& a) {
             ++a.total;
@@ -2214,8 +2258,8 @@ void PortmasterBackend::rebuildAppsCache() {
                 else if (isXray) ++a.xraySession;
                 else if (isDirect) ++a.directSession;
             }
-            a.maxRx = qMax(a.maxRx, rxVal);
-            a.maxTx = qMax(a.maxTx, txVal);
+            a.sumRx += rxVal;
+            a.sumTx += txVal;
             if (isAlive) {
                 ++a.alive;
                 if (isBlk) ++a.blockedLive;
@@ -2224,7 +2268,7 @@ void PortmasterBackend::rebuildAppsCache() {
             }
             if (isBlk) ++a.blocked;
         };
-        if (!bareCp.isEmpty()) accum(aggById[bareCp]);
+        if (!scopedCp.isEmpty()) accum(aggById[scopedCp]);
         else if (!pName.isEmpty()) accum(aggByName[pName]);
     }
 
@@ -2262,7 +2306,9 @@ void PortmasterBackend::rebuildAppsCache() {
         QString xrayNodeId = readProfileCfg(cfg, QStringLiteral("spn/xrayNodeId")).toString().trimmed();
         QString xrayNodeName = resolveXrayNodeName(m_xrayNodesList, xrayNodeId);
         QString vpnMode = vpnVal.isBool() ? (vpnVal.toBool() ? QStringLiteral("vpn") : QStringLiteral("direct")) : QStringLiteral("default");
-        bool effectiveVpn = vpnVal.isBool() ? vpnVal.toBool() : (!xrayNodeId.isEmpty() || gVpn);
+        const bool rawVpn = vpnVal.isBool() ? vpnVal.toBool() : (!xrayNodeId.isEmpty() || gVpn);
+        const bool isBlockedPolicy = appBlkNet || defAct == QLatin1String("block");
+        bool effectiveVpn = isBlockedPolicy ? (blockedViaVpn && spnEnabled && rawVpn) : rawVpn;
 
         QJsonValue stVal = readProfileCfg(cfg, QStringLiteral("splittun/use"));
         QString splitMode = stVal.isBool() ? (stVal.toBool() ? QStringLiteral("on") : QStringLiteral("off")) : QStringLiteral("default");
@@ -2294,11 +2340,16 @@ void PortmasterBackend::rebuildAppsCache() {
             xraySession = agg.xraySession;
             directSession = agg.directSession;
             blockedSession = agg.blockedSession;
-            rx = qMax(rx, agg.maxRx);
-            tx = qMax(tx, agg.maxTx);
+            rx = qMax(rx, agg.sumRx);
+            tx = qMax(tx, agg.sumTx);
         };
 
-        auto idIt = aggById.constFind(id);
+        const QString srcPrefix = p.value(QStringLiteral("Source")).toString(QStringLiteral("local"));
+        const QString scopedLookup = QStringLiteral("%1/%2").arg(srcPrefix, id);
+        auto idIt = aggById.constFind(scopedLookup);
+        if (idIt == aggById.constEnd()) {
+            idIt = aggById.constFind(id);
+        }
         if (idIt != aggById.constEnd()) {
             applyAgg(*idIt);
         } else if (!name.isEmpty()) {

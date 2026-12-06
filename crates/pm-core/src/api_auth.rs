@@ -105,6 +105,7 @@ pub struct ApiAuthenticator {
     bin_dir: PathBuf,
     allowed_clients: Vec<PathBuf>,
     server_addr: SocketAddr,
+    listen_unspecified: bool,
     retry_delay: Duration,
 }
 
@@ -124,9 +125,13 @@ impl ApiAuthenticator {
     ) -> ApiAuthenticator {
         // Correct 0.0.0.0 to 127.0.0.1 to fix local process-based
         // authentication, if 0.0.0.0 is used as the API listen address.
+        let listen_unspecified = server_addr.ip().is_unspecified();
         let server_addr = match server_addr.ip() {
             IpAddr::V4(ip) if ip.is_unspecified() => {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server_addr.port())
+            }
+            IpAddr::V6(ip) if ip.is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), server_addr.port())
             }
             _ => server_addr,
         };
@@ -135,6 +140,7 @@ impl ApiAuthenticator {
             bin_dir,
             allowed_clients,
             server_addr,
+            listen_unspecified,
             retry_delay: AUTH_RETRY_DELAY,
         }
     }
@@ -247,8 +253,17 @@ impl ApiAuthenticator {
         let real_root = std::fs::canonicalize(&self.bin_dir)
             .map_err(|_| denied(DENIED_MSG_UNIDENTIFIED, false))?;
 
-        // Get the process of the request.
-        let pid = self.lookup.pid_of_connection(client, self.server_addr);
+        // Get the process of the request. When bound to an unspecified address
+        // (0.0.0.0 or ::), connections can arrive on any local IP or ::1.
+        let mut pid = if self.listen_unspecified {
+            let direct_server = SocketAddr::new(client.ip(), self.server_addr.port());
+            self.lookup.pid_of_connection(client, direct_server)
+        } else {
+            -1
+        };
+        if pid < 0 {
+            pid = self.lookup.pid_of_connection(client, self.server_addr);
+        }
         if pid < 0 {
             return Err(denied(DENIED_MSG_UNIDENTIFIED, false));
         }
@@ -340,6 +355,7 @@ impl Authenticator for ApiAuthenticator {
 pub struct SystemLookup {
     cache: Arc<ProcessCache>,
     state: NetState,
+    last_cleanup_secs: std::sync::atomic::AtomicU64,
 }
 
 impl SystemLookup {
@@ -347,6 +363,28 @@ impl SystemLookup {
         SystemLookup {
             cache: ProcessCache::with_default_tag_handlers(ProcReader::new(ProcFs::default())),
             state: NetState::new(ProcFs::default()),
+            last_cleanup_secs: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn maybe_clean_cache(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = self.last_cleanup_secs.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) >= 60
+            && self
+                .last_cleanup_secs
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            let mut active = std::collections::HashSet::new();
+            self.cache.clean_storage(&mut active);
         }
     }
 }
@@ -400,6 +438,7 @@ impl ProcessLookup for SystemLookup {
     }
 
     fn process(&self, pid: i32) -> Option<ProcessInfo> {
+        self.maybe_clean_cache();
         let process = self.cache.get_or_find(pid).ok()?;
         Some(ProcessInfo {
             pid: process.pid,

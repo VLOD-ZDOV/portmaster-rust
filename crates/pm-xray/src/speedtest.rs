@@ -164,6 +164,28 @@ fn resolve_ping_ip(address: &str) -> Result<IpAddr, String> {
     first_v6.ok_or_else(|| "no IP address resolved".to_string())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn decode_windows_oem_output(bytes: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    // Windows localized console `ping.exe` emits CP866 OEM bytes on Russian locales.
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x00..=0x7F => b as char,
+            0x80..=0x9F => char::from_u32(0x0410 + u32::from(b - 0x80)).unwrap_or('\u{FFFD}'),
+            0xA0..=0xAF => char::from_u32(0x0430 + u32::from(b - 0xA0)).unwrap_or('\u{FFFD}'),
+            0xE0..=0xEF => char::from_u32(0x0440 + u32::from(b - 0xE0)).unwrap_or('\u{FFFD}'),
+            0xF0 => 'Ё',
+            0xF1 => 'ё',
+            _ => ' ',
+        };
+        out.push(ch);
+    }
+    out
+}
+
 pub(crate) fn parse_icmp_times_ms(output: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for line in output.lines() {
@@ -246,11 +268,17 @@ fn check_icmp_latency(address: &str, samples: u32, timeout: Duration) -> Latency
 
     match out {
         Ok(res) => {
-            let stdout = String::from_utf8_lossy(&res.stdout);
+            #[cfg(windows)]
+            let stdout = decode_windows_oem_output(&res.stdout);
+            #[cfg(not(windows))]
+            let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
             let times = parse_icmp_times_ms(&stdout);
             if !times.is_empty() {
                 finish_latency_samples(PingMode::Icmp, times, None)
             } else {
+                #[cfg(windows)]
+                let stderr = decode_windows_oem_output(&res.stderr).trim().to_string();
+                #[cfg(not(windows))]
                 let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
                 let msg = if !stderr.is_empty() {
                     stderr
@@ -841,5 +869,19 @@ Reply from 1.1.1.1: bytes=32 time=23ms TTL=57";
         assert_eq!(result.mode, "http");
         assert_eq!(result.samples, 2);
         assert!(result.min_ms >= 1);
+    }
+
+    #[test]
+    fn decodes_cp866_russian_windows_ping_output() {
+        // CP866 bytes for "Ответ от 1.1.1.1: число байт=32 время=25мс TTL=57"
+        let cp866: &[u8] = &[
+            0x8E, 0xE2, 0xA2, 0xA5, 0xE2, b' ', 0xAE, 0xE2, b' ', b'1', b'.', b'1', b'.', b'1',
+            b'.', b'1', b':', b' ', 0xE7, 0xA8, 0xE1, 0xAB, 0xAE, b' ', 0xA1, 0xA0, 0xA9, 0xE2,
+            b'=', b'3', b'2', b' ', 0xA2, 0xE0, 0xA5, 0xAC, 0xEF, b'=', b'2', b'5', 0xAC, 0xE1,
+            b' ', b'T', b'T', b'L', b'=', b'5', b'7',
+        ];
+        let decoded = decode_windows_oem_output(cp866);
+        assert!(decoded.contains("время=25мс"), "decoded={decoded:?}");
+        assert_eq!(parse_icmp_times_ms(&decoded), vec![25]);
     }
 }

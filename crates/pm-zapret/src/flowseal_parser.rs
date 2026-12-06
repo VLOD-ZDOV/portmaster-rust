@@ -1,5 +1,6 @@
 //! Parser for Flowseal (`Flowseal/zapret-discord-youtube`) `general*.bat` strategy files.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::model::{ZapretFlavor, ZapretProfile};
@@ -100,10 +101,12 @@ pub fn parse_flowseal_bat(
     }
 
     // Locate the command line invoking winws2.exe or winws.exe.
-    let cmd_line = logical_lines.into_iter().find(|line| {
+    let cmd_idx = logical_lines.iter().position(|line| {
         let low = line.to_ascii_lowercase();
         low.contains("winws2.exe") || low.contains("winws.exe")
     })?;
+    let mut vars = collect_bat_vars(&logical_lines[..cmd_idx]);
+    let cmd_line = logical_lines.swap_remove(cmd_idx);
 
     let ensure_sep = |p: &Path| -> String {
         let mut s = p.to_string_lossy().into_owned();
@@ -114,15 +117,19 @@ pub fn parse_flowseal_bat(
     };
 
     let gf = if game_filter { "1024-65535" } else { "12" };
-    let expanded = cmd_line
-        .replace("%BIN%", &ensure_sep(bin_dir))
-        .replace("%LISTS%", &ensure_sep(lists_dir))
-        .replace("%LUA%", &ensure_sep(lua_dir))
-        .replace("%GameFilterTCP%", gf)
-        .replace("%GameFilterUDP%", gf)
-        .replace("%GameFilter%", gf)
-        .replace("%YoutubeWSOptions%", "")
-        .replace("%YoutubeWSProfile%", "");
+    if let Some(root) = bin_dir.parent() {
+        vars.insert("~dp0".to_string(), ensure_sep(root));
+    }
+    vars.insert("bin".to_string(), ensure_sep(bin_dir));
+    vars.insert("lists".to_string(), ensure_sep(lists_dir));
+    vars.insert("lua".to_string(), ensure_sep(lua_dir));
+    vars.insert("gamefiltertcp".to_string(), gf.to_string());
+    vars.insert("gamefilterudp".to_string(), gf.to_string());
+    vars.insert("gamefilter".to_string(), gf.to_string());
+    vars.insert("youtubewsoptions".to_string(), String::new());
+    vars.insert("youtubewsprofile".to_string(), String::new());
+
+    let expanded = expand_batch_vars(&cmd_line, &vars);
 
     // Split into shell tokens while preserving quoted arguments.
     let tokens = split_windows_cmdline(&expanded);
@@ -216,17 +223,103 @@ pub fn load_flowseal_profiles(
         .collect()
 }
 
+fn collect_bat_vars(lines: &[String]) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for line in lines {
+        let trimmed = line.trim();
+        let rest = if let Some(r) = trimmed.strip_prefix("set ").or_else(|| trimmed.strip_prefix("SET ")) {
+            r.trim_start()
+        } else {
+            let low = trimmed.to_ascii_lowercase();
+            let Some(after) = low.strip_prefix("set") else {
+                continue;
+            };
+            if !after.starts_with(char::is_whitespace) {
+                continue;
+            }
+            trimmed[3..].trim_start()
+        };
+        let rest = rest
+            .strip_prefix("/a ")
+            .or_else(|| rest.strip_prefix("/A "))
+            .unwrap_or(rest)
+            .trim();
+        let assignment = if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            inner
+        } else {
+            rest
+        };
+        let Some((key, val)) = assignment.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            let val = val.trim().trim_matches('"').to_string();
+            vars.insert(key, val);
+        }
+    }
+    vars
+}
+
+fn expand_batch_vars(input: &str, vars: &HashMap<String, String>) -> String {
+    let mut current = input.to_string();
+    // Two passes handle simple nested references such as `%~dp0bin\` inside `set` values.
+    for _ in 0..2 {
+        let mut out = String::with_capacity(current.len());
+        let bytes = current.as_bytes();
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                    out.push('%');
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                if let Some(rel_end) = current[i + 1..].find('%') {
+                    let var_name = &current[i + 1..i + 1 + rel_end];
+                    if !var_name.contains(char::is_whitespace) {
+                        if let Some(val) = vars.get(&var_name.to_ascii_lowercase()) {
+                            out.push_str(val);
+                            i += 1 + rel_end + 1;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = current[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        current = out;
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
 fn split_windows_cmdline(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut token_started = false;
+    let mut chars = input.chars().peekable();
 
-    for ch in input.chars() {
+    while let Some(ch) = chars.next() {
         match ch {
             '"' => {
                 in_quotes = !in_quotes;
                 token_started = true;
+            }
+            '^' if !in_quotes => {
+                // cmd.exe escapes the following char outside double quotes (e.g. ^!, ^^, ^&).
+                if let Some(next_ch) = chars.next() {
+                    cur.push(next_ch);
+                    token_started = true;
+                }
             }
             c if c.is_whitespace() && !in_quotes => {
                 if token_started {
@@ -290,5 +383,32 @@ start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTC
             .args
             .iter()
             .any(|a| a == "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero"));
+    }
+
+    #[test]
+    fn parses_caret_escapes_case_insensitive_vars_and_custom_set() {
+        let bat = r#"@echo off
+set "BIN=%~dp0bin\"
+set CUSTOM_FLAG=--dpi-desync-repeats=6
+start "zapret: alt" /min "%bin%winws2.exe" --wf-tcp=80,443,%gamefilter% --filter-tcp=443 ^
+--hostlist="%lists%list-general.txt" --dpi-desync-fake-tls=^! --dpi-desync-fake-quic="%BIN%quic.bin" %custom_flag% ^
+--dpi-desync=fake,multisplit
+"#;
+        let profile = parse_flowseal_bat(
+            "general (ALT).bat",
+            bat,
+            Path::new("/tmp/fs/bin"),
+            Path::new("/tmp/fs/lists"),
+            Path::new("/tmp/fs/lua"),
+            true,
+        )
+        .expect("should parse ALT bat");
+        assert_eq!(profile.tcp_ports, "80,443,1024-65535");
+        assert!(profile.args.contains(&"--dpi-desync-fake-tls=!".to_string()));
+        assert!(profile.args.contains(&"--dpi-desync-repeats=6".to_string()));
+        assert!(profile
+            .args
+            .iter()
+            .any(|a| a.contains("list-general.txt") && a.contains("lists")));
     }
 }

@@ -758,3 +758,22 @@ async fn blocked_apps_via_vpn_unlocks_dns_only_when_opted_in() {
     assert_eq!(out_on.unwrap().answer.len(), 1);
     assert_eq!(conn_on.lock().unwrap().verdict, Verdict::Accept);
 }
+
+#[test]
+fn filtering_extra_section_does_not_block_non_address_answer() {
+    let fx = fx(block_internet());
+    let conn = dns_conn(&fx, "mail.example.");
+    // Answer is an MX/CNAME non-address record; Extra carries an A glue record on the internet.
+    let mut rr = response(
+        "mail.example.",
+        IpScope::Global,
+        vec![cname("mail.example.", "mx1.mail.example.")],
+    );
+    rr.extra = vec![a("mx1.mail.example.", "93.184.216.34")];
+
+    let out = run_filter(&fx, &conn, rr, false);
+    assert!(out.extra.is_empty());
+    assert!(out.filtered);
+    assert_eq!(out.answer.len(), 1);
+    assert_ne!(conn.lock().unwrap().verdict, Verdict::Block);
+}

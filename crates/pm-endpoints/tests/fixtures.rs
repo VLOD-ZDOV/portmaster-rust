@@ -335,3 +335,11 @@ fn match_multi_validate_and_is_set() {
         r#"encountered 2 errors, first was: invalid endpoint definition: "nope""#
     );
 }
+
+#[test]
+fn cidr_matches_ipv4_mapped_ipv6() {
+    let env = env(StaticLocations::new());
+    let mut e = global_entity(&env, "::ffff:192.168.1.5", 6, 443);
+    let ep = parse_endpoint("- 192.168.0.0/16").unwrap();
+    assert_eq!(ep.matches(&mut e).0, EpResult::Denied);
+}

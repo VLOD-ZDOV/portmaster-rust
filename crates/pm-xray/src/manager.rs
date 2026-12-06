@@ -54,7 +54,7 @@ impl ChildHandle for SystemChild {
     fn try_wait(&mut self) -> std::result::Result<Option<i32>, String> {
         self.child
             .try_wait()
-            .map(|status| status.and_then(|status| status.code()))
+            .map(|status| status.map(|status| status.code().unwrap_or(-1)))
             .map_err(|error| error.to_string())
     }
 
@@ -62,10 +62,13 @@ impl ChildHandle for SystemChild {
         let res = self.child.kill().map_err(|error| error.to_string());
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             // Forcefully terminate the process and any child processes on Windows to prevent zombies
             let pid = self.id;
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -104,13 +107,20 @@ impl ProcessAdapter for SystemProcessAdapter {
         }
         let validated = crate::validate_xray_binary_path(&candidate, &self.bin_dir)?;
         let cmd_binary = validated.to_string_lossy().into_owned();
-        let mut child = Command::new(&validated)
-            .arg("run")
+        let mut cmd = Command::new(&validated);
+        cmd.arg("run")
             .arg("-config")
             .arg(config)
             .env("XRAY_LOCATION_ASSET", asset_dir)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|error| format!("failed to start {cmd_binary}: {error}"))?;
         let id = child.id();
@@ -918,5 +928,20 @@ mod tests {
         assert!(!dummy_config.exists());
         assert!(!dummy_xray.exists());
         assert!(persist_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_killed_child_is_reported_as_exited() {
+        let raw = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn sleep");
+        let id = raw.id();
+        let mut handle = SystemChild { child: raw, id };
+        assert_eq!(handle.try_wait().unwrap(), None);
+        handle.kill().unwrap();
+        let code = handle.wait().unwrap();
+        assert_eq!(code, -1);
     }
 }

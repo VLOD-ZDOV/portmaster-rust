@@ -40,9 +40,12 @@ Rectangle {
         var out = []
         for (var i = 0; i < src.length; i++) {
             var a = src[i]
-            if (q !== "" && (a.name || "").toLowerCase().indexOf(q) < 0) continue
+            if (q !== "" &&
+                (a.name || "").toLowerCase().indexOf(q) < 0 &&
+                (a.path || "").toLowerCase().indexOf(q) < 0 &&
+                (a.id || "").toLowerCase().indexOf(q) < 0) continue
             if (flt === "xray" && (a.xrayCount || 0) <= 0 && !a.effectiveVpn) continue
-            if (flt === "direct" && (a.directCount || 0) <= 0) continue
+            if (flt === "direct" && (a.directCount || 0) <= 0 && (a.effectiveVpn || a.blockInternet || a.action === "block")) continue
             if (flt === "blocked" && (a.blockedCount || 0) <= 0 && !a.blockInternet && a.action !== "block") continue
             out.push(a)
         }
@@ -445,7 +448,10 @@ Rectangle {
                 Label { id: sbLbl; anchors.centerIn: parent; text: pm.sideBlockedTotal; color: "#f03c3c"; font.pixelSize: 9; font.bold: true }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scoutFilter = (root.scoutFilter === "blocked" ? "all" : "blocked") }
             }
-            Label { text: pm.activeApps.length; color: "#cacad4"; font.pixelSize: 10; font.bold: true }
+            Label {
+                text: (root.scoutFilter !== "all" || root.scoutSearch !== "") ? (scoutAppsModel.count + "/" + pm.activeApps.length) : scoutAppsModel.count
+                color: "#cacad4"; font.pixelSize: 10; font.bold: true
+            }
         }
 
         TextField {
@@ -454,7 +460,7 @@ Rectangle {
             placeholderTextColor: "#666666"
             color: "#ffffff"
             font.pixelSize: 11
-            onTextChanged: root.scoutSearch = text.toLowerCase()
+            onTextChanged: root.scoutSearch = text.trim().toLowerCase()
             background: Rectangle { color: "#1b1b1b"; border.color: "#2c2c2c"; radius: 4 }
         }
 
@@ -573,7 +579,12 @@ Rectangle {
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 0
                         Label { text: appItem.name || ""; color: "#f0f0f5"; font.pixelSize: 11; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
-                        Label { text: appItem.effectiveVpn ? "Xray" : ((appItem.blockInternet || appItem.action === "block") ? (pm.isRu ? "Блок" : "Blocked") : (pm.isRu ? "Прямо" : "Direct")); color: (appItem.blockInternet || appItem.action === "block") ? "#e01d1d" : (appItem.effectiveVpn ? "#4e97fa" : "#1de966"); font.pixelSize: 9 }
+                        Label {
+                            readonly property bool isBlocked: !!(appItem.blockInternet || appItem.action === "block") && !appItem.effectiveVpn
+                            text: isBlocked ? (pm.isRu ? "Блок" : "Blocked") : (appItem.effectiveVpn ? "Xray" : (pm.isRu ? "Прямо" : "Direct"))
+                            color: isBlocked ? "#e01d1d" : (appItem.effectiveVpn ? "#4e97fa" : "#1de966")
+                            font.pixelSize: 9
+                        }
                     }
                     Row {
                         spacing: 3

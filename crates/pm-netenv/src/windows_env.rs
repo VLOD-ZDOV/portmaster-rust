@@ -58,11 +58,26 @@ fn parse_interface_list(output: &str) -> DefaultNetInterface {
 
         match key.as_str() {
             "InterfaceIndex" => default_if.interface_index = value,
-            "IPv4DefaultGateway" => default_if.ipv4_default_gateway = value.parse().ok(),
-            "IPv6DefaultGateway" => default_if.ipv6_default_gateway = value.parse().ok(),
+            "IPv4DefaultGateway" => {
+                default_if.ipv4_default_gateway = value
+                    .trim_matches(|c| c == '{' || c == '}')
+                    .split([',', ';', ' ', '\t'])
+                    .find_map(|part| part.trim().parse().ok());
+            }
+            "IPv6DefaultGateway" => {
+                default_if.ipv6_default_gateway = value
+                    .trim_matches(|c| c == '{' || c == '}')
+                    .split([',', ';', ' ', '\t'])
+                    .find_map(|part| part.trim().parse().ok());
+            }
             "DNSServer" => {
-                if let Ok(ip) = value.parse::<IpAddr>() {
-                    default_if.dns_server.push(ip);
+                for part in value
+                    .trim_matches(|c| c == '{' || c == '}')
+                    .split([',', ';', ' ', '\t'])
+                {
+                    if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                        default_if.dns_server.push(ip);
+                    }
                 }
             }
             _ => {}
@@ -154,6 +169,8 @@ fn gateways_from(default_if: &DefaultNetInterface) -> Vec<GatewayInfo> {
 /// `osdetail.RunPowershellCmd`.
 #[cfg(windows)]
 fn run_powershell(script: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = format!(
         "[System.Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n{script}"
     );
@@ -166,6 +183,7 @@ fn run_powershell(script: &str) -> Result<String, String> {
             "-Command",
             &script,
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|error| format!("failed to run powershell: {error}"))?;
     if !output.status.success() {
@@ -189,6 +207,7 @@ fn dns_client_script(interface_index: &str) -> Option<String> {
 #[cfg(windows)]
 fn default_interface() -> Result<DefaultNetInterface, String> {
     const INTERFACE_SCRIPT: &str = "Get-NetRoute -DestinationPrefix '0.0.0.0/0' \
+         | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } \
          | Select-Object -First 1 | Get-NetIPConfiguration | Format-List";
 
     let output = run_powershell(INTERFACE_SCRIPT)?;
@@ -293,5 +312,19 @@ DNSServer          : 192.168.1.1\r
         assert_eq!(dns_client_script("-1"), None);
         assert_eq!(dns_client_script("1; calc.exe"), None);
         assert_eq!(dns_client_script("abc"), None);
+    }
+
+    #[test]
+    fn parses_braced_dns_server_lists_and_gateways() {
+        let raw = "\
+InterfaceIndex     : 7\r
+IPv4DefaultGateway : {10.0.0.1}\r
+DNSServer          : {10.0.0.1, 1.1.1.1; 8.8.8.8}\r
+";
+        let parsed = parse_interface_list(raw);
+        assert_eq!(parsed.interface_index, "7");
+        assert_eq!(parsed.ipv4_default_gateway, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(parsed.dns_server.len(), 3);
+        assert_eq!(parsed.dns_server[2], "8.8.8.8".parse::<IpAddr>().unwrap());
     }
 }

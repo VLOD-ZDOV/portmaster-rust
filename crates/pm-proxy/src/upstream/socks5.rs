@@ -38,6 +38,12 @@ async fn socks5_negotiate(
                 "socks5: no acceptable authentication methods",
             ));
         }
+        if resp[1] != SOCKS5_AUTH_NONE && resp[1] != SOCKS5_AUTH_USER_PASS {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socks5: server selected unsupported authentication method",
+            ));
+        }
         if resp[1] == SOCKS5_AUTH_USER_PASS {
             let user_bytes = user.as_bytes();
             let pass_bytes = pass.unwrap_or("").as_bytes();
@@ -57,7 +63,7 @@ async fn socks5_negotiate(
             stream.write_all(&auth_req).await?;
             let mut auth_resp = [0u8; 2];
             stream.read_exact(&mut auth_resp).await?;
-            if auth_resp[1] != 0 {
+            if auth_resp[0] != SOCKS5_USER_PASS_VERSION || auth_resp[1] != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "socks5: authentication failed",
@@ -282,4 +288,28 @@ pub fn decode_udp_packet(packet: &[u8]) -> io::Result<&[u8]> {
         ));
     }
     Ok(&packet[header_len..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn rejects_unsupported_auth_method_selected_by_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 4];
+            let _ = sock.read_exact(&mut greeting).await;
+            let _ = sock.write_all(&[SOCKS5_VERSION, 0x01]).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let err = socks5_negotiate(&mut client, Some("u"), Some("p"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
 }

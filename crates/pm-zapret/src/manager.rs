@@ -17,6 +17,7 @@ use crate::{Error, Result};
 struct RunningChild {
     child: Child,
     pid: u32,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
 }
 
 impl RunningChild {
@@ -32,6 +33,37 @@ impl RunningChild {
                 .status();
         }
         let _ = self.child.wait();
+    }
+}
+
+fn format_exit_status(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return format!("signal {sig}");
+        }
+    }
+    "unknown termination status".to_string()
+}
+
+fn format_exit_error(
+    label: &str,
+    status: std::process::ExitStatus,
+    stderr: &Arc<Mutex<Vec<String>>>,
+) -> String {
+    let status_desc = format_exit_status(status);
+    let tail = stderr
+        .lock()
+        .map(|lines| lines.join(" | "))
+        .unwrap_or_default();
+    if tail.is_empty() {
+        format!("zapret ({label}) exited immediately ({status_desc})")
+    } else {
+        format!("zapret ({label}) exited ({status_desc}): {tail}")
     }
 }
 
@@ -236,24 +268,25 @@ impl ZapretManager {
 
         if hostlist_file.is_some() || exclude_file.is_some() {
             let mut with_lists: Vec<String> = Vec::with_capacity(expanded.len() + 8);
-            // Apply hostlist/exclude to every `--filter-tcp` / `--filter-udp` section (after init args).
-            let mut in_section = false;
-            for arg in expanded {
-                if arg == "--new" {
-                    in_section = false;
-                    with_lists.push(arg);
-                    continue;
+            for section in expanded.split(|a| a == "--new") {
+                if !with_lists.is_empty() {
+                    with_lists.push("--new".to_string());
                 }
-                with_lists.push(arg.clone());
-                if !in_section
-                    && (arg.starts_with("--filter-tcp") || arg.starts_with("--filter-udp"))
-                {
-                    in_section = true;
-                    if let Some(ref hf) = hostlist_file {
-                        with_lists.push(format!("--hostlist={}", hf.display()));
-                    }
-                    if let Some(ref ef) = exclude_file {
-                        with_lists.push(format!("--hostlist-exclude={}", ef.display()));
+                let inject = section_supports_hostlist(section);
+                let mut injected = false;
+                for arg in section {
+                    with_lists.push(arg.clone());
+                    if inject
+                        && !injected
+                        && (arg.starts_with("--filter-tcp") || arg.starts_with("--filter-udp"))
+                    {
+                        injected = true;
+                        if let Some(ref hf) = hostlist_file {
+                            with_lists.push(format!("--hostlist={}", hf.display()));
+                        }
+                        if let Some(ref ef) = exclude_file {
+                            with_lists.push(format!("--hostlist-exclude={}", ef.display()));
+                        }
                     }
                 }
             }
@@ -290,14 +323,29 @@ impl ZapretManager {
                 }
             });
         }
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         if let Some(stderr) = child.stderr.take() {
+            let tail_buf = Arc::clone(&stderr_tail);
             thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
                     tracing::warn!(target: "zapret", %label, pid, "{line}");
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(mut buf) = tail_buf.lock() {
+                            if buf.len() >= 20 {
+                                buf.remove(0);
+                            }
+                            buf.push(trimmed.to_string());
+                        }
+                    }
                 }
             });
         }
-        Ok(RunningChild { child, pid })
+        Ok(RunningChild {
+            child,
+            pid,
+            stderr_tail,
+        })
     }
 
     /// Starts Zapret for the given active slots.
@@ -380,6 +428,35 @@ impl ZapretManager {
                 *pids = pids_set;
             }
             apply_slot_rules(&ipt_slots);
+
+            // Verify children stay alive past initial startup (catches SIGSEGV / bad args / missing files).
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let mut startup_err: Option<String> = None;
+            for (idx, ch) in spawned_children.iter_mut().enumerate() {
+                if let Ok(Some(status)) = ch.child.try_wait() {
+                    let lbl = slot_infos
+                        .get(idx)
+                        .map(|s| s.profile_id.as_str())
+                        .unwrap_or("zapret2");
+                    startup_err = Some(format_exit_error(lbl, status, &ch.stderr_tail));
+                    break;
+                }
+            }
+            if let Some(err_msg) = startup_err {
+                for mut ch in spawned_children {
+                    ch.kill_and_wait();
+                }
+                if let Ok(mut pids) = self.active_pids.write() {
+                    pids.clear();
+                }
+                guard.running = false;
+                guard.slots.clear();
+                guard.error = Some(err_msg.clone());
+                drop(guard);
+                cleanup_iptables();
+                return Err(Error::Process(err_msg));
+            }
+
             guard.children = spawned_children;
             guard.slots = slot_infos;
             guard.running = true;
@@ -411,13 +488,33 @@ impl ZapretManager {
                 exclude_hostlist,
             ));
 
-            let work_dir = binary.parent();
-            match self.spawn_binary(&binary, work_dir, &args, &primary.profile.id) {
-                Ok(rc) => {
+            let fs_bin = self.data_dir.join("zapret").join("flowseal").join("bin");
+            let work_dir_buf = if flavor == ZapretFlavor::Flowseal && fs_bin.is_dir() {
+                fs_bin
+            } else {
+                binary
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.bin_dir.clone())
+            };
+            match self.spawn_binary(&binary, Some(&work_dir_buf), &args, &primary.profile.id) {
+                Ok(mut rc) => {
                     let pid = rc.pid;
                     if let Ok(mut pids) = self.active_pids.write() {
                         pids.clear();
                         pids.insert(pid);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    if let Ok(Some(status)) = rc.child.try_wait() {
+                        let msg = format_exit_error(&primary.profile.id, status, &rc.stderr_tail);
+                        rc.kill_and_wait();
+                        if let Ok(mut pids) = self.active_pids.write() {
+                            pids.clear();
+                        }
+                        guard.running = false;
+                        guard.slots.clear();
+                        guard.error = Some(msg.clone());
+                        return Err(Error::Process(msg));
                     }
                     guard.children = vec![rc];
                     guard.slots = vec![ActiveSlotInfo {
@@ -477,7 +574,16 @@ impl ZapretManager {
         }
         args.extend(self.prepare_profile_args(profile, &[], &[]));
 
-        let rc = self.spawn_binary(&binary, binary.parent(), &args, "autotune")?;
+        let fs_bin = self.data_dir.join("zapret").join("flowseal").join("bin");
+        let work_dir = if flavor == ZapretFlavor::Flowseal && fs_bin.is_dir() {
+            fs_bin
+        } else {
+            binary
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.bin_dir.clone())
+        };
+        let rc = self.spawn_binary(&binary, Some(&work_dir), &args, "autotune")?;
         if let Ok(mut pids) = self.active_pids.write() {
             pids.insert(rc.pid);
         }
@@ -492,23 +598,37 @@ impl ZapretManager {
         let mut exited = HashMap::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx = 0;
+        let mut last_exit_msg: Option<String> = None;
         while idx < guard.children.len() {
             match guard.children[idx].child.try_wait() {
                 Ok(Some(status)) => {
-                    let pid = guard.children[idx].pid;
-                    exited.insert(pid, status.code());
-                    guard.children.remove(idx);
+                    let ch = guard.children.remove(idx);
+                    exited.insert(ch.pid, status.code());
+                    last_exit_msg = Some(format_exit_error(
+                        &ch.pid.to_string(),
+                        status,
+                        &ch.stderr_tail,
+                    ));
                     if let Ok(mut pids) = self.active_pids.write() {
-                        pids.remove(&pid);
+                        pids.remove(&ch.pid);
                     }
                 }
                 _ => idx += 1,
             }
         }
-        if guard.running && guard.children.is_empty() {
+        let need_cleanup = if guard.running && guard.children.is_empty() {
             guard.running = false;
-            guard.error = Some("zapret process exited unexpectedly".to_string());
+            guard.error = Some(
+                last_exit_msg.unwrap_or_else(|| "zapret process exited unexpectedly".to_string()),
+            );
             guard.slots.clear();
+            true
+        } else {
+            false
+        };
+        drop(guard);
+        if need_cleanup {
+            cleanup_iptables();
         }
         exited
     }
@@ -542,4 +662,106 @@ fn sanitize_id(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect()
+}
+
+/// Hostlist matching only applies to HTTP/TLS/QUIC SNI sections, not IPSet or raw UDP/L7 game/voice.
+fn section_supports_hostlist(section: &[String]) -> bool {
+    let mut has_tcp = false;
+    let mut has_sni_udp = false;
+
+    for arg in section {
+        if arg.starts_with("--ipset=") || arg.starts_with("--ipset-ip=") {
+            return false;
+        }
+        if let Some(l7) = arg.strip_prefix("--filter-l7=") {
+            let all_non_sni = l7
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .all(|p| matches!(p.as_str(), "discord" | "stun" | "wireguard" | "dht" | "bittorrent"));
+            if all_non_sni && !l7.trim().is_empty() {
+                return false;
+            }
+        }
+        if arg.starts_with("--filter-tcp") {
+            has_tcp = true;
+        } else if let Some(ports) = arg.strip_prefix("--filter-udp=") {
+            if ports.split(',').any(|p| {
+                let t = p.trim();
+                t == "443" || t == "80" || t == "0-65535" || t == "1-65535"
+            }) {
+                has_sni_udp = true;
+            }
+        }
+    }
+
+    has_tcp || has_sni_udp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostlist_not_injected_into_discord_voice_or_ipset_sections() {
+        let temp = std::env::temp_dir().join(format!("pm-zapret-mgr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let mgr = ZapretManager::new(
+            temp.join("bin"),
+            temp.join("data"),
+            Arc::new(RwLock::new(HashSet::new())),
+        );
+
+        let discord_prof = ZapretProfile {
+            id: "zapret2-discord-only".into(),
+            name: "Discord".into(),
+            flavor: ZapretFlavor::Zapret2,
+            description: String::new(),
+            args: vec![
+                "--filter-tcp=443".into(),
+                "--lua-desync=fake".into(),
+                "--new".into(),
+                "--filter-udp=443".into(),
+                "--lua-desync=fake".into(),
+                "--new".into(),
+                "--filter-udp=19294-19344,50000-50100".into(),
+                "--filter-l7=discord,stun".into(),
+                "--lua-desync=fake".into(),
+            ],
+            tcp_ports: "443".into(),
+            udp_ports: "443,19294-19344,50000-50100".into(),
+            hostlist: vec!["discord.com".into()],
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        };
+        let args = mgr.prepare_profile_args(&discord_prof, &["example.com".into()], &[]);
+        let sections: Vec<&[String]> = args.split(|a| a == "--new").collect();
+        assert_eq!(sections.len(), 3);
+        assert!(sections[0].iter().any(|a| a.starts_with("--hostlist=")));
+        assert!(sections[1].iter().any(|a| a.starts_with("--hostlist=")));
+        assert!(!sections[2].iter().any(|a| a.starts_with("--hostlist=")));
+
+        let ipset_prof = ZapretProfile {
+            id: "flowseal-alt".into(),
+            name: "Flowseal ALT".into(),
+            flavor: ZapretFlavor::Flowseal,
+            description: String::new(),
+            args: vec![
+                "--filter-tcp=443".into(),
+                "--ipset=ipset-all.txt".into(),
+                "--lua-desync=fake".into(),
+            ],
+            tcp_ports: "443".into(),
+            udp_ports: String::new(),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        };
+        let args2 = mgr.prepare_profile_args(&ipset_prof, &["example.com".into()], &[]);
+        assert!(!args2.iter().any(|a| a.starts_with("--hostlist=")));
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
 }

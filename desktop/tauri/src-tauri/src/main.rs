@@ -110,13 +110,13 @@ impl portmaster::Handler for WsHandler {
         let cli_ui = cli.clone();
         let background = self.background;
         tauri::async_runtime::spawn(async move {
-            let mut flavor = "qt".to_string();
+            let mut flavor = traymenu::DEFAULT_UI_FLAVOR.to_string();
             if let Ok(mut rx) = cli_ui.request(portapi::types::Request::Get("config:core/uiFlavor".to_string())).await {
                 if let Some(portapi::types::Response::Ok(_, payload)) = rx.recv().await {
                     if let Ok(v) = payload.parse::<serde_json::Value>() {
                         flavor = v.get("Value").and_then(|x| x.as_str())
                             .or_else(|| v.get("DefaultValue").and_then(|x| x.as_str()))
-                            .unwrap_or("qt")
+                            .unwrap_or(traymenu::DEFAULT_UI_FLAVOR)
                             .to_string();
                     }
                 }
@@ -202,7 +202,7 @@ fn main() {
 
     relaunch::run_relaunch_helper_if_requested();
 
-    if tauri::webview_version().is_err() {
+    if tauri::webview_version().is_err() && traymenu::find_qt_binary().is_none() {
         std::process::exit(show_webview_not_installed_dialog());
     }
 
@@ -263,7 +263,11 @@ fn main() {
             .build())
         // Single instance guard
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-            // Send info to already dunning instance.
+            // Do not pop the window when secondary invocation asks for background/tray mode.
+            if argv.iter().any(|arg| arg == "--background") {
+                return;
+            }
+            // Send info to already running instance.
             let _ = app.emit("single-instance", Payload { args: argv, cwd });
         }))
         // Notification support

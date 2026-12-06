@@ -173,8 +173,10 @@ async fn udp_proxy_serves_a_pending_request() {
     let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
     let client_local = client.local_addr().expect("client addr");
 
+    let mut udp_conn = connection(client_local, echo_addr);
+    udp_conn.ip_protocol = protocol::UDP;
     queue
-        .await_request(&connection(client_local, echo_addr), "", "", &env)
+        .await_request(&udp_conn, "", "", &env)
         .expect("await request");
 
     client

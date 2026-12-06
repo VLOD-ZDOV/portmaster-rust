@@ -42,5 +42,8 @@ tokio = { workspace = true, features = ["full", "test-util"] }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["net"] }
 
+[target.'cfg(windows)'.dependencies]
+pm-winplatform = { path = "../pm-winplatform" }
+
 [lints]
 workspace = true

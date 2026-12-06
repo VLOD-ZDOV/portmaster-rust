@@ -61,6 +61,32 @@ fn deterministic_hwid(url: &str) -> String {
     hex::encode(&result[..16])
 }
 
+fn encode_wg_list_param(val: Option<&serde_json::Value>, key: &str, params: &mut Vec<String>) {
+    let Some(val) = val else { return };
+    if let Some(arr) = val.as_array() {
+        let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).filter(|s| !s.is_empty()).collect();
+        if !items.is_empty() {
+            params.push(format!("{key}={}", url_encode(&items.join(","))));
+        }
+    } else if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+        params.push(format!("{key}={}", url_encode(s)));
+    }
+}
+
+fn format_wireguard_link(
+    priv_key: &str,
+    endpoint: &str,
+    params: &[String],
+    tag: &str,
+) -> String {
+    format!(
+        "wireguard://{}@{endpoint}?{}#{}",
+        url_encode(priv_key),
+        params.join("&"),
+        url_encode(tag)
+    )
+}
+
 fn url_encode(input: &str) -> String {
     let mut encoded = String::with_capacity(input.len());
     for b in input.bytes() {
@@ -221,7 +247,7 @@ impl SubscriptionFetcher for HttpFetcher {
 
 fn extract_direct_links(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
     if text.contains("[Interface]") && text.contains("[Peer]") {
-        let b64 = STANDARD.encode(text.as_bytes());
+        let b64 = URL_SAFE_NO_PAD.encode(text.as_bytes());
         let link = format!("wireguard://{b64}#WireGuard");
         if !seen.contains(&link) {
             seen.insert(link.clone());
@@ -481,25 +507,36 @@ fn parse_outbound_object(
                     .unwrap_or_default();
                 if !priv_key.is_empty() && !pub_key.is_empty() {
                     let mut params = Vec::new();
-                    params.push(format!("publickey={pub_key}"));
+                    params.push(format!("publickey={}", url_encode(pub_key)));
                     if let Some(psk) = ob_map.get("pre_shared_key").or_else(|| ob_map.get("preshared_key")).and_then(|v| v.as_str()) {
                         if !psk.is_empty() {
-                            params.push(format!("presharedkey={psk}"));
+                            params.push(format!("presharedkey={}", url_encode(psk)));
                         }
                     }
-                    if let Some(local_addr) = ob_map.get("local_address") {
-                        if let Some(arr) = local_addr.as_array() {
-                            let ips: Vec<_> = arr.iter().filter_map(|v| v.as_str()).collect();
-                            if !ips.is_empty() {
-                                params.push(format!("address={}", ips.join(",")));
-                            }
-                        } else if let Some(s) = local_addr.as_str() {
-                            params.push(format!("address={s}"));
+                    encode_wg_list_param(ob_map.get("local_address"), "address", &mut params);
+                    encode_wg_list_param(ob_map.get("allowed_ips"), "allowedips", &mut params);
+                    encode_wg_list_param(ob_map.get("dns"), "dns", &mut params);
+                    if let Some(mtu) = ob_map.get("mtu").and_then(|v| v.as_u64()) {
+                        if mtu > 0 {
+                            params.push(format!("mtu={mtu}"));
+                        }
+                    }
+                    if let Some(ka) = ob_map
+                        .get("persistent_keepalive_interval")
+                        .or_else(|| ob_map.get("keep_alive"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        if ka > 0 {
+                            params.push(format!("keepalive={ka}"));
                         }
                     }
                     append_wireguard_amnezia_params(ob, &mut params);
-                    let query = params.join("&");
-                    let link = format!("wireguard://{priv_key}@{server}:{port}?{query}#{}", url_encode(final_tag));
+                    let link = format_wireguard_link(
+                        priv_key,
+                        &format!("{server}:{port}"),
+                        &params,
+                        final_tag,
+                    );
                     if !seen.contains(&link) {
                         seen.insert(link.clone());
                         out.push(link);
@@ -715,25 +752,30 @@ fn parse_outbound_object(
                             continue;
                         }
                         let mut params = Vec::new();
-                        params.push(format!("publickey={pub_key}"));
+                        params.push(format!("publickey={}", url_encode(pub_key)));
                         if let Some(psk) = peer.get("preSharedKey").and_then(|v| v.as_str()) {
                             if !psk.is_empty() {
-                                params.push(format!("presharedkey={psk}"));
+                                params.push(format!("presharedkey={}", url_encode(psk)));
                             }
                         }
-                        if let Some(addr) = settings.and_then(|s| s.get("address")) {
-                            if let Some(arr) = addr.as_array() {
-                                let ips: Vec<_> = arr.iter().filter_map(|v| v.as_str()).collect();
-                                if !ips.is_empty() {
-                                    params.push(format!("address={}", ips.join(",")));
-                                }
+                        encode_wg_list_param(settings.and_then(|s| s.get("address")), "address", &mut params);
+                        encode_wg_list_param(peer.get("allowedIPs"), "allowedips", &mut params);
+                        encode_wg_list_param(settings.and_then(|s| s.get("dns")), "dns", &mut params);
+                        if let Some(mtu) = settings.and_then(|s| s.get("mtu")).and_then(|v| v.as_u64()) {
+                            if mtu > 0 {
+                                params.push(format!("mtu={mtu}"));
+                            }
+                        }
+                        if let Some(ka) = peer.get("keepAlive").and_then(|v| v.as_u64()) {
+                            if ka > 0 {
+                                params.push(format!("keepalive={ka}"));
                             }
                         }
                         if let Some(s_obj) = settings {
                             append_wireguard_amnezia_params(s_obj, &mut params);
                         }
                         let final_tag = if tag.is_empty() { endpoint } else { tag };
-                        let link = format!("wireguard://{secret_key}@{endpoint}?{}#{}", params.join("&"), url_encode(final_tag));
+                        let link = format_wireguard_link(secret_key, endpoint, &params, final_tag);
                         if !seen.contains(&link) {
                             seen.insert(link.clone());
                             out.push(link);
@@ -1599,5 +1641,38 @@ mod tests {
         let reloaded = store.get_node(&node.id).unwrap();
         assert_eq!(reloaded.country_code, "NL");
         assert!(reloaded.latitude.is_some() && reloaded.longitude.is_some());
+    }
+
+    #[test]
+    fn wireguard_json_round_trip_preserves_base64_keys_and_params() {
+        let priv_key = "a+b/c+d/e+f/g+h/i+j/k+l/m+n/o+p/q+r/s+t/u+w=";
+        let pub_key = "1+2/3+4/5+6/7+8/9+0/a+b/c+d/e+f/g+h/i+j/k+l=";
+        let payload = serde_json::json!({
+            "outbounds": [{
+                "type": "wireguard",
+                "tag": "WG-Test",
+                "server": "1.2.3.4",
+                "server_port": 51820,
+                "private_key": priv_key,
+                "peer_public_key": pub_key,
+                "local_address": ["10.64.0.2/32"],
+                "allowed_ips": ["10.99.0.0/16"],
+                "dns": ["10.64.0.1"],
+                "mtu": 1380,
+                "persistent_keepalive_interval": 15
+            }]
+        })
+        .to_string();
+        let links = decode_payload(&payload).unwrap();
+        assert_eq!(links.len(), 1);
+        let parsed = crate::parser::parse_link(&links[0]).unwrap();
+        let wg = parsed.wireguard.expect("wireguard profile");
+        assert_eq!(wg.secret_key, priv_key);
+        assert_eq!(wg.public_key, pub_key);
+        assert_eq!(wg.addresses, vec!["10.64.0.2/32"]);
+        assert_eq!(wg.allowed_ips, vec!["10.99.0.0/16"]);
+        assert_eq!(wg.dns, vec!["10.64.0.1"]);
+        assert_eq!(wg.mtu, 1380);
+        assert_eq!(wg.keep_alive, 15);
     }
 }

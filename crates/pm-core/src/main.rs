@@ -189,7 +189,7 @@ fn run_service() -> anyhow::Result<()> {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 tracing::info!("SCM control event: stop/shutdown requested");
-                let _ = stop_tx.blocking_send(());
+                let _ = stop_tx.try_send(());
                 ServiceControlHandlerResult::NoError
             }
             _ => ServiceControlHandlerResult::NotImplemented,
@@ -228,7 +228,11 @@ fn run_service() -> anyhow::Result<()> {
         }
     };
 
+    let worker_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 6));
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(32)
         .enable_all()
         .build()
         .map_err(|e| anyhow::anyhow!("failed to start runtime: {e}"))?;
@@ -292,12 +296,19 @@ fn run_service() -> anyhow::Result<()> {
             }
         });
 
+        let service_for_flag = Arc::clone(&service);
         let outcome = service.run().await;
 
-        let exit_code = if outcome.is_ok() {
-            ServiceExitCode::NO_ERROR
-        } else {
-            ServiceExitCode::Win32(1)
+        // Unload the kernel driver before reporting Stopped to SCM so an immediate restart never races it.
+        let _ = pm_winkext::force_stop_driver();
+
+        let exit_code = match &outcome {
+            Ok(()) if service_for_flag.restart_requested() => {
+                tracing::info!(code = cli::RESTART_EXIT_CODE, "restarting core service");
+                ServiceExitCode::ServiceSpecific(cli::RESTART_EXIT_CODE as u32)
+            }
+            Ok(()) => ServiceExitCode::NO_ERROR,
+            Err(_) => ServiceExitCode::Win32(1),
         };
 
         // Notify service manager that service has stopped.

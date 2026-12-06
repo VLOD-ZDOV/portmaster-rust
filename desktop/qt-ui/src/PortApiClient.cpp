@@ -1,6 +1,7 @@
 #include "PortApiClient.h"
 
 #include <memory>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -67,13 +68,25 @@ QString PortApiClient::baseHttpUrl() const {
     return url.isEmpty() ? QStringLiteral("http://127.0.0.1:817") : url;
 }
 
+void PortApiClient::markUnixSocketFailed(const QString& sockPath) {
+    if (!sockPath.isEmpty()) {
+        m_failedUnixSockets.insert(sockPath, QDateTime::currentMSecsSinceEpoch());
+    }
+}
+
+bool PortApiClient::isUnixSocketSkipped(const QString& sockPath) const {
+    auto it = m_failedUnixSockets.constFind(sockPath);
+    if (it == m_failedUnixSockets.constEnd()) return false;
+    return (QDateTime::currentMSecsSinceEpoch() - it.value()) < 30000;
+}
+
 QString PortApiClient::discoveredSocketPath() const {
 #ifdef Q_OS_UNIX
     if (qEnvironmentVariableIsSet("PORTMASTER_FORCE_TCP")) {
         return {};
     }
     const QString envSock = qEnvironmentVariable("PORTMASTER_API_SOCKET").trimmed();
-    if (!envSock.isEmpty() && QFileInfo::exists(envSock)) {
+    if (!envSock.isEmpty() && QFileInfo::exists(envSock) && !isUnixSocketSkipped(envSock)) {
         return envSock;
     }
     const QString xdg = qEnvironmentVariable("XDG_DATA_HOME").trimmed();
@@ -87,7 +100,7 @@ QString PortApiClient::discoveredSocketPath() const {
     }
     candidates << QDir::homePath() + QStringLiteral("/.local/share/portmaster/api.sock");
     for (const QString& c : candidates) {
-        if (QFileInfo::exists(c)) {
+        if (QFileInfo::exists(c) && !isUnixSocketSkipped(c)) {
             return c;
         }
     }
@@ -151,9 +164,22 @@ void PortApiClient::tryConnect() {
         });
         connect(m_localWs, &QLocalSocket::readyRead, this, &PortApiClient::onLocalWsReadyRead);
         connect(m_localWs, &QLocalSocket::disconnected, this, &PortApiClient::onLocalWsDisconnected);
-        connect(m_localWs, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError) {
+        connect(m_localWs, &QLocalSocket::errorOccurred, this, [this, sock](QLocalSocket::LocalSocketError) {
+            const bool beforeHandshake = !m_localHttpDone;
+            if (beforeHandshake) {
+                markUnixSocketFailed(sock);
+            }
             if (m_localWs) {
                 m_localWs->abort();
+                m_localWs->deleteLater();
+                m_localWs = nullptr;
+            }
+            m_localHttpDone = false;
+            m_localRxBuf.clear();
+            m_localFragBuf.clear();
+            m_fragOpcode = 0;
+            if (beforeHandshake && !m_wsConnected) {
+                tryConnect();
             }
         });
         m_localWs->connectToServer(sock);
@@ -161,7 +187,11 @@ void PortApiClient::tryConnect() {
     }
 #endif
 
-    // TCP fallback (Windows or when Unix socket absent)
+    connectTcpWs();
+}
+
+void PortApiClient::connectTcpWs() {
+    // TCP fallback (Windows or when Unix socket absent/unreachable)
     if (!m_tcpWs) {
         m_tcpWs = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
         connect(m_tcpWs, &QWebSocket::connected, this, &PortApiClient::onTcpWsConnected);
@@ -197,6 +227,7 @@ void PortApiClient::onLocalWsReadyRead() {
         }
         m_localHttpDone = true;
         m_wsConnected = true;
+        m_failedUnixSockets.clear();
         replaySubscriptions();
         emit connectionChanged(true, m_activeTransport);
     }
@@ -433,7 +464,10 @@ void PortApiClient::httpRequest(const QString& method, const QString& path, cons
         httpOverUnixSocket(sock, method, path, body, contentType, std::move(cb));
         return;
     }
+    httpOverTcp(method, path, body, contentType, std::move(cb));
+}
 
+void PortApiClient::httpOverTcp(const QString& method, const QString& path, const QByteArray& body, const QString& contentType, HttpCallback cb) {
     QUrl url(baseHttpUrl() + path);
     QNetworkRequest req(url);
     if (!contentType.isEmpty()) {
@@ -466,6 +500,7 @@ void PortApiClient::httpOverUnixSocket(const QString& sockPath, const QString& m
     auto buf = std::make_shared<QByteArray>();
     auto cbShared = std::make_shared<HttpCallback>(std::move(cb));
     auto finished = std::make_shared<bool>(false);
+    auto wasConnected = std::make_shared<bool>(false);
 
     auto finish = [sock, cbShared, finished](int code, const QByteArray& respBody, const QString& err) {
         if (*finished) return;
@@ -475,8 +510,9 @@ void PortApiClient::httpOverUnixSocket(const QString& sockPath, const QString& m
     };
 
     const QString adminTok = m_adminToken;
-    connect(sock, &QLocalSocket::connected, sock, [sock, method, path, body, contentType, adminTok, finished]() {
+    connect(sock, &QLocalSocket::connected, sock, [sock, method, path, body, contentType, adminTok, finished, wasConnected]() {
         if (*finished) return;
+        *wasConnected = true;
         QByteArray raw = method.toUtf8() + " " + path.toUtf8() + " HTTP/1.1\r\n"
             "Host: 127.0.0.1:817\r\n"
             "Connection: close\r\n";
@@ -521,10 +557,17 @@ void PortApiClient::httpOverUnixSocket(const QString& sockPath, const QString& m
         finish(code, bodyBytes, {});
     });
 
-    connect(sock, &QLocalSocket::errorOccurred, sock, [sock, finished, finish](QLocalSocket::LocalSocketError err) {
+    connect(sock, &QLocalSocket::errorOccurred, sock, [this, sock, sockPath, method, path, body, contentType, cbShared, finished, wasConnected, finish](QLocalSocket::LocalSocketError err) {
         if (*finished) return;
         if (err == QLocalSocket::PeerClosedError) {
             // Clean HTTP EOF triggers PeerClosedError right before disconnected().
+            return;
+        }
+        markUnixSocketFailed(sockPath);
+        if (!*wasConnected) {
+            *finished = true;
+            sock->deleteLater();
+            httpOverTcp(method, path, body, contentType, std::move(*cbShared));
             return;
         }
         finish(0, {}, sock->errorString());

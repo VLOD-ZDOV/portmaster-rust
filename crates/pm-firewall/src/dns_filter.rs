@@ -197,6 +197,7 @@ fn filter_dns_response_with_override(
         sys_resolver,
         allow_internet_override,
     );
+    let answer_filtered = !section.filtered.is_empty();
     rr_cache.answer = section.good;
     rr_cache.filtered_entries.extend(section.filtered);
     let valid_ips = section.allowed_address_records;
@@ -215,7 +216,9 @@ fn filter_dns_response_with_override(
 
     if !rr_cache.filtered_entries.is_empty() {
         rr_cache.filtered = true;
-        if valid_ips == 0 {
+        // Only block the whole query if answer address records were stripped;
+        // stripping glue/extra records must not break MX/SRV/HTTPS answers.
+        if answer_filtered && valid_ips == 0 {
             let reason = match intervening_option_key {
                 CFG_OPTION_BLOCK_SCOPE_INTERNET_KEY => "Internet access blocked",
                 CFG_OPTION_BLOCK_SCOPE_LAN_KEY => "LAN access blocked",
@@ -232,6 +235,14 @@ fn filter_dns_response_with_override(
 
 /// Go `mayBlockCNAMEs`: re-checks the lists and endpoints with the CNAMEs.
 pub fn may_block_cnames(conn: &mut Connection, p: &LayeredProfile) -> bool {
+    may_block_cnames_with_unbreak(conn, p, &[])
+}
+
+fn may_block_cnames_with_unbreak(
+    conn: &mut Connection,
+    p: &LayeredProfile,
+    unbreak_ids: &[String],
+) -> bool {
     // If we have CNAMEs and the profile is configured to filter them, the
     // lists and endpoints need to be checked again.
     if !p.filter_cnames() {
@@ -257,6 +268,13 @@ pub fn may_block_cnames(conn: &mut Connection, p: &LayeredProfile) -> bool {
     if result == EpResult::NoMatch {
         let (result, reason) = p.match_filter_lists(entity);
         if result == EpResult::Denied {
+            if entity
+                .blocked_by_lists
+                .iter()
+                .any(|blocked| unbreak_ids.contains(blocked))
+            {
+                return false;
+            }
             let reason = reason.unwrap_or_default();
             conn.set_verdict(
                 Verdict::Block,
@@ -321,7 +339,7 @@ pub fn filter_resolved_dns(
 
     // Block by CNAMEs.
     if !sys_resolver {
-        may_block_cnames(conn, profile);
+        may_block_cnames_with_unbreak(conn, profile, &env.unbreak_filter_list_ids());
     }
 
     Some(rr_cache)

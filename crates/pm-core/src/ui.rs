@@ -539,7 +539,13 @@ impl axum::serve::Listener for UnixListenerAdapter {
                             let pid = cred.pid().unwrap_or(0);
                             format!("unix:uid={}:pid={pid}", cred.uid())
                         }
-                        Err(_) => "unix:uid=0:pid=0".to_string(),
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "api: failed to inspect unix socket peer credentials; dropping connection"
+                            );
+                            continue;
+                        }
                     };
                     return (stream, peer_str);
                 }

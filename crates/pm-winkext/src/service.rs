@@ -131,11 +131,21 @@ mod windows_impl {
         /// Deletes the service and closes its handle.
         pub fn delete(&mut self) -> Result<()> {
             self.require_valid()?;
+            const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
             // SAFETY: handle is a valid service handle.
-            sys::check(unsafe { sys::DeleteService(self.handle) })?;
+            let del_res = sys::check(unsafe { sys::DeleteService(self.handle) });
+            // Always close the SCM handle even if DeleteService fails (e.g.
+            // ERROR_SERVICE_MARKED_FOR_DELETE), otherwise Windows holds the
+            // deleted service alive until process exit.
             // SAFETY: handle is still owned by this object and not yet closed.
-            sys::check(unsafe { sys::CloseServiceHandle(self.handle) })?;
+            let close_res = sys::check(unsafe { sys::CloseServiceHandle(self.handle) });
             self.handle = sys::INVALID_HANDLE_VALUE;
+            match del_res {
+                Ok(()) => {}
+                Err(Error::Io(ref e)) if e.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE) => {}
+                Err(err) => return Err(err),
+            }
+            close_res?;
             Ok(())
         }
 
@@ -257,6 +267,18 @@ mod windows_impl {
             }
             let _ = unsafe { sys::CloseServiceHandle(manager) };
             Ok(())
+        }
+    }
+
+    impl Drop for KextService {
+        fn drop(&mut self) {
+            if !sys::is_invalid(self.handle) {
+                // SAFETY: handle is still valid and uniquely owned by this struct.
+                unsafe {
+                    sys::CloseServiceHandle(self.handle);
+                }
+                self.handle = sys::INVALID_HANDLE_VALUE;
+            }
         }
     }
 }

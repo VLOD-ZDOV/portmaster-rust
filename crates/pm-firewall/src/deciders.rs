@@ -310,7 +310,10 @@ pub fn check_connection_scope(
     // Check if the network scope is permitted.
     match ip_scope {
         IpScope::Global | IpScope::GlobalMulticast => {
-            if p.block_scope_internet() && !local_binary_permits_connection(conn, p) {
+            if p.block_scope_internet()
+                && !local_binary_permits_connection(conn, p)
+                && !vpn_overrides_internet_block(conn, p, env)
+            {
                 conn.deny("Internet access blocked", CFG_OPTION_BLOCK_SCOPE_INTERNET_KEY);
                 return true;
             }

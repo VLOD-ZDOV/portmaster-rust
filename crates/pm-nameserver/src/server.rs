@@ -169,8 +169,11 @@ async fn serve(
     primary: bool,
     on_event: Option<EventSink>,
 ) {
+const MAX_INFLIGHT_REQUESTS: usize = 512;
+
     let mut buf = vec![0u8; 65_535];
     let mut requests = JoinSet::new();
+    let request_permits = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_REQUESTS));
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -204,11 +207,18 @@ async fn serve(
                         break;
                     }
                 };
+                let Ok(permit) = Arc::clone(&request_permits).try_acquire_owned() else {
+                    tracing::warn!(
+                        "nameserver: dropping request on {addr}: inflight limit ({MAX_INFLIGHT_REQUESTS}) reached"
+                    );
+                    continue;
+                };
                 let packet = buf[..n].to_vec();
                 let ns = Arc::clone(&ns);
                 let socket = Arc::clone(&socket);
                 let request_cancel = cancel.clone();
                 requests.spawn(async move {
+                    let _permit = permit;
                     let Some(reply) = ns
                         .handle_packet_with_cancel(&packet, remote, &request_cancel)
                         .await

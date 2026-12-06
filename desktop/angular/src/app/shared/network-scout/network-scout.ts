@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, DestroyRef, OnInit, TrackByFunction, inject } from "@angular/core";
 import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
 import { BoolSetting, Condition, ConfigService, ExpertiseLevel, IProfileStats, Netquery, Pin, SPNService } from "@safing/portmaster-api";
-import { Subject, combineLatest, debounceTime, filter, finalize, interval, retry, startWith, switchMap, take, takeUntil } from "rxjs";
+import { Subject, combineLatest, debounceTime, filter, finalize, interval, retry, startWith, switchMap, take } from "rxjs";
 import { UIStateService } from "src/app/services";
 import { fadeInListAnimation } from "../animations";
 import { ExpertiseService } from './../expertise/expertise.service';
@@ -65,7 +65,7 @@ export class NetworkScoutComponent implements OnInit {
     [SortTypes.totalConnections, (a: _Profile, b: _Profile) => (b.countAllowed + b.countUnpermitted) - (a.countAllowed + a.countUnpermitted)],
     [SortTypes.connectionsAllowed, (a: _Profile, b: _Profile) => b.countAllowed - a.countAllowed],
     [SortTypes.connectionsDenied, (a: _Profile, b: _Profile) => b.countUnpermitted - a.countUnpermitted],
-    [SortTypes.spnIdentities, (a: _Profile, b: _Profile) => a.identities.length - b.identities.length],
+    [SortTypes.spnIdentities, (a: _Profile, b: _Profile) => b.identities.length - a.identities.length],
     [SortTypes.bytesReceived, (a: _Profile, b: _Profile) => b.bytes_received - a.bytes_received],
     [SortTypes.bytesSent, (a: _Profile, b: _Profile) => b.bytes_sent - a.bytes_sent],
     [SortTypes.totalBytes, (a: _Profile, b: _Profile) => (b.bytes_received + b.bytes_sent) - (a.bytes_received + a.bytes_sent)]
@@ -93,12 +93,8 @@ export class NetworkScoutComponent implements OnInit {
   /** Whether or not the SPN is enabled */
   spnEnabled = false;
 
-  /**
-   * Emits when the user clicks the "expand all" or "collapse all" buttons.
-   * Once the user did that we stop updating the default state depending on whether the
-   * SPN is enabled or not.
-   */
-  private userChangedState = new Subject<void>();
+  /** Whether the user manually clicked expand/collapse all. */
+  private hasUserChangedState = false;
 
   /**
    * A list of profiles that are currently displayed. This is basically allProfiles but with
@@ -181,7 +177,7 @@ export class NetworkScoutComponent implements OnInit {
     this.expandCollapseState = 'expand';
     this.allProfiles.forEach(profile => profile.expanded = profile.identities.length > 0)
     this.searchProfiles(this.searchTerm)
-    this.userChangedState.next();
+    this.hasUserChangedState = true;
 
     this.cdr.markForCheck()
   }
@@ -190,7 +186,7 @@ export class NetworkScoutComponent implements OnInit {
     this.expandCollapseState = 'collapse';
     this.allProfiles.forEach(profile => profile.expanded = false)
     this.searchProfiles(this.searchTerm)
-    this.userChangedState.next();
+    this.hasUserChangedState = true;
 
     this.cdr.markForCheck()
   }
@@ -207,20 +203,18 @@ export class NetworkScoutComponent implements OnInit {
     this.configService.watch<BoolSetting>('spn/enable')
       .pipe(
         takeUntilDestroyed(this.destroyRef),
-        takeUntil(this.userChangedState),
       )
       .subscribe(enabled => {
         // if the SPN is enabled and the user did not yet change the
         // collapse/expand state we switch to "expand" for the default.
         // Otherwise, there will be no identities so there's no reason
         // to expand them at all so we switch to collapse
-        if (enabled) {
-          this.expandCollapseState = 'expand'
-        } else {
-          this.expandCollapseState = 'collapse'
+        if (!this.hasUserChangedState) {
+          this.expandCollapseState = enabled ? 'expand' : 'collapse';
         }
 
         this.spnEnabled = enabled;
+        this.cdr.markForCheck();
       });
 
     let updateInProgress = false;

@@ -299,6 +299,11 @@ impl AppProfile {
         self.read_bool_option("splittun/use", "splittun", "use")
     }
 
+    /// Returns explicit internet block override if set (`filter/blockInternet`), or `None` when inheriting global.
+    pub fn block_internet_override(&self) -> Option<bool> {
+        self.read_bool_option("filter/blockInternet", "filter", "blockInternet")
+    }
+
     /// Returns the effective Split Tunnel state with the global `splittun/use` default.
     pub fn route_via_split_tun_with_default(&self, global_default: bool) -> bool {
         self.split_tun_override().unwrap_or(global_default)

@@ -363,7 +363,7 @@ fn validate_prompt_domain(domain: &str) -> Result<&str, String> {
             || label.ends_with('-')
             || !label
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err(format!("invalid domain for prompt rule: {domain}"));
         }
@@ -381,19 +381,20 @@ pub fn endpoint_rule(
     ip: Option<IpAddr>,
     action: &str,
 ) -> Result<(String, bool), String> {
-    let ip = ip
-        .map(|ip| ip.to_string())
-        .ok_or_else(|| "entity has no IP".to_string())?;
+    let ip_str = || {
+        ip.map(|ip| ip.to_string())
+            .ok_or_else(|| "entity has no IP".to_string())
+    };
 
     Ok(match action {
         ALLOW_DOMAIN_ALL => (format!("+ .{}", validate_prompt_domain(domain)?), false),
         ALLOW_DOMAIN_DISTINCT => (format!("+ {}", validate_prompt_domain(domain)?), false),
         BLOCK_DOMAIN_ALL => (format!("- .{}", validate_prompt_domain(domain)?), false),
         BLOCK_DOMAIN_DISTINCT => (format!("- {}", validate_prompt_domain(domain)?), false),
-        ALLOW_IP => (format!("+ {ip}"), false),
-        ALLOW_SERVING_IP => (format!("+ {ip}"), true),
-        BLOCK_IP => (format!("- {ip}"), false),
-        BLOCK_SERVING_IP => (format!("- {ip}"), true),
+        ALLOW_IP => (format!("+ {}", ip_str()?), false),
+        ALLOW_SERVING_IP => (format!("+ {}", ip_str()?), true),
+        BLOCK_IP => (format!("- {}", ip_str()?), false),
+        BLOCK_SERVING_IP => (format!("- {}", ip_str()?), true),
         other => return Err(format!("unknown prompt response: {other}")),
     })
 }
