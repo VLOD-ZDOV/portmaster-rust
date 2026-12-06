@@ -726,20 +726,30 @@ function Invoke-PortmasterPatch {
             Write-Host "[*] Starting Portmaster tray UI ($launchExe)..." -ForegroundColor Gray
             # Launch via a temporary non-elevated scheduled task so the desktop UI does not inherit admin tokens.
             $trayLaunched = $false
+            $taskCreated = $false
             $taskName = "PortmasterTrayLaunch-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+            $prevEap = $ErrorActionPreference
             try {
+                $ErrorActionPreference = "Continue"
                 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
                 $taskCmd = "`"$launchExe`" --background --with-prompts --with-notifications"
-                & schtasks.exe /Create /TN $taskName /TR $taskCmd /SC ONCE /ST 00:00 /RU $currentUser /RL LIMITED /F 2>$null | Out-Null
+                & schtasks.exe /Create /TN $taskName /TR $taskCmd /SC ONCE /ST 00:00 /RU $currentUser /IT /RL LIMITED /F 2>$null | Out-Null
                 if ($LASTEXITCODE -eq 0) {
+                    $taskCreated = $true
                     & schtasks.exe /Run /TN $taskName 2>$null | Out-Null
                     if ($LASTEXITCODE -eq 0) {
                         $trayLaunched = $true
                     }
-                    & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
                 }
             } catch {
-                & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+                $trayLaunched = $false
+            } finally {
+                if ($taskCreated) {
+                    try {
+                        & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+                    } catch {}
+                }
+                $ErrorActionPreference = $prevEap
             }
             if (-not $trayLaunched) {
                 Start-Process -FilePath $launchExe -ArgumentList "--background", "--with-prompts", "--with-notifications"

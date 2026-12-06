@@ -280,7 +280,7 @@ for exe_link in /proc/[0-9]*/exe; do
       if [[ -r "/proc/${pid}/environ" ]]; then
         while IFS= read -r -d '' env_entry; do
           case "${env_entry}" in
-            DISPLAY=*|WAYLAND_DISPLAY=*|DBUS_SESSION_BUS_ADDRESS=*|XDG_RUNTIME_DIR=*|XAUTHORITY=*)
+            DISPLAY=*|WAYLAND_DISPLAY=*|DBUS_SESSION_BUS_ADDRESS=*|XDG_RUNTIME_DIR=*|XAUTHORITY=*|XDG_CURRENT_DESKTOP=*|XDG_SESSION_TYPE=*)
               TRAY_ENV_VARS+=("${env_entry}")
               ;;
           esac
@@ -385,7 +385,7 @@ AmbientCapabilities=cap_chown cap_kill cap_net_admin cap_net_bind_service cap_ne
 CapabilityBoundingSet=cap_chown cap_kill cap_net_admin cap_net_bind_service cap_net_broadcast cap_net_raw cap_sys_module cap_sys_ptrace cap_dac_override cap_fowner cap_fsetid cap_sys_resource cap_bpf cap_perfmon
 StateDirectory=portmaster
 WorkingDirectory=${DATA_DIR}
-ExecStart=${INSTALL_DIR}/portmaster-core --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log \${PORTMASTER_ARGS}
+ExecStart=${INSTALL_DIR}/portmaster-core --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log \$PORTMASTER_ARGS
 ExecStopPost=-${INSTALL_DIR}/portmaster-core --recover-iptables
 
 [Install]
@@ -432,7 +432,7 @@ if [[ "${TARGET_CORE}" == "rs" ]]; then
     cat > "${DROPIN_DIR}/50-rust-core.conf" <<EOF
 [Service]
 ExecStart=
-ExecStart=${TARGET_BIN_PATH} --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log \${PORTMASTER_ARGS}
+ExecStart=${TARGET_BIN_PATH} --data-dir=${DATA_DIR} --bin-dir=${INSTALL_DIR} --log=\${LOGLEVEL} --log-dir=${DATA_DIR}/log \$PORTMASTER_ARGS
 ReadWritePaths=${INSTALL_DIR} ${DATA_DIR}
 MemoryDenyWriteExecute=no
 Environment=MALLOC_ARENA_MAX=2
@@ -585,9 +585,21 @@ if [[ ${SERVICE_WAS_ACTIVE} -eq 1 ]] || systemctl is-enabled --quiet portmaster 
 fi
 
 # Relaunch tray UI under original desktop user session if it was running
-if [[ -n "${TRAY_USER}" && -n "${TRAY_LAUNCH_EXE}" && ${#TRAY_ENV_VARS[@]} -gt 0 ]] && command -v runuser >/dev/null 2>&1; then
+if [[ -n "${TRAY_USER}" && -n "${TRAY_LAUNCH_EXE}" && ${#TRAY_ENV_VARS[@]} -gt 0 ]]; then
   echo "[*] Relaunching tray UI (${TRAY_LAUNCH_EXE}) as ${TRAY_USER}..."
-  runuser -u "${TRAY_USER}" -- env "${TRAY_ENV_VARS[@]}" setsid -f "${TRAY_LAUNCH_EXE}" --background --with-prompts --with-notifications >/dev/null 2>&1 || true
+  tray_relaunched=0
+  if command -v systemd-run >/dev/null 2>&1; then
+    systemd_env_args=()
+    for env_var in "${TRAY_ENV_VARS[@]}"; do
+      systemd_env_args+=(--setenv="${env_var}")
+    done
+    if systemd-run --machine="${TRAY_USER}@.host" --user --collect --no-block "${systemd_env_args[@]}" "${TRAY_LAUNCH_EXE}" --background --with-prompts --with-notifications >/dev/null 2>&1; then
+      tray_relaunched=1
+    fi
+  fi
+  if [[ ${tray_relaunched} -eq 0 ]] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "${TRAY_USER}" -- env "${TRAY_ENV_VARS[@]}" setsid -f "${TRAY_LAUNCH_EXE}" --background --with-prompts --with-notifications >/dev/null 2>&1 || true
+  fi
 fi
 
 TRAY_VERIFY="unknown"

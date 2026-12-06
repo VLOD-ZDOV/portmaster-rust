@@ -86,6 +86,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
     let mut args = args.into_iter().peekable();
 
     while let Some(arg) = args.next() {
+        if arg.is_empty() {
+            continue;
+        }
         let (name, inline_value) = match arg.split_once('=') {
             Some((name, value)) => (name.to_string(), Some(value.to_string())),
             None => (arg.clone(), None),
@@ -281,5 +284,11 @@ mod tests {
         assert!(opt1.recover_iptables);
         let opt2 = parse(args(&["recover-iptables"])).unwrap();
         assert!(opt2.recover_iptables);
+    }
+
+    #[test]
+    fn empty_args_are_ignored() {
+        let options = parse(args(&["", "--devmode", ""])).unwrap();
+        assert!(options.dev_mode);
     }
 }
