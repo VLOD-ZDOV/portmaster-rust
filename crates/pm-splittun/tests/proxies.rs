@@ -35,6 +35,7 @@ impl InterfaceEnv for FakeEnv {
 fn interface() -> InterfaceInfo {
     InterfaceInfo {
         name: "lo".to_string(),
+        index: 0,
         ipv4: Some("127.0.0.1".parse().unwrap()),
         ipv6: Some("::1".parse().unwrap()),
     }

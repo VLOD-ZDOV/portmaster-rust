@@ -136,6 +136,9 @@ impl LogWriter {
     }
 
     fn should_rotate(&self, extra: usize) -> bool {
+        if self.current_size == 0 {
+            return false;
+        }
         match self.rotation.max_size {
             Some(max) => self.current_size.saturating_add(extra as u64) > max,
             None => false,
@@ -145,9 +148,9 @@ impl LogWriter {
 
 impl Sink for LogWriter {
     fn write_message(&mut self, line: &LogLine, duplicates: u64) {
-        let text = format_line(line, duplicates, self.use_color, self.counter.next());
+        let mut text = format_line(line, duplicates, self.use_color, self.counter.next());
+        text.push('\n');
         self.write_raw(&text);
-        self.write_raw("\n");
     }
 
     fn write_raw(&mut self, text: &str) {
@@ -167,8 +170,8 @@ impl Sink for LogWriter {
             let _ = self.file.flush();
             return;
         }
-        if self.should_rotate(text.len() + 1) && self.rotate().is_err() {
-            return;
+        if self.should_rotate(text.len() + 1) {
+            let _ = self.rotate();
         }
         if self.file.write_all(text.as_bytes()).is_ok() {
             self.current_size = self.current_size.saturating_add(text.len() as u64);
@@ -195,15 +198,19 @@ impl Sink for LogWriter {
     }
 }
 
-/// Opens an unprivileged mirror log at `/tmp/portmaster.log` with `0o666` permissions
+/// Opens an unprivileged mirror log at `/tmp/portmaster.log` with `0o644` permissions
 /// so that non-root users and tools can inspect service logs without requiring root.
 ///
 /// Uses `O_NOFOLLOW` and descriptor-based metadata/permissions checks (`fstat`/`fchmod`)
 /// to prevent symlink-based local privilege escalation (LPE / CWE-59) in `/tmp`.
 #[cfg(unix)]
 fn open_tmp_mirror() -> Option<(fs::File, u64)> {
+    open_tmp_mirror_at(Path::new("/tmp/portmaster.log"))
+}
+
+#[cfg(unix)]
+fn open_tmp_mirror_at(path: &Path) -> Option<(fs::File, u64)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let path = Path::new("/tmp/portmaster.log");
 
     // If an existing entry at the path is a symlink or special file, safely unlink it.
     if let Ok(sym_meta) = path.symlink_metadata() {
@@ -217,7 +224,7 @@ fn open_tmp_mirror() -> Option<(fs::File, u64)> {
         .create(true)
         .append(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o666)
+        .mode(0o644)
         .open(path);
 
     let file = match open_res {
@@ -229,7 +236,7 @@ fn open_tmp_mirror() -> Option<(fs::File, u64)> {
                 .write(true)
                 .create_new(true)
                 .custom_flags(libc::O_NOFOLLOW)
-                .mode(0o666)
+                .mode(0o644)
                 .open(path)
                 .ok()?
         }
@@ -250,7 +257,7 @@ fn open_tmp_mirror() -> Option<(fs::File, u64)> {
             .write(true)
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o666)
+            .mode(0o644)
             .open(path)
             .ok()?;
         let fresh_meta = fresh.metadata().ok()?;
@@ -273,7 +280,7 @@ fn open_tmp_mirror() -> Option<(fs::File, u64)> {
     }
 
     // Safely set permissions on the open descriptor (fchmod).
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o666));
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o644));
     Some((file, initial_len))
 }
 
@@ -556,25 +563,29 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn open_tmp_mirror_handles_symlink_safely() {
-        let path = Path::new("/tmp/portmaster.log");
-        let canary = std::env::temp_dir().join(format!("pm_canary_{}.txt", std::process::id()));
-        let _ = fs::write(&canary, b"canary data");
+        use std::os::unix::fs::PermissionsExt;
 
-        // Simulate an attacker creating a symlink at /tmp/portmaster.log pointing to canary
-        let _ = fs::remove_file(path);
-        let _ = std::os::unix::fs::symlink(&canary, path);
+        let dir = std::env::temp_dir().join(format!("pm_mirror_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("portmaster.log");
+        let canary = dir.join("canary.txt");
+        fs::write(&canary, b"canary data").unwrap();
 
-        let mirror = open_tmp_mirror();
+        // Simulate an attacker creating a symlink pointing to canary.
+        std::os::unix::fs::symlink(&canary, &path).unwrap();
+
+        let mirror = open_tmp_mirror_at(&path);
         assert!(mirror.is_some());
 
-        // Verify the canary was not overwritten or chmod'ed
+        // Verify the canary was not overwritten or chmod'ed.
         assert_eq!(fs::read(&canary).unwrap(), b"canary data");
-        // Verify /tmp/portmaster.log is now a real file, not a symlink
+        // Verify the mirror is a real file (not a symlink) and is not world-writable.
         let meta = path.symlink_metadata().unwrap();
         assert!(!meta.file_type().is_symlink());
         assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
 
-        let _ = fs::remove_file(path);
-        let _ = fs::remove_file(&canary);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

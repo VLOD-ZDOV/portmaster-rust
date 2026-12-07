@@ -290,3 +290,30 @@ fn clear_routing_overrides_removes_per_app_spn_and_splittun_flags() {
     assert!(!loaded.config.contains_key("splittun"));
     assert_eq!(loaded.config["filter"]["defaultAction"], serde_json::json!("permit"));
 }
+
+#[test]
+fn find_matching_profile_three_way_tie_deduplicates_winner() {
+    let mut profiles = Vec::new();
+    for idx in 0..3 {
+        let mut profile = Profile::new(Profile {
+            source: SOURCE_LOCAL.to_string(),
+            name: format!("tie-{idx}"),
+            fingerprints: vec![Fingerprint::new("path", "", "equals", "/usr/bin/tie3")],
+            ..Profile::default()
+        });
+        profile.id = format!("id-{idx}");
+        profiles.push(profile);
+    }
+
+    let matched =
+        find_matching_profile(&profiles, &TestData::with_path("/usr/bin/tie3")).expect("match");
+    assert_eq!(matched.profile.id, "id-0");
+    assert_eq!(
+        matched.conflicts,
+        vec![
+            "local/id-0".to_string(),
+            "local/id-1".to_string(),
+            "local/id-2".to_string(),
+        ]
+    );
+}

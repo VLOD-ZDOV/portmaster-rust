@@ -135,7 +135,22 @@ impl DirStructure {
 
     /// Ensures the structure plus a path relative to this node exists.
     pub fn ensure_rel_path(&self, dir_path: impl AsRef<Path>) -> io::Result<()> {
-        let target = self.path.join(dir_path);
+        let rel = dir_path.as_ref();
+        if rel.components().any(|component| {
+            !matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "relative path \"{}\" is outside of DirStructure scope",
+                    rel.display()
+                ),
+            ));
+        }
+        let target = self.path.join(rel);
         self.ensure_abs_path(&target)
     }
 
@@ -143,6 +158,17 @@ impl DirStructure {
     pub fn ensure_rel_dir(&self, dir_names: &[&str]) -> io::Result<()> {
         let mut target = self.path.clone();
         for name in dir_names {
+            if name.is_empty()
+                || *name == "."
+                || *name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid directory component {name:?} in DirStructure"),
+                ));
+            }
             target.push(name);
         }
         self.ensure_abs_path(&target)
@@ -178,6 +204,20 @@ impl DirStructure {
         }
 
         let relative = &target[slashed.len()..];
+        if Path::new(relative).components().any(|component| {
+            !matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "path \"{}\" escapes DirStructure scope",
+                    dir_path.display()
+                ),
+            ));
+        }
         let components: Vec<&str> = relative
             .split('/')
             .filter(|component| !component.is_empty())
@@ -309,5 +349,26 @@ mod tests {
         assert!(Arc::ptr_eq(&child.parent().unwrap(), &root));
         assert!(Arc::ptr_eq(&grandchild.parent().unwrap(), &child));
         assert_eq!(grandchild.path(), base.join("child/grandchild"));
+    }
+
+    #[test]
+    fn relative_and_traversal_components_are_rejected() {
+        let base = scratch_dir("traversal");
+        let root = DirStructure::new(&base, FSPermission::PublicReadExec);
+        assert_eq!(
+            root.ensure_rel_dir(&[".."]).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            root.ensure_rel_path("../escape").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            root.ensure_abs_path(&base.join("sub/../escape"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

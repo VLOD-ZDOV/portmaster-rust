@@ -22,9 +22,16 @@ pub struct Query {
 
 /// Returns a random 16-bit integer for DNS message IDs.
 pub fn random_u16() -> u16 {
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut b = [0u8; 2];
-    let _ = getrandom::fill(&mut b);
-    u16::from_ne_bytes(b)
+    if getrandom::fill(&mut b).is_ok() {
+        return u16::from_ne_bytes(b);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    ((nanos ^ (nanos >> 16) ^ seq.wrapping_mul(0x9e37)) & 0xffff) as u16
 }
 
 impl Query {
@@ -142,10 +149,9 @@ impl BasicResolverConn {
     }
 
     pub fn reset_failure(&self) {
-        if self.failing.swap(false, Ordering::Relaxed) {
-            let mut state = self.fail_state.lock().unwrap();
-            state.fails = 0;
-            state.failing_started = None;
-        }
+        self.failing.store(false, Ordering::Relaxed);
+        let mut state = self.fail_state.lock().unwrap();
+        state.fails = 0;
+        state.failing_started = None;
     }
 }

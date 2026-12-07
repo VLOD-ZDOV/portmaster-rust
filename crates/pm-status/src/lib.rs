@@ -186,7 +186,13 @@ impl Status {
     /// Builds the current system status as a database record with a fresh meta.
     pub fn system_status_record(&self) -> Record {
         let status = self.system_status();
-        let data = pm_dsd::gojson::to_vec(&status).unwrap_or_default();
+        let data = match pm_dsd::gojson::to_vec(&status) {
+            Ok(data) => data,
+            Err(error) => {
+                eprintln!("status: failed to serialize system status: {error}");
+                Vec::new()
+            }
+        };
         let now = now();
         Record {
             key: Key::new("runtime", SYSTEM_STATUS_ID),
@@ -222,17 +228,6 @@ impl Status {
         for state in &update.states {
             seen.push(state.id.clone());
 
-            // A notification for this state already exists.
-            if notifications.contains_key(&state.id) {
-                continue;
-            }
-
-            // Reuse a notification that was created beforehand.
-            if let Some(handle) = self.notifications.get(&state.id) {
-                notifications.insert(state.id.clone(), handle);
-                continue;
-            }
-
             let (type_, show_on_system, actions) = match state.type_.as_str() {
                 pm_mgr::STATE_TYPE_WARNING => (
                     TYPE_WARNING,
@@ -254,6 +249,23 @@ impl Status {
                 // call to action.
                 _ => (TYPE_INFO, false, Vec::new()),
             };
+
+            // Skip unchanged notification, or update if text/severity changed.
+            if let Some(existing) = notifications.get(&state.id) {
+                let snap = existing.snapshot();
+                if snap.title == state.name
+                    && snap.message == state.message
+                    && snap.type_ == type_
+                {
+                    continue;
+                }
+                self.notifications.delete_handle(existing, false);
+                notifications.remove(&state.id);
+            } else if let Some(handle) = self.notifications.get(&state.id) {
+                // Reuse a pre-created notification unchanged, matching Go.
+                notifications.insert(state.id.clone(), handle);
+                continue;
+            }
 
             let notification = Notification {
                 event_id: state.id.clone(),
@@ -305,12 +317,21 @@ pub fn migrate_security_level_to_boolean(
 
     let number = match value {
         Value::Number(number) => {
-            if let Some(value) = number.as_u64() {
-                value as u8
-            } else if let Some(value) = number.as_i64() {
-                (value as i128 & 0xff) as u8
-            } else if let Some(value) = number.as_f64() {
-                (value as i64 as i128 & 0xff) as u8
+            if let Some(n) = number.as_u64() {
+                let Ok(byte) = u8::try_from(n) else {
+                    return value.clone();
+                };
+                byte
+            } else if let Some(n) = number.as_i64() {
+                let Ok(byte) = u8::try_from(n) else {
+                    return value.clone();
+                };
+                byte
+            } else if let Some(n) = number.as_f64() {
+                if !n.is_finite() || n < 0.0 || n > f64::from(u8::MAX) {
+                    return value.clone();
+                }
+                n as u8
             } else {
                 return value.clone();
             }

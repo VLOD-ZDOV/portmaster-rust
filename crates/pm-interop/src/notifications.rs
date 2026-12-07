@@ -77,11 +77,13 @@ pub fn attach_suppress_action<F>(
     };
     let delete_notifications = Arc::clone(&notifications);
     handle.set_action_handler(Arc::new(move |notification: &Notification| {
-        if notification.selected_action_id == ACTION_ID_SUPPRESS {
-            on_suppress()?;
-        }
+        let suppress_result = if notification.selected_action_id == ACTION_ID_SUPPRESS {
+            on_suppress()
+        } else {
+            Ok(())
+        };
         delete_notifications.delete(&notification.event_id);
-        Ok(())
+        suppress_result
     }));
 }
 

@@ -15,6 +15,9 @@ bytes = "1"
 async-trait = "0.1"
 socket2 = { version = "0.6.5", features = ["all"] }
 
+[target.'cfg(windows)'.dependencies]
+pm-winplatform = { path = "../pm-winplatform" }
+
 [dev-dependencies]
 tokio-test = "0.4"
 

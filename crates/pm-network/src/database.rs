@@ -131,7 +131,7 @@ impl Storage for NetworkStorage {
         Err(Error::NotImplemented)
     }
 
-    fn query(&self, query: &Query, _local: bool, _internal: bool) -> Result<Vec<Record>> {
+    fn query(&self, query: &Query, local: bool, internal: bool) -> Result<Vec<Record>> {
         let mut records = Vec::new();
         let Some(parsed) = parse_db_key(&query.database_key_prefix()) else {
             return Ok(records);
@@ -142,7 +142,7 @@ impl Storage for NetworkStorage {
             let now = self.network.env.clock.now();
             for process in self.network.env.processes.all_processes() {
                 if let Some(record) = process_record(&process, now) {
-                    if query.matches(&record) {
+                    if record.meta.check_permission(local, internal) && query.matches(&record) {
                         records.push(record);
                     }
                 }
@@ -152,7 +152,7 @@ impl Storage for NetworkStorage {
         if scope.is_empty() || scope == DB_SCOPE_DNS {
             for conn in self.network.dns_conns.list() {
                 if let Some(record) = Self::connection_record(&conn) {
-                    if query.matches(&record) {
+                    if record.meta.check_permission(local, internal) && query.matches(&record) {
                         records.push(record);
                     }
                 }
@@ -162,7 +162,7 @@ impl Storage for NetworkStorage {
         if scope.is_empty() || scope == DB_SCOPE_IP {
             for conn in self.network.conns.list() {
                 if let Some(record) = Self::connection_record(&conn) {
-                    if query.matches(&record) {
+                    if record.meta.check_permission(local, internal) && query.matches(&record) {
                         records.push(record);
                     }
                 }

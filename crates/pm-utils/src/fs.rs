@@ -29,6 +29,7 @@ pub fn set_file_permission(path: &Path, perm: FSPermission) -> io::Result<()> {
     let _ = perm;
     let metadata = std::fs::metadata(path)?;
     let mut permissions = metadata.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(false);
     std::fs::set_permissions(path, permissions)
 }

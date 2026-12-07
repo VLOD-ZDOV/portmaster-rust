@@ -34,8 +34,17 @@ impl<'a> ListReader<'a> {
             (false, *second, rest)
         };
         let body = if compressed {
+            const MAX_GZIP_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
             let mut buf = Vec::new();
-            flate2::read::MultiGzDecoder::new(rest).read_to_end(&mut buf)?;
+            flate2::read::MultiGzDecoder::new(rest)
+                .take((MAX_GZIP_DECOMPRESS_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
+            if buf.len() > MAX_GZIP_DECOMPRESS_BYTES {
+                return Err(Error::Gzip(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed DSD list exceeds size limit",
+                )));
+            }
             Cow::Owned(buf)
         } else {
             Cow::Borrowed(rest)

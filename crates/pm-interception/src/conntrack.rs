@@ -80,7 +80,7 @@ pub struct Entry {
 impl Entry {
     /// Go `isLoopbackConnection`: any address of either tuple is loopback.
     pub fn is_loopback(&self) -> bool {
-        self.addrs.iter().any(IpAddr::is_loopback)
+        self.addrs.iter().any(|ip| ip.to_canonical().is_loopback())
     }
 }
 
@@ -105,7 +105,7 @@ pub struct ConnTuple {
 
 impl ConnTuple {
     pub fn family(&self) -> Family {
-        if self.dst.is_ipv6() {
+        if self.src.is_ipv6() || self.dst.is_ipv6() {
             Family::V6
         } else {
             Family::V4
@@ -160,6 +160,11 @@ impl Conntrack {
             Some(rustix::net::netlink::NETFILTER),
         )?;
         bind(&fd, &SocketAddrNetlink::new(0, 0))?;
+        let _ = rustix::net::sockopt::set_socket_timeout(
+            &fd,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(std::time::Duration::from_secs(5)),
+        );
         Ok(Conntrack {
             fd,
             seq: 0,
@@ -228,6 +233,12 @@ impl Conntrack {
         }
         loop {
             let (n, _) = recv(&self.fd, &mut self.rx_buf[..], RecvFlags::empty())?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "netlink socket closed",
+                ));
+            }
             let mut done = false;
             for (kind, seq, payload) in messages(&self.rx_buf[..n]) {
                 if seq != expected_seq {
@@ -724,6 +735,18 @@ mod tests {
         assert_eq!(entry.orig.dst_port, 443);
         assert_eq!(entry.orig_bytes, 12345);
         assert_eq!(entry.reply_bytes, 67890);
+    }
+
+    #[test]
+    fn conn_tuple_family_detects_ipv6_in_src_or_dst() {
+        let tuple = ConnTuple {
+            src: "2001:db8::1".parse().unwrap(),
+            dst: "1.1.1.1".parse().unwrap(),
+            protocol: 6,
+            src_port: 1234,
+            dst_port: 443,
+        };
+        assert_eq!(tuple.family(), Family::V6);
     }
 
     #[test]

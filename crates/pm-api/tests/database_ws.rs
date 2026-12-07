@@ -6,7 +6,7 @@ use std::time::Duration;
 use pm_api::DatabaseApi;
 use pm_database::{Databases, Interface, Key, MemoryStorage, Meta, Record};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 const JSON: u8 = pm_dsd::format::JSON;
 
@@ -19,7 +19,7 @@ fn record(key: &str, value: Value) -> Record {
     }
 }
 
-fn setup() -> (Arc<Databases>, Arc<DatabaseApi>, UnboundedReceiver<Vec<u8>>) {
+fn setup() -> (Arc<Databases>, Arc<DatabaseApi>, Receiver<Vec<u8>>) {
     let databases = Arc::new(Databases::without_disk());
     databases
         .register_injected("test", "test database")
@@ -59,12 +59,12 @@ fn parse_frame(frame: &[u8]) -> Frame {
     }
 }
 
-fn next_frame(frames: &mut UnboundedReceiver<Vec<u8>>) -> Frame {
+fn next_frame(frames: &mut Receiver<Vec<u8>>) -> Frame {
     let frame = frames.try_recv().expect("expected a frame");
     parse_frame(&frame)
 }
 
-async fn next_frame_async(frames: &mut UnboundedReceiver<Vec<u8>>) -> Frame {
+async fn next_frame_async(frames: &mut Receiver<Vec<u8>>) -> Frame {
     let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
         .await
         .expect("timed out waiting for a frame")

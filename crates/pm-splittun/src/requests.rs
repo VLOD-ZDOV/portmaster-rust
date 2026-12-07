@@ -23,12 +23,16 @@ pub const SPLIT_TUN_PORT: u16 = 719;
 
 /// How long a pending request waits for the proxy to accept the connection.
 pub const PENDING_REQUEST_TTL: Duration = Duration::from_secs(30);
+/// Maximum queued pending redirect entries retained at once.
+const MAX_PENDING_REQUESTS: usize = 4096;
 
 /// IPv4 and IPv6 addresses of a network interface.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InterfaceInfo {
     /// Name of the interface, e.g. `eth0`.
     pub name: String,
+    /// OS interface index (0 if unknown).
+    pub index: u32,
     /// IPv4 address of the interface.
     pub ipv4: Option<IpAddr>,
     /// IPv6 address of the interface.
@@ -80,6 +84,12 @@ pub struct RequestQueue {
     cleanup_scheduled: Arc<AtomicBool>,
     /// Cancels the cleanup task when the module shuts down.
     cleanup_token: CancellationToken,
+}
+
+impl Drop for RequestQueue {
+    fn drop(&mut self) {
+        self.cleanup_token.cancel();
+    }
 }
 
 impl RequestQueue {
@@ -134,12 +144,13 @@ impl RequestQueue {
                     ip_version_name(ip_version)
                 ));
             };
-            binding.ip = if ip_version == version::V6 {
-                selected.ipv6
-            } else {
-                selected.ipv4
+            binding.ip = match ip_version {
+                version::V6 => selected.ipv6,
+                version::V4 => selected.ipv4,
+                _ => selected.ipv4.or(selected.ipv6),
             };
             binding.interface = Some(selected.name);
+            binding.interface_index = (selected.index != 0).then_some(selected.index);
         } else {
             let info = env.get_interface(bind_interface)?;
             let (ip, alt_ip) = if ip_version == version::V6 {
@@ -163,6 +174,7 @@ impl RequestQueue {
                 ));
             }
             binding.interface = Some(info.name);
+            binding.interface_index = (info.index != 0).then_some(info.index);
         }
 
         let Some(local_ip) = conn.local_ip else {
@@ -180,12 +192,19 @@ impl RequestQueue {
             return Err("connection entity has no IP".to_string());
         };
 
+        let now = Instant::now();
         let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(existing) = pending.get(&key) {
-            if existing.expires_at > Instant::now() {
+            if existing.expires_at > now {
                 return Err(format!("a pending request for {} already exists", key.1));
             }
             pending.remove(&key);
+        }
+        if pending.len() >= MAX_PENDING_REQUESTS {
+            pending.retain(|_, request| request.expires_at > now);
+            if pending.len() >= MAX_PENDING_REQUESTS {
+                return Err("too many pending split tunnel requests".to_string());
+            }
         }
 
         pending.insert(
@@ -195,7 +214,7 @@ impl RequestQueue {
                 dest_port: entity.port,
                 binding: binding.clone(),
                 domain: entity.domain.clone(),
-                expires_at: Instant::now() + PENDING_REQUEST_TTL,
+                expires_at: now + PENDING_REQUEST_TTL,
             },
         );
         drop(pending);

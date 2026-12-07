@@ -199,7 +199,8 @@ impl Database {
             .map(|(k, v)| (k.as_str(), *v as &dyn rusqlite::ToSql))
             .collect();
 
-        let conn = self.lock();
+        let mut db_conn = self.lock();
+        let tx = db_conn.transaction()?;
         let dbs: &[&str] = if enable_history { &["main", "history"] } else { &["main"] };
         for db in dbs {
             let sql = format!(
@@ -208,8 +209,10 @@ impl Database {
                 placeholders.join(", "),
                 sets.join(", ")
             );
-            conn.execute(&sql, named_refs.as_slice())?;
+            let mut stmt = tx.prepare_cached(&sql)?;
+            stmt.execute(named_refs.as_slice())?;
         }
+        tx.commit()?;
         Ok(())
     }
 

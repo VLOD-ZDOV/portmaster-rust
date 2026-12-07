@@ -142,14 +142,30 @@ impl Default for HttpFetcher {
 
 impl HttpFetcher {
     pub fn new() -> Self {
+        let cfg = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(15)))
+            .timeout_global(Some(std::time::Duration::from_secs(60)))
+            .build();
         HttpFetcher {
-            agent: ureq::Agent::new_with_defaults(),
+            agent: ureq::Agent::new_with_config(cfg),
         }
     }
 }
 
 /// Extracts per-subscription request settings from the URL.
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'!'..=b'~') && b != b':')
+}
+
+fn is_valid_header_value(value: &str) -> bool {
+    !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
 fn subscription_request(url: &str) -> (String, Vec<(String, String)>) {
+    let url = url.split('#').next().unwrap_or(url);
     let mut headers = Vec::new();
     let (mut url, basic) = match url.split_once("://") {
         Some((scheme, rest)) => match rest.split_once('@') {
@@ -175,11 +191,13 @@ fn subscription_request(url: &str) -> (String, Vec<(String, String)>) {
         let mut kept = Vec::new();
         for item in query.split('&') {
             if let Some((name, value)) = item.split_once('=') {
-                if let Some(header) = name.strip_prefix("header-") {
-                    if !header.is_empty() {
-                        headers.push((percent_decode(header), percent_decode(value)));
-                        continue;
+                if let Some(raw_header) = name.strip_prefix("header-") {
+                    let header_name = percent_decode(raw_header);
+                    let header_value = percent_decode(value);
+                    if is_valid_header_name(&header_name) && is_valid_header_value(&header_value) {
+                        headers.push((header_name, header_value));
                     }
+                    continue;
                 }
             }
             kept.push(item);
@@ -1028,7 +1046,7 @@ impl SubscriptionStore {
             for link in links {
                 match parse_profile(&link, &subscription.id, geoip) {
                     Ok(node) => nodes.push(node),
-                    Err(error) => tracing::debug!(%error, %link, "xray: skipping profile"),
+                    Err(error) => tracing::debug!(%error, "xray: skipping profile"),
                 }
             }
             if !nodes.is_empty() {
@@ -1674,5 +1692,14 @@ mod tests {
         assert_eq!(wg.dns, vec!["10.64.0.1"]);
         assert_eq!(wg.mtu, 1380);
         assert_eq!(wg.keep_alive, 15);
+    }
+
+    #[test]
+    fn subscription_request_strips_fragment_and_blocks_crlf_headers() {
+        let (clean_url, headers) = subscription_request(
+            "https://example.com/sub?token=abc&header-X-Ok=val&header-X-Bad=a%0d%0aEvil%3a1&header-Bad%3AName=v#MyLabel",
+        );
+        assert_eq!(clean_url, "https://example.com/sub?token=abc");
+        assert_eq!(headers, vec![("X-Ok".to_string(), "val".to_string())]);
     }
 }

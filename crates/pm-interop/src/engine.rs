@@ -2,7 +2,7 @@
 //! DNS coordination, notifications and the firewall verdict hook.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,6 +55,17 @@ impl Drop for PumpGuard {
     }
 }
 
+/// Disconnects the IVPN client when a connection attempt ends.
+struct DisconnectGuard {
+    client: Arc<dyn IvpnClient>,
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        self.client.disconnect();
+    }
+}
+
 /// Port of Go `InteropIvpn`.
 pub struct InteropIvpn {
     env: Arc<dyn InteropEnv>,
@@ -63,8 +74,8 @@ pub struct InteropIvpn {
     is_custom_dns_active: AtomicBool,
     notif_warn_old_version: StdMutex<Option<Arc<NotificationHandle>>>,
     first_try_done: Notify,
-    active_worker: StdMutex<Option<CancellationToken>>,
-    client_disconnected: Notify,
+    active_worker: StdMutex<Option<(u64, CancellationToken)>>,
+    next_worker_id: AtomicU64,
     /// Linux WireGuard kill-switch compatibility hook (gracefully degrading).
     nft_hook: Arc<NftHook>,
 }
@@ -91,7 +102,7 @@ impl InteropIvpn {
             notif_warn_old_version: StdMutex::new(None),
             first_try_done: Notify::new(),
             active_worker: StdMutex::new(None),
-            client_disconnected: Notify::new(),
+            next_worker_id: AtomicU64::new(0),
             nft_hook: Arc::new(NftHook::new(runner)),
         }
     }
@@ -125,14 +136,19 @@ impl InteropIvpn {
     }
 
     fn spawn_worker(self: &Arc<Self>) {
-        if let Some(old) = self.active_worker.lock().unwrap_or_else(|error| error.into_inner()).take() {
+        let id = self.next_worker_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let cancel = CancellationToken::new();
+        let previous = self
+            .active_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace((id, cancel.clone()));
+        if let Some((_, old)) = previous {
             old.cancel();
         }
-        let cancel = CancellationToken::new();
-        *self.active_worker.lock().unwrap_or_else(|error| error.into_inner()) = Some(cancel.clone());
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            this.connect_worker(cancel).await;
+            this.connect_worker(id, cancel).await;
         });
     }
 
@@ -142,17 +158,32 @@ impl InteropIvpn {
         decide(status.as_ref(), &ConnView::from(conn))
     }
 
-    async fn connect_worker(self: Arc<Self>, cancel: CancellationToken) {
+    async fn connect_worker(self: Arc<Self>, id: u64, cancel: CancellationToken) {
         let result = self.connect_inner(&cancel).await;
 
-        // Go's deferred cleanup: re-enable network-derived locations, clear the
-        // status, reset DNS tracking, mark the first attempt done and reconcile
-        // compatibility rules.
-        self.env.set_network_derived_location_disabled(false);
-        *self.status.write().unwrap_or_else(|error| error.into_inner()) = None;
-        self.is_custom_dns_active.store(false, Ordering::SeqCst);
+        let is_current = {
+            let mut active = self
+                .active_worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if active.as_ref().is_some_and(|(cur_id, _)| *cur_id == id) {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        };
+
+        if is_current {
+            // Go's deferred cleanup: re-enable network-derived locations, clear the
+            // status, reset DNS tracking, mark the first attempt done and reconcile
+            // compatibility rules.
+            self.env.set_network_derived_location_disabled(false);
+            *self.status.write().unwrap_or_else(|error| error.into_inner()) = None;
+            self.is_custom_dns_active.store(false, Ordering::SeqCst);
+            self.reconcile_compatibility_state();
+        }
         self.first_try_done.notify_one();
-        self.reconcile_compatibility_state();
 
         if let Err(error) = result {
             tracing::warn!("ivpn: connection attempt failed: {error}");
@@ -183,7 +214,12 @@ impl InteropIvpn {
             // Expected when the IVPN client is not running.
             return Ok(());
         }
+        let _disconnect_guard = DisconnectGuard {
+            client: Arc::clone(&client),
+        };
 
+        let client_disconnected = Arc::new(Notify::new());
+        let pump_disconnected = Arc::clone(&client_disconnected);
         let pump_cancel = CancellationToken::new();
         let pump_this = Arc::clone(self);
         let mut pump_events = events;
@@ -197,13 +233,10 @@ impl InteropIvpn {
                             Ok(ClientEvent::Message { name, data }) => {
                                 pump_this.dispatch_message(&name, &data);
                             }
-                            Ok(ClientEvent::Disconnected) => {
-                                pump_this.client_disconnected.notify_one();
-                                break;
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => {
-                                pump_this.client_disconnected.notify_one();
+                            Ok(ClientEvent::Disconnected)
+                            | Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                pump_disconnected.notify_one();
                                 break;
                             }
                         }
@@ -272,11 +305,17 @@ impl InteropIvpn {
                     client.disconnect();
                     break;
                 }
-                () = self.client_disconnected.notified() => break,
-                _ = interception_events.recv() => {
+                () = client_disconnected.notified() => break,
+                res = interception_events.recv() => {
+                    if matches!(res, Err(broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
                     self.update_ivpn_client_dns_settings(client.as_ref()).await;
                 }
-                _ = config_events.recv() => {
+                res = config_events.recv() => {
+                    if matches!(res, Err(broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
                     self.update_ivpn_client_dns_settings(client.as_ref()).await;
                     self.reconcile_compatibility_state();
                 }

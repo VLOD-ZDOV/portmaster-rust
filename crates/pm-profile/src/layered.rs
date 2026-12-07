@@ -283,6 +283,7 @@ impl LayeredProfile {
     pub fn update(&self, mut load_local: impl FnMut(&str) -> Result<Profile, String>) -> u64 {
         let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
         let mut changed = false;
+        let mut updated_indices = Vec::new();
 
         for index in 0..inner.layers.len() {
             let layer = Arc::clone(&inner.layers[index]);
@@ -298,12 +299,20 @@ impl LayeredProfile {
             if let Ok(profile) = load_local(&layer.profile.id) {
                 inner.layers[index] =
                     Arc::new(Layer::parse(Arc::new(profile), &self.config, &self.global));
+                updated_indices.push(index);
             }
         }
 
         let generation = self.config.generation();
         if inner.global_generation != generation {
             changed = true;
+            for index in 0..inner.layers.len() {
+                if !updated_indices.contains(&index) {
+                    let profile = Arc::clone(&inner.layers[index].profile);
+                    inner.layers[index] =
+                        Arc::new(Layer::parse(profile, &self.config, &self.global));
+                }
+            }
         }
         if changed {
             inner.global_generation = generation;

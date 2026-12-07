@@ -4,10 +4,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 fn map_verdict(v: i64) -> String {
     match v {
-        2 | 5 | 6 => "permit".to_string(),
+        0 | 1 => "undecided".to_string(),
+        2 | 5 | 6 | 8 => "permit".to_string(),
         3 => "block".to_string(),
         4 => "drop".to_string(),
-        7 => "ask".to_string(),
+        7 => "failed".to_string(),
         _ => "permit".to_string(),
     }
 }

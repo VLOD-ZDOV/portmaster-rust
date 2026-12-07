@@ -422,7 +422,11 @@ pub fn validate_value(
             let as_int = if let Some(int) = number.as_i64() {
                 int
             } else if let Some(float) = number.as_f64() {
-                if float.fract() != 0.0 {
+                if !float.is_finite()
+                    || float < i64::MIN as f64
+                    || float >= 9_223_372_036_854_775_808.0_f64
+                    || float.fract() != 0.0
+                {
                     return Err(ValidationError::new(
                         &option.key,
                         "failed to convert float64 to int64",

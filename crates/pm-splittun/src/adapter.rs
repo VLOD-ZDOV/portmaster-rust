@@ -168,6 +168,7 @@ impl InterfaceEnv for SystemInterfaceEnv {
             .get_interface(identifier)
             .map(|info| InterfaceInfo {
                 name: info.interface.name,
+                index: info.interface.index,
                 ipv4: info.ipv4,
                 ipv6: info.ipv6,
             })
@@ -178,11 +179,13 @@ impl InterfaceEnv for SystemInterfaceEnv {
         Ok(BestPhysicalDefaultInterfaces {
             for_ipv4: best.for_ipv4.map(|info| InterfaceInfo {
                 name: info.interface.name,
+                index: info.interface.index,
                 ipv4: info.ipv4,
                 ipv6: info.ipv6,
             }),
             for_ipv6: best.for_ipv6.map(|info| InterfaceInfo {
                 name: info.interface.name,
+                index: info.interface.index,
                 ipv4: info.ipv4,
                 ipv6: info.ipv6,
             }),

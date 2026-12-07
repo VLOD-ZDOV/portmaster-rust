@@ -23,6 +23,8 @@ pub const UDP_CONN_STATE_SHORTENED_TTL: Duration = Duration::from_secs(3 * 3600)
 pub const AGGRESSIVE_CLEANING_THRESHOLD: usize = 256;
 /// Hard limit of UDP connection states per socket to prevent memory exhaustion DoS.
 pub const MAX_UDP_CONN_STATES_PER_SOCKET: usize = 512;
+/// Maximum number of local UDP sockets tracked in `UdpTable::states`.
+const MAX_UDP_LOCAL_SOCKETS: usize = 4096;
 /// Periodic clean interval for UDP connection states.
 pub const UDP_STATES_CLEAN_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -120,10 +122,11 @@ pub struct Info {
     pub udp6_binds: Vec<Arc<BindInfo>>,
 }
 
+type TcpSnapshot = (Vec<Arc<ConnectionInfo>>, Vec<Arc<BindInfo>>);
+
 struct TcpTable {
     stack: Stack,
-    connections: RwLock<Vec<Arc<ConnectionInfo>>>,
-    listeners: RwLock<Vec<Arc<BindInfo>>>,
+    snapshot: RwLock<TcpSnapshot>,
     last_update: Mutex<Option<SystemTime>>,
     limiter: Mutex<Option<Instant>>,
     last_error_log: Mutex<Option<Instant>>,
@@ -133,8 +136,7 @@ impl TcpTable {
     fn new(stack: Stack) -> TcpTable {
         TcpTable {
             stack,
-            connections: RwLock::new(Vec::new()),
-            listeners: RwLock::new(Vec::new()),
+            snapshot: RwLock::new((Vec::new(), Vec::new())),
             last_update: Mutex::new(None),
             limiter: Mutex::new(None),
             last_error_log: Mutex::new(None),
@@ -142,10 +144,10 @@ impl TcpTable {
     }
 
     fn current(&self) -> (Vec<Arc<ConnectionInfo>>, Vec<Arc<BindInfo>>) {
-        (
-            self.connections.read().unwrap_or_else(|error| error.into_inner()).clone(),
-            self.listeners.read().unwrap_or_else(|error| error.into_inner()).clone(),
-        )
+        self.snapshot
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn up_to_date(&self, packet: &PacketInfo) -> bool {
@@ -176,10 +178,13 @@ impl TcpTable {
 
             match res {
                 Ok((connections, listeners)) => {
-                    *self.connections.write().unwrap_or_else(|error| error.into_inner()) =
-                        connections.into_iter().map(Arc::new).collect();
-                    *self.listeners.write().unwrap_or_else(|error| error.into_inner()) =
-                        listeners.into_iter().map(Arc::new).collect();
+                    *self
+                        .snapshot
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner()) = (
+                        connections.into_iter().map(Arc::new).collect(),
+                        listeners.into_iter().map(Arc::new).collect(),
+                    );
                     *self.last_update.lock().unwrap_or_else(|error| error.into_inner()) = Some(SystemTime::now());
                 }
                 Err(error) => {
@@ -274,8 +279,8 @@ impl UdpTable {
         self.states
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(&(bind.local.ip, bind.local.port))
-            .and_then(|remotes| remotes.get(&(remote.ip, remote.port)))
+            .get(&(bind.local.ip.to_canonical(), bind.local.port))
+            .and_then(|remotes| remotes.get(&(remote.ip.to_canonical(), remote.port)))
             .copied()
     }
 
@@ -299,8 +304,24 @@ impl UdpTable {
         }
 
         let mut states = self.states.lock().unwrap_or_else(|error| error.into_inner());
-        let remotes = states.entry((bind.local.ip, bind.local.port)).or_default();
-        let remote = (packet.remote_ip(), packet.remote_port());
+        let local_key = (bind.local.ip.to_canonical(), bind.local.port);
+        if !states.contains_key(&local_key) && states.len() >= MAX_UDP_LOCAL_SOCKETS {
+            if let Some(evict_key) = states
+                .iter()
+                .min_by_key(|(_, remotes)| {
+                    remotes
+                        .values()
+                        .map(|s| s.last_seen)
+                        .max()
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
+                })
+                .map(|(k, _)| *k)
+            {
+                states.remove(&evict_key);
+            }
+        }
+        let remotes = states.entry(local_key).or_default();
+        let remote = (packet.remote_ip().to_canonical(), packet.remote_port());
         match remotes.get_mut(&remote) {
             Some(state) => {
                 state.last_seen = SystemTime::now();
@@ -335,18 +356,23 @@ impl UdpTable {
     fn clean_states(&self, now: SystemTime) {
         let threshold = now - UDP_CONN_STATE_TTL;
         let short_threshold = now - UDP_CONN_STATE_SHORTENED_TTL;
+        let has_binds_snapshot = self
+            .last_update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some();
 
         let active_binds: Vec<(IpAddr, u16)> = self
             .binds
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .map(|bind| (bind.local.ip, bind.local.port))
+            .map(|bind| (bind.local.ip.to_canonical(), bind.local.port))
             .collect();
 
         let mut states = self.states.lock().unwrap_or_else(|error| error.into_inner());
         states.retain(|local, remotes| {
-            if !active_binds.is_empty() && !active_binds.contains(local) {
+            if (has_binds_snapshot || !active_binds.is_empty()) && !active_binds.contains(local) {
                 return false;
             }
             remotes.retain(|_, state| state.last_seen >= threshold);
@@ -571,8 +597,8 @@ impl NetState {
         connections.iter().any(|connection| {
             packet.local_port() == connection.local.port
                 && packet.remote_port() == connection.remote.port
-                && packet.remote_ip() == connection.remote.ip
-                && packet.local_ip() == connection.local.ip
+                && packet.remote_ip().to_canonical() == connection.remote.ip.to_canonical()
+                && packet.local_ip().to_canonical() == connection.local.ip.to_canonical()
         })
     }
 
@@ -586,7 +612,8 @@ impl NetState {
         let threshold = now - UDP_CONNECTION_TTL;
         for bind in &binds {
             if packet.local_port() == bind.local.port
-                && (bind.listens_any || packet.local_ip() == bind.local.ip)
+                && (bind.listens_any
+                    || packet.local_ip().to_canonical() == bind.local.ip.to_canonical())
             {
                 let remote = Address::new(packet.remote_ip(), packet.remote_port());
                 return match table.get_conn_state(bind, remote) {
@@ -621,9 +648,11 @@ fn find_tcp_socket(
     listeners: &[Arc<BindInfo>],
 ) -> Option<(Arc<dyn SocketInfo>, bool)> {
     // Always search listeners first.
+    let local_ip = packet.local_ip().to_canonical();
+    let remote_ip = packet.remote_ip().to_canonical();
     for listener in listeners {
         if packet.local_port() == listener.local.port
-            && (listener.listens_any || packet.local_ip() == listener.local.ip)
+            && (listener.listens_any || local_ip == listener.local.ip.to_canonical())
         {
             return Some((Arc::clone(listener) as Arc<dyn SocketInfo>, true));
         }
@@ -632,8 +661,8 @@ fn find_tcp_socket(
     for connection in connections {
         if packet.local_port() == connection.local.port
             && packet.remote_port() == connection.remote.port
-            && packet.remote_ip() == connection.remote.ip
-            && packet.local_ip() == connection.local.ip
+            && remote_ip == connection.remote.ip.to_canonical()
+            && local_ip == connection.local.ip.to_canonical()
         {
             return Some((Arc::clone(connection) as Arc<dyn SocketInfo>, false));
         }
@@ -647,11 +676,14 @@ fn find_udp_socket(
     binds: &[Arc<BindInfo>],
     inbound_multicast: bool,
 ) -> Option<Arc<BindInfo>> {
+    let local_ip = packet.local_ip().to_canonical();
     binds
         .iter()
         .find(|bind| {
             packet.local_port() == bind.local.port
-                && (bind.listens_any || inbound_multicast || packet.local_ip() == bind.local.ip)
+                && (bind.listens_any
+                    || inbound_multicast
+                    || local_ip == bind.local.ip.to_canonical())
         })
         .cloned()
 }

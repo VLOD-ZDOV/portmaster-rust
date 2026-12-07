@@ -128,7 +128,7 @@ impl Verdict {
         let icmpv4 = pkt.protocol == IpProtocol::Icmp && !pkt.icmpv6;
         let any_icmp = pkt.protocol == IpProtocol::Icmp;
         // A sticky connmark on outbound loopback would skip the INPUT queue.
-        let outbound_loopback = !pkt.inbound && pkt.dst.is_loopback();
+        let outbound_loopback = !pkt.inbound && pkt.dst.to_canonical().is_loopback();
         match self {
             Verdict::Accept => Mark::Accept,
             // Go only special-cases ICMPv4 here, ICMPv6 is handled by the iptables rule.

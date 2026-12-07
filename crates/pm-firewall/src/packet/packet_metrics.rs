@@ -76,17 +76,22 @@ impl PacketMetrics {
 
     /// Records one verdict, if enabled.
     pub fn record(&self, start: i64, duration: Duration, verdict: &str) {
+        const MAX_PENDING_RECORDS: usize = 100_000;
         if !self.is_enabled() {
             return;
         }
-        self.records
+        let mut records = self
+            .records
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(PacketMetricRecord {
-                start,
-                duration,
-                verdict: verdict.to_string(),
-            });
+            .unwrap_or_else(|error| error.into_inner());
+        if records.len() >= MAX_PENDING_RECORDS {
+            return;
+        }
+        records.push(PacketMetricRecord {
+            start,
+            duration,
+            verdict: verdict.to_string(),
+        });
     }
 
     /// Writes pending records to the file and clears them.

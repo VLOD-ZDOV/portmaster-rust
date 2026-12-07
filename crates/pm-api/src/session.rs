@@ -51,11 +51,14 @@ impl Sessions {
             return None;
         }
         let value = hex::encode(key);
-        self.sessions.lock().unwrap_or_else(|error| error.into_inner()).insert(
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        sessions.retain(|_, session| now <= session.valid_until);
+        sessions.insert(
             value.clone(),
             Session {
                 token,
-                valid_until: Instant::now() + self.ttl,
+                valid_until: now + self.ttl,
             },
         );
         Some(value)
@@ -101,7 +104,9 @@ impl Sessions {
 pub fn cookie_value(header: &str, name: &str) -> Option<String> {
     for pair in header.split(';') {
         let pair = pair.trim();
-        let (key, value) = pair.split_once('=')?;
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
         if key.trim() == name {
             return Some(value.trim().to_string());
         }

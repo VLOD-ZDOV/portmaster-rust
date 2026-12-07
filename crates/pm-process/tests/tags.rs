@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Tests of the concrete Linux tag handlers and their integration with the
 //! process cache and profile matching. Expected values are taken from Go's
 //! `service/process/tags` handlers.

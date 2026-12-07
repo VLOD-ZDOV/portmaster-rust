@@ -1,7 +1,7 @@
 //! Port of Go `inspectDNSPacket`: observes DNS packets of connections that
 //! bypass the Portmaster resolver and feeds the answers to the IP info cache.
 
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, MessageType};
 use pm_interception::Verdict as PktVerdict;
 use pm_network::{Connection, SharedConnection, Verdict};
 use pm_resolver::model::{SERVER_SOURCE_FIREWALL, SERVER_TYPE_FIREWALL};
@@ -65,6 +65,11 @@ impl HandlerCore {
             self.env.submit_dns_check_domain(subdomain);
             tracing::info!("packet_handler: self-check domain received");
             // No need to parse the answer.
+            return;
+        }
+
+        // Ignore queries carrying spoofed answers; only observe actual DNS responses.
+        if message.metadata.message_type != MessageType::Response {
             return;
         }
 

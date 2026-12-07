@@ -608,10 +608,12 @@ impl HandlerCore {
             }
         }
 
-        // The SPN tunnel context is not ported, so a missing one is assumed.
-        if conn.verdict == Verdict::RerouteToTunnel {
+        if conn.verdict == Verdict::RerouteToTunnel && !conn.tunnel_requested {
             match self.env.request_tunneling(conn) {
-                Ok(()) => conn.connection_established = true,
+                Ok(()) => {
+                    conn.tunnel_requested = true;
+                    conn.connection_established = true;
+                }
                 Err(error) => {
                     conn.failed(&format!("failed to request tunneling: {error}"), "");
                 }

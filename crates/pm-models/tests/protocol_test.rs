@@ -155,3 +155,40 @@ fn test_app_profile_three_state_overrides_and_subsystems() {
     };
     assert_eq!(spn_setting.subsystem(), "xray");
 }
+
+#[test]
+fn test_go_wire_compat_settings_profile_and_verdict() {
+    // Settings with numeric OptType and null Annotations/PossibleValues.
+    let setting_json = r#"{
+        "Key": "filter/enable",
+        "Name": "Enable",
+        "OptType": 4,
+        "DefaultValue": true,
+        "Annotations": null,
+        "PossibleValues": null
+    }"#;
+    let setting: Setting = serde_json::from_str(setting_json).expect("parse Go setting");
+    assert_eq!(setting.opt_type, OptionType::Bool);
+    assert!(setting.possible_values.is_empty());
+
+    // Profile with "equals" FingerprintOperation and null Icons/Fingerprints.
+    let profile_json = r#"{
+        "ID": "firefox",
+        "Icons": null,
+        "Fingerprints": [
+            {"Type": "path", "Key": "", "Operation": "equals", "Value": "/usr/bin/firefox"}
+        ]
+    }"#;
+    let profile: AppProfile = serde_json::from_str(profile_json).expect("parse Go profile");
+    assert_eq!(profile.fingerprints[0].operation, FingerprintOperation::Equal);
+    let serialized = serde_json::to_string(&profile).expect("serialize profile");
+    assert!(serialized.contains("\"equals\""), "{serialized}");
+
+    // Numeric verdicts from Go netquery / connection records.
+    let conn: ConnectionRecord = serde_json::from_str(r#"{"ID":"c1","Verdict":7}"#).unwrap();
+    assert_eq!(conn.verdict, "failed");
+    let conn_split: ConnectionRecord = serde_json::from_str(r#"{"ID":"c2","Verdict":8}"#).unwrap();
+    assert_eq!(conn_split.verdict, "permit");
+    let conn_undecided: ConnectionRecord = serde_json::from_str(r#"{"ID":"c3","Verdict":0}"#).unwrap();
+    assert_eq!(conn_undecided.verdict, "undecided");
+}

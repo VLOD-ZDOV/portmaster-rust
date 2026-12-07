@@ -342,11 +342,15 @@ impl Profile {
 
         let mut entries = Vec::with_capacity(existing.len() + 1);
         if !existing.is_empty() {
-            let prefix = format!("{} ", new_entry.split(' ').next().unwrap_or(""));
+            let prefix = new_entry.split_once(' ').map(|(p, _)| format!("{p} "));
             let mut comparing = true;
             for entry in existing {
                 if comparing {
-                    if !entry.starts_with(&prefix) {
+                    let same_prefix = match &prefix {
+                        Some(p) => entry.starts_with(p),
+                        None => !entry.contains(' '),
+                    };
+                    if !same_prefix {
                         // Rules with another prefix cannot be compared reliably.
                         comparing = false;
                     } else if entry == new_entry {

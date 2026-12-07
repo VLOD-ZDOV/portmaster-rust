@@ -445,6 +445,7 @@ impl Updater {
                 }
             };
             if trust_store.is_none()
+                && !config.allow_unverified
                 && (config.auto_check || config.auto_download || config.auto_apply || !config.index_urls.is_empty())
                 && config.name != "test"
             {

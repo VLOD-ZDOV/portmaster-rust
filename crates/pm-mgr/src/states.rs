@@ -160,41 +160,56 @@ impl StateMgr {
             state.time = now();
         }
 
-        {
+        let update = {
             let mut states = self.states.lock().unwrap_or_else(|error| error.into_inner());
             match states.iter_mut().find(|existing| existing.id == state.id) {
                 Some(existing) => *existing = state,
                 None => states.push(state),
             }
-        }
-        self.events.submit(self.export());
+            StateUpdate {
+                module: self.module_name.clone(),
+                states: states.clone(),
+            }
+        };
+        self.events.submit(update);
     }
 
     /// Removes the state with the given ID.
     pub fn remove(&self, id: &str) {
-        let removed = {
+        let update = {
             let mut states = self.states.lock().unwrap_or_else(|error| error.into_inner());
             if states.is_empty() {
                 return;
             }
             let before = states.len();
             states.retain(|state| state.id != id);
-            states.len() != before
+            if states.len() == before {
+                None
+            } else {
+                Some(StateUpdate {
+                    module: self.module_name.clone(),
+                    states: states.clone(),
+                })
+            }
         };
 
-        if removed {
-            self.events.submit(self.export());
+        if let Some(update) = update {
+            self.events.submit(update);
         }
     }
 
     /// Removes all states.
     pub fn clear(&self) {
-        {
+        let update = {
             let mut states = self.states.lock().unwrap_or_else(|error| error.into_inner());
             states.clear();
-        }
+            StateUpdate {
+                module: self.module_name.clone(),
+                states: Vec::new(),
+            }
+        };
         // Submit without the lock; callbacks may change the states again.
-        self.events.submit(self.export());
+        self.events.submit(update);
     }
 
     /// Returns the current states as an update.

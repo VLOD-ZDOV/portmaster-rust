@@ -51,6 +51,11 @@ impl SockDiag {
             Some(rustix::net::netlink::SOCK_DIAG),
         )?;
         bind(&fd, &SocketAddrNetlink::new(0, 0))?;
+        let _ = rustix::net::sockopt::set_socket_timeout(
+            &fd,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(std::time::Duration::from_secs(5)),
+        );
         Ok(SockDiag {
             fd,
             seq: 0,
@@ -78,6 +83,12 @@ impl SockDiag {
         }
         loop {
             let (n, _) = recv(&self.fd, &mut self.rx_buf[..], RecvFlags::empty())?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "netlink socket closed",
+                ));
+            }
             let mut done = false;
             for (kind, seq, payload) in messages(&self.rx_buf[..n]) {
                 if seq != expected_seq {

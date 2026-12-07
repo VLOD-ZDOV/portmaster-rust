@@ -461,24 +461,7 @@ impl Api {
         }
         request.path = cleaned;
 
-        // Raw handlers (such as /metrics) live outside /api/v1/.
-        let raw_handler = self
-            .handlers
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&request.path)
-            .cloned();
-        if let Some(handler) = raw_handler {
-            request.effective_method = "GET".to_string();
-            request.read_method = true;
-            if let Err(response) = self.authorize_required(&mut request, DYNAMIC) {
-                return self.decorate(response, &request, None);
-            }
-            let response = handler(&mut request);
-            return self.decorate(response, &request, None);
-        }
-
-        // Cross-origin checks.
+        // Cross-origin check runs even before raw handlers (/metrics).
         let mut cors_origin = None;
         if let Some(origin) = request.header("origin").map(str::to_string) {
             if !origin_allowed(&origin, &request.host, self.dev_mode()) {
@@ -489,18 +472,38 @@ impl Api {
                 );
             }
             cors_origin = Some(origin);
-            if request.method == "OPTIONS"
-                && request.header("access-control-request-method").is_some()
-            {
-                if self.match_endpoint(&request.path).is_none() {
-                    return self.decorate(
-                        Response::error(404, "Not found."),
-                        &request,
-                        cors_origin.as_deref(),
-                    );
-                }
-                return self.decorate(Response::new(200), &request, cors_origin.as_deref());
+        }
+
+        // Raw handlers (such as /metrics) live outside /api/v1/.
+        let raw_handler = self
+            .handlers
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&request.path)
+            .cloned();
+        if let Some(handler) = raw_handler {
+            request.effective_method = "GET".to_string();
+            request.read_method = true;
+            match self.authorize_required(&mut request, DYNAMIC) {
+                Ok(token) => request.auth = Some(token),
+                Err(response) => return self.decorate(response, &request, cors_origin.as_deref()),
             }
+            let response = handler(&mut request);
+            return self.decorate(response, &request, cors_origin.as_deref());
+        }
+
+        if cors_origin.is_some()
+            && request.method == "OPTIONS"
+            && request.header("access-control-request-method").is_some()
+        {
+            if self.match_endpoint(&request.path).is_none() {
+                return self.decorate(
+                    Response::error(404, "Not found."),
+                    &request,
+                    cors_origin.as_deref(),
+                );
+            }
+            return self.decorate(Response::new(200), &request, cors_origin.as_deref());
         }
 
         // Find the endpoint.
@@ -513,6 +516,13 @@ impl Api {
         };
         request.endpoint_path = endpoint.path.clone();
         request.params = params;
+
+        // Avoid running write endpoints on OPTIONS+ACRM without Origin.
+        if request.method == "OPTIONS"
+            && request.header("access-control-request-method").is_some()
+        {
+            return self.decorate(Response::new(204), &request, None);
+        }
 
         // Resolve the effective method.
         let Some((effective, read_method)) = effective_method(&request) else {
@@ -1243,10 +1253,20 @@ async fn handle_axum(
     axum::extract::State(api): axum::extract::State<Arc<Api>>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
+    const MAX_BODY_BYTES: usize = 20_000_000;
     let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, 20_000_000)
-        .await
-        .unwrap_or_default();
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("length limit exceeded") {
+                http::StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                http::StatusCode::BAD_REQUEST
+            };
+            return axum::response::IntoResponse::into_response((status, msg));
+        }
+    };
 
     let mut api_request = Request::new(parts.method.as_str(), parts.uri.path());
     api_request.query_string = parts.uri.query().unwrap_or("").to_string();

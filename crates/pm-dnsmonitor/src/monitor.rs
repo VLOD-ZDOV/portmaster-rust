@@ -89,7 +89,8 @@ impl DnsInfoSink for IpInfoStoreSink {
     }
 
     fn changed(&self) {
-        pm_netenv::notify_network_change();
+        // Saving DNS attributions is not a network interface change; notifying
+        // here would trigger resolver reloads every second.
     }
 }
 
@@ -270,9 +271,12 @@ fn run_stream(
         let Some(line) = source.recv()? else {
             return Ok(());
         };
-        match state.process_event(&line)? {
-            EventOutcome::Continue => {}
-            EventOutcome::EndStream => return Ok(()),
+        match state.process_event(&line) {
+            Ok(EventOutcome::Continue) => {}
+            Ok(EventOutcome::EndStream) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, "dnsmonitor: skipping malformed varlink event");
+            }
         }
     }
 }

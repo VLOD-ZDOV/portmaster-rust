@@ -77,7 +77,8 @@ impl AsyncWrite for AnyWriteHalf {
 }
 
 type Reply = Result<Message, ResolveError>;
-type InFlightMap = Arc<std::sync::Mutex<HashMap<u16, oneshot::Sender<Reply>>>>;
+type InFlightEntry = (String, hickory_proto::rr::RecordType, oneshot::Sender<Reply>);
+type InFlightMap = Arc<std::sync::Mutex<HashMap<u16, InFlightEntry>>>;
 
 #[derive(Clone)]
 struct ActiveTcpConn {
@@ -309,13 +310,19 @@ impl TcpResolver {
     }
 
     /// Picks a message ID that is not in flight and registers the reply channel.
-    fn register(conn: &ActiveTcpConn, tx: oneshot::Sender<Reply>) -> Result<u16, ResolveError> {
+    fn register(
+        conn: &ActiveTcpConn,
+        fqdn: &str,
+        qtype: hickory_proto::rr::RecordType,
+        tx: oneshot::Sender<Reply>,
+    ) -> Result<u16, ResolveError> {
         let mut lock = conn.in_flight.lock().unwrap();
         let start = crate::conn::random_u16();
+        let fqdn_lower = fqdn.to_ascii_lowercase();
         for offset in 0..=u16::MAX {
             let id = start.wrapping_add(offset);
             if let std::collections::hash_map::Entry::Vacant(e) = lock.entry(id) {
-                e.insert(tx);
+                e.insert((fqdn_lower, qtype, tx));
                 return Ok(id);
             }
         }
@@ -325,7 +332,7 @@ impl TcpResolver {
     async fn execute_query(&self, q: &Query) -> Result<Message, ResolveError> {
         let conn = self.get_or_create_conn().await?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        let id = Self::register(&conn, reply_tx)?;
+        let id = Self::register(&conn, &q.fqdn, q.qtype, reply_tx)?;
         let query_tx = conn.query_tx.clone();
         let _guard = InFlightGuard { conn, id };
 
@@ -359,7 +366,7 @@ impl TcpResolver {
 
 fn fail_all(in_flight: &InFlightMap, reason: &str) {
     let mut lock = in_flight.lock().unwrap();
-    for (_, tx) in lock.drain() {
+    for (_, (_, _, tx)) in lock.drain() {
         let _ = tx.send(Err(ResolveError::Failure(reason.to_string())));
     }
 }
@@ -456,7 +463,26 @@ async fn reader_loop(
             }
         };
 
-        let target_tx = in_flight.lock().unwrap().remove(&message.id);
+        let target_tx = {
+            let mut lock = in_flight.lock().unwrap();
+            let matches = lock.get(&message.id).is_some_and(|(fqdn_lower, qtype, _)| {
+                match message.queries.first() {
+                    Some(question) => {
+                        let mut name = question.name().to_ascii().to_ascii_lowercase();
+                        if !name.ends_with('.') {
+                            name.push('.');
+                        }
+                        name == *fqdn_lower && question.query_type() == *qtype
+                    }
+                    None => true,
+                }
+            });
+            if matches {
+                lock.remove(&message.id).map(|(_, _, tx)| tx)
+            } else {
+                None
+            }
+        };
         match target_tx {
             Some(tx) => {
                 let _ = tx.send(Ok(message));

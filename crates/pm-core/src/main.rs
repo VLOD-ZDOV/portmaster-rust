@@ -126,6 +126,7 @@ fn run_interactive(options: cli::Options) -> ExitCode {
             Err(error) => {
                 tracing::error!(%error, "failed to start core");
                 eprintln!("failed to start core: {error}");
+                pm_log::shutdown();
                 return ExitCode::FAILURE;
             }
         };
@@ -159,6 +160,7 @@ fn run_interactive(options: cli::Options) -> ExitCode {
         };
         #[cfg(windows)]
         let _ = pm_winkext::force_stop_driver();
+        pm_log::shutdown();
         code
     })
 }

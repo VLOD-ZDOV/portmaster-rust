@@ -88,6 +88,11 @@ struct SerpentCipher {
 
 impl SerpentCipher {
     fn new(key: &[u8]) -> SerpentCipher {
+        assert!(
+            matches!(key.len(), 16 | 24 | 32),
+            "Serpent key must be 16, 24, or 32 bytes (got {})",
+            key.len()
+        );
         let mut sk = [0u32; 132];
         let mut k = [0u32; 16];
         for (j, chunk) in key.chunks_exact(4).enumerate() {

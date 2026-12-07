@@ -59,6 +59,9 @@ impl Version {
 
         let mut segments = Vec::new();
         for segment in core.split('.') {
+            if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(VersionError::InvalidSegment(segment.to_string()));
+            }
             let value: u64 = segment
                 .parse()
                 .map_err(|_| VersionError::InvalidSegment(segment.to_string()))?;
@@ -77,8 +80,13 @@ impl Version {
                 if part.is_empty() {
                     return Err(VersionError::InvalidPrerelease(prerelease.to_string()));
                 }
-                if let Ok(number) = part.parse::<u64>() {
-                    prerelease_parts.push(Identifier::Numeric(number));
+                if part.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(number) = part.parse::<u64>() {
+                        prerelease_parts.push(Identifier::Numeric(number));
+                    } else {
+                        validate_identifiers(part)?;
+                        prerelease_parts.push(Identifier::Alpha(part.to_string()));
+                    }
                 } else {
                     validate_identifiers(part)?;
                     prerelease_parts.push(Identifier::Alpha(part.to_string()));

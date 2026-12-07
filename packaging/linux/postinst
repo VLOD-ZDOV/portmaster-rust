@@ -77,11 +77,13 @@ if [ -f /usr/lib/portmaster/portmaster-core ]; then
 fi
 
 echo "[ ] Enabling service"
-systemctl daemon-reload
-systemctl enable portmaster.service
-if [ -d /run/systemd/system ]; then
-    echo "[ ] Starting service"
-    systemctl start portmaster.service || true
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable portmaster.service || true
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        echo "[ ] Starting service"
+        systemctl start portmaster.service || true
+    fi
 fi
 
 echo "[ ] Done."

@@ -2,7 +2,11 @@
 
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+type AssetSelector = fn(&[(String, String)]) -> Option<(String, String)>;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -138,9 +142,12 @@ fn write_file_atomic(dest: &Path, data: &[u8], executable: bool) -> Result<()> {
         std::fs::create_dir_all(parent)
             .map_err(|e| Error::Process(format!("create {}: {e}", parent.display())))?;
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dest.with_file_name(format!(
-        "{}.tmp",
-        dest.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+        "{}.tmp.{}.{}",
+        dest.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id(),
+        seq
     ));
     std::fs::write(&tmp, data).map_err(|e| Error::Process(format!("write {}: {e}", tmp.display())))?;
     #[cfg(unix)]
@@ -153,14 +160,14 @@ fn write_file_atomic(dest: &Path, data: &[u8], executable: bool) -> Result<()> {
     #[cfg(not(unix))]
     let _ = executable;
 
-    let mut last_err = None;
-    for attempt in 0..8 {
-        match std::fs::rename(&tmp, dest) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                #[cfg(windows)]
-                {
+    #[cfg(windows)]
+    let rename_err = {
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match std::fs::rename(&tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
                     if attempt == 2 && dest.exists() {
                         let old = dest.with_file_name(format!(
                             "{}.old",
@@ -175,22 +182,36 @@ fn write_file_atomic(dest: &Path, data: &[u8], executable: bool) -> Result<()> {
                         }
                     }
                     std::thread::sleep(Duration::from_millis(200));
-                    continue;
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = attempt;
-                    break;
                 }
             }
         }
-    }
+        last_err
+    };
+    #[cfg(not(windows))]
+    let rename_err = match std::fs::rename(&tmp, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) => Some(e),
+    };
     let _ = std::fs::remove_file(&tmp);
     Err(Error::Process(format!(
         "install {}: {}",
         dest.display(),
-        last_err.map(|e| e.to_string()).unwrap_or_default()
+        rename_err.map(|e| e.to_string()).unwrap_or_default()
     )))
+}
+
+fn read_zip_entry_limited<R: Read>(entry: R, limit: u64, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    entry
+        .take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| Error::Process(format!("extract {label}: {e}")))?;
+    if buf.len() as u64 > limit {
+        return Err(Error::Process(format!(
+            "extract {label}: uncompressed entry exceeds {limit} bytes"
+        )));
+    }
+    Ok(buf)
 }
 
 fn select_zapret2_zip(assets: &[(String, String)]) -> Option<(String, String)> {
@@ -286,11 +307,7 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
                 file_name == "nfqws2"
             };
             if keep {
-                let mut buf = Vec::new();
-                entry
-                    .take(32 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| Error::Process(format!("extract {file_name}: {e}")))?;
+                let buf = read_zip_entry_limited(entry, 32 * 1024 * 1024, file_name)?;
                 write_file_atomic(&bin_dest.join(file_name), &buf, true)?;
                 if file_name == "nfqws2" || file_name == "winws2.exe" {
                     main_binary_installed = true;
@@ -299,21 +316,15 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         } else if let Some(pos) = norm.find("/lua/") {
             let file_name = &norm[pos + 5..];
             if !file_name.is_empty() && !file_name.contains('/') && file_name.ends_with(".lua") {
-                let mut buf = Vec::new();
-                entry
-                    .take(4 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| Error::Process(format!("extract lua/{file_name}: {e}")))?;
+                let label = format!("lua/{file_name}");
+                let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
                 write_file_atomic(&lua_dest.join(file_name), &buf, false)?;
             }
         } else if let Some(pos) = norm.find("/files/fake/") {
             let file_name = &norm[pos + 12..];
             if !file_name.is_empty() && !file_name.contains('/') && file_name.ends_with(".bin") {
-                let mut buf = Vec::new();
-                entry
-                    .take(4 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| Error::Process(format!("extract fake/{file_name}: {e}")))?;
+                let label = format!("fake/{file_name}");
+                let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
                 write_file_atomic(&fake_dest.join(file_name), &buf, false)?;
             }
         }
@@ -415,11 +426,8 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
 
         if norm.starts_with("bin/") || norm.contains("/bin/") {
             let low = file_name.to_ascii_lowercase();
-            let mut buf = Vec::new();
-            entry
-                .take(16 * 1024 * 1024)
-                .read_to_end(&mut buf)
-                .map_err(|e| Error::Process(format!("extract bin/{file_name}: {e}")))?;
+            let label = format!("bin/{file_name}");
+            let buf = read_zip_entry_limited(entry, 16 * 1024 * 1024, &label)?;
             if low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".sys") {
                 write_file_atomic(&bin_dest.join(file_name), &buf, true)?;
                 if low == "winws2.exe" || low == "winws.exe" {
@@ -431,30 +439,20 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
                 let _ = write_file_atomic(&bin_dest.join(file_name), &buf, false);
             }
         } else if (norm.starts_with("lua/") || norm.contains("/lua/")) && file_name.to_ascii_lowercase().ends_with(".lua") {
-            let mut buf = Vec::new();
-            entry
-                .take(4 * 1024 * 1024)
-                .read_to_end(&mut buf)
-                .map_err(|e| Error::Process(format!("extract lua/{file_name}: {e}")))?;
+            let label = format!("lua/{file_name}");
+            let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
             write_file_atomic(&lua_dest.join(file_name), &buf, false)?;
         } else if (norm.starts_with("lists/") || norm.contains("/lists/"))
             && (file_name.to_ascii_lowercase().ends_with(".txt")
                 || file_name.to_ascii_lowercase().ends_with(".lst"))
         {
-            let mut buf = Vec::new();
-            entry
-                .take(8 * 1024 * 1024)
-                .read_to_end(&mut buf)
-                .map_err(|e| Error::Process(format!("extract lists/{file_name}: {e}")))?;
+            let label = format!("lists/{file_name}");
+            let buf = read_zip_entry_limited(entry, 8 * 1024 * 1024, &label)?;
             write_file_atomic(&lists_dest.join(file_name), &buf, false)?;
         } else if file_name.to_ascii_lowercase().starts_with("general")
             && file_name.to_ascii_lowercase().ends_with(".bat")
         {
-            let mut buf = Vec::new();
-            entry
-                .take(1024 * 1024)
-                .read_to_end(&mut buf)
-                .map_err(|e| Error::Process(format!("extract {file_name}: {e}")))?;
+            let buf = read_zip_entry_limited(entry, 1024 * 1024, file_name)?;
             write_file_atomic(&data_dest.join(file_name), &buf, false)?;
         }
     }
@@ -511,7 +509,7 @@ pub fn installed_tag(data_dir: &Path, flavor: ZapretFlavor) -> String {
 pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
     let agent = http_agent();
 
-    let check_one = |flavor: ZapretFlavor, repo: &str, installed: bool, select_fn: fn(&[(String, String)]) -> Option<(String, String)>| -> Value {
+    let check_one = |flavor: ZapretFlavor, repo: &str, installed: bool, select_fn: AssetSelector| -> Value {
         let meta_name = match flavor {
             ZapretFlavor::Zapret2 => ".zapret2_meta.json",
             ZapretFlavor::Flowseal => ".flowseal_meta.json",

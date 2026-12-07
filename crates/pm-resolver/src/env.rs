@@ -63,9 +63,19 @@ pub trait Environment: Send + Sync {
     /// Called when all configured resolvers are failing (`true`) or work again (`false`).
     fn failing_resolvers_changed(&self, _all_failing: bool) {}
 
-    /// Whether the device is online or semi-online.
+    /// Returns whether the device is online or semi-online.
     fn online(&self) -> bool {
         self.online_status().is_online()
+    }
+
+    /// The network default gateway IPs (used by `EnvResolverConn` for `router.local`).
+    fn gateways(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+
+    /// Detected captive portal IP, if any (used by `EnvResolverConn`).
+    fn captive_portal_ip(&self) -> Option<IpAddr> {
+        None
     }
 }
 
@@ -267,6 +277,14 @@ impl Environment for SystemEnvironment {
             &networks_from_interface_addresses(&system_interface_addresses()),
         )
     }
+
+    fn gateways(&self) -> Vec<IpAddr> {
+        pm_netenv::gateways()
+    }
+
+    fn captive_portal_ip(&self) -> Option<IpAddr> {
+        pm_netenv::get_captive_portal().and_then(|portal| portal.ip)
+    }
 }
 
 /// A scriptable environment for tests.
@@ -283,6 +301,8 @@ pub struct StaticEnvironmentState {
     pub local_networks: Vec<(IpAddr, u8)>,
     pub connected_to_dns: Option<bool>,
     pub failing_notifications: Vec<bool>,
+    pub gateways: Vec<IpAddr>,
+    pub captive_portal_ip: Option<IpAddr>,
 }
 
 impl Default for StaticEnvironment {
@@ -295,6 +315,8 @@ impl Default for StaticEnvironment {
                 local_networks: Vec::new(),
                 connected_to_dns: None,
                 failing_notifications: Vec::new(),
+                gateways: Vec::new(),
+                captive_portal_ip: None,
             }),
         }
     }
@@ -361,6 +383,14 @@ impl Environment for StaticEnvironment {
 
     fn failing_resolvers_changed(&self, all_failing: bool) {
         self.update(|s| s.failing_notifications.push(all_failing));
+    }
+
+    fn gateways(&self) -> Vec<IpAddr> {
+        self.read(|s| s.gateways.clone())
+    }
+
+    fn captive_portal_ip(&self) -> Option<IpAddr> {
+        self.read(|s| s.captive_portal_ip)
     }
 }
 

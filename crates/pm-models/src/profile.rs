@@ -1,9 +1,17 @@
 //! Application Profile data model.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::protocol::RecordMeta;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Type of an application fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,6 +33,7 @@ pub enum FingerprintType {
 #[derive(Default)]
 pub enum FingerprintOperation {
     #[default]
+    #[serde(rename = "equals", alias = "equal")]
     Equal,
     Prefix,
     Regex,
@@ -95,13 +104,13 @@ pub struct AppProfile {
     pub icon: String,
     #[serde(rename = "IconType", default)]
     pub icon_type: String,
-    #[serde(rename = "Icons", default)]
+    #[serde(rename = "Icons", default, deserialize_with = "deserialize_null_default")]
     pub icons: Vec<ProfileIcon>,
     #[serde(rename = "LinkedPath", default)]
     pub linked_path: String,
     #[serde(rename = "PresentationPath", default)]
     pub presentation_path: String,
-    #[serde(rename = "Fingerprints", default)]
+    #[serde(rename = "Fingerprints", default, deserialize_with = "deserialize_null_default")]
     pub fingerprints: Vec<ProfileFingerprint>,
     #[serde(rename = "Config", default)]
     pub config: Option<Value>,

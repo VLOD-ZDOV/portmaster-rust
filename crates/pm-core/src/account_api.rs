@@ -312,7 +312,9 @@ pub fn register_spn_and_user_profile(
         format: pm_dsd::format::JSON,
         data: serde_json::to_vec(&user_profile_val).unwrap(),
     };
-    let _ = databases.internal_interface().put(user_record);
+    if let Err(error) = databases.internal_interface().put(user_record) {
+        tracing::warn!(%error, "account_api: failed to save core/spn/account/user");
+    }
 }
 
 #[cfg(test)]

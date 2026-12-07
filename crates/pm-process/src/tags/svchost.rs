@@ -29,7 +29,7 @@ impl TagHandler for SvchostHandler {
     }
 
     fn add_tags(&self, process: &mut Process) {
-        if process.exec_name != "svchost.exe" {
+        if !process.exec_name.eq_ignore_ascii_case("svchost.exe") {
             return;
         }
 

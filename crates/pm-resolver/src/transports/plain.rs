@@ -83,7 +83,13 @@ impl PlainResolver {
                 .await
                 .map_err(|_| ResolveError::Timeout)??;
 
-            let reply = Message::from_vec(&buf[..n])?;
+            let reply = match Message::from_vec(&buf[..n]) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    tracing::debug!("failed to decode plain UDP DNS message: {e}");
+                    continue;
+                }
+            };
 
             if reply.id != query_id {
                 // Ignore mismatched message ID and wait for matching one.

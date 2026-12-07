@@ -133,6 +133,8 @@ struct TestEnv {
     api: Option<(IpAddr, u16)>,
     permanent_off: AtomicBool,
     tunnel_pids: Mutex<Vec<i32>>,
+    tunnel_active: AtomicBool,
+    tunnel_requests: AtomicU32,
     dns_check_domains: Mutex<Vec<String>>,
     cache_updates: Mutex<Vec<(String, usize, i32)>>,
     removed_prompts: AtomicU32,
@@ -210,6 +212,18 @@ impl PacketEnv for TestEnv {
     }
     fn remove_prompt(&self, _conn: &SharedConnection) {
         self.removed_prompts.fetch_add(1, Ordering::SeqCst);
+    }
+    fn check_tunneling(&self, conn: &mut Connection) {
+        if self.tunnel_active.load(Ordering::SeqCst) {
+            conn.verdict = Verdict::RerouteToTunnel;
+        }
+    }
+    fn request_tunneling(&self, _conn: &mut Connection) -> Result<(), String> {
+        let prev = self.tunnel_requests.fetch_add(1, Ordering::SeqCst);
+        if prev > 0 {
+            return Err("pending request already exists".into());
+        }
+        Ok(())
     }
 }
 
@@ -1340,4 +1354,25 @@ fn internal_tunnel_process_is_exempt_from_rogue_dns_hijacking() {
         PktVerdict::RerouteToNameserver,
         "internal tunnel process DNS query must not be hijacked as rogue DNS"
     );
+}
+
+#[test]
+fn reroute_to_tunnel_does_not_request_tunneling_twice_after_verdict_reset() {
+    let env = TestEnv::default();
+    env.tunnel_active.store(true, Ordering::SeqCst);
+    let fx = fx_with(env, permit());
+
+    let pkt1 = FakePacket::tcp("93.184.216.34", 443);
+    fx.handler.handle_packet(&pkt1);
+    assert_eq!(pkt1.last(), PktVerdict::RerouteToTunnel);
+    assert_eq!(fx.env.tunnel_requests.load(Ordering::SeqCst), 1);
+
+    // Resetting verdicts re-evaluates the existing connection; it must not fail
+    // with a duplicate tunnel request.
+    fx.handler
+        .reset_single_connection_verdict(&pkt1.info.connection_id());
+    let pkt2 = FakePacket::tcp("93.184.216.34", 443);
+    fx.handler.handle_packet(&pkt2);
+    assert_eq!(pkt2.last(), PktVerdict::RerouteToTunnel);
+    assert_eq!(fx.env.tunnel_requests.load(Ordering::SeqCst), 1);
 }

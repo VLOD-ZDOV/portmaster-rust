@@ -88,14 +88,31 @@ pub fn start_autotune(
     test_discord: bool,
     auto_apply: bool,
 ) -> crate::Result<AutoTuneStatus> {
+    struct RunningGuard<'a> {
+        status: &'a std::sync::Mutex<AutoTuneStatus>,
+        armed: bool,
+    }
+    impl Drop for RunningGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.status.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+            }
+        }
+    }
+
     {
-        let st = zapret.autotune.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = zapret.autotune.status.lock().unwrap_or_else(|e| e.into_inner());
         if st.running {
             return Err(crate::Error::InvalidRequest(
                 "auto-tune is already running".into(),
             ));
         }
+        st.running = true;
     }
+    let mut guard = RunningGuard {
+        status: &zapret.autotune.status,
+        armed: true,
+    };
 
     let candidates: Vec<ZapretProfile> = zapret
         .list_profiles()
@@ -137,6 +154,8 @@ pub fn start_autotune(
         let mut st = zapret.autotune.status.lock().unwrap_or_else(|e| e.into_inner());
         *st = initial.clone();
     }
+    guard.armed = false;
+    drop(guard);
 
     std::thread::spawn(move || {
         let was_running = zapret.manager.is_running();

@@ -18,37 +18,100 @@ pub struct WinProcessInfo {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub fn get_process_created_at(pid: u32) -> Option<i64> {
+pub fn get_process_created_at_result(pid: u32) -> std::io::Result<i64> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
     if pid == 0 || pid == 4 {
-        return Some(0);
+        return Ok(0);
     }
 
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle == 0 || handle == INVALID_HANDLE_VALUE {
-            return None;
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(ERROR_ACCESS_DENIED) => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    err.to_string(),
+                )),
+                Some(ERROR_INVALID_PARAMETER) => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    err.to_string(),
+                )),
+                _ => Err(err),
+            };
         }
         let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
-        CloseHandle(handle);
         if ok == 0 {
-            return None;
+            let err = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            return Err(err);
         }
+        CloseHandle(handle);
         let intervals = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
         if intervals > 116_444_736_000_000_000 {
-            Some(((intervals - 116_444_736_000_000_000) / 10_000) as i64)
+            Ok(((intervals - 116_444_736_000_000_000) / 10_000) as i64)
         } else {
-            Some(0)
+            Ok(0)
         }
     }
+}
+
+#[cfg(not(windows))]
+pub fn get_process_created_at_result(_pid: u32) -> std::io::Result<i64> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "windows only",
+    ))
+}
+
+#[cfg(windows)]
+pub fn get_process_created_at(pid: u32) -> Option<i64> {
+    get_process_created_at_result(pid).ok()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn list_running_pids() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut pids = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot != 0 && snapshot != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    pids.push(entry.th32ProcessID);
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+        }
+    }
+    pids
+}
+
+#[cfg(not(windows))]
+pub fn list_running_pids() -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(not(windows))]

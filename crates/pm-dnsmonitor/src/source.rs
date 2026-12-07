@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::net::Shutdown;
 #[cfg(unix)]
@@ -146,14 +146,31 @@ impl DnsEventSource for SystemdVarlinkSource {
             return Err(SourceError::Varlink("not subscribed".into()));
         };
 
+        const MAX_VARLINK_FRAME: usize = 1024 * 1024;
         loop {
             let mut buf = Vec::new();
-            if reader.read_until(0, &mut buf)? == 0 {
-                return Ok(None);
+            let read = reader
+                .by_ref()
+                .take((MAX_VARLINK_FRAME + 1) as u64)
+                .read_until(0, &mut buf)?;
+            if read > MAX_VARLINK_FRAME {
+                return Err(SourceError::Varlink(
+                    "varlink frame exceeds maximum size".into(),
+                ));
             }
-            if buf.last() == Some(&0) {
-                buf.pop();
+            if read == 0 {
+                return Err(SourceError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "varlink stream closed",
+                )));
             }
+            if buf.last() != Some(&0) {
+                return Err(SourceError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "varlink frame truncated at EOF",
+                )));
+            }
+            buf.pop();
             if buf.is_empty() {
                 continue;
             }

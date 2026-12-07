@@ -292,11 +292,12 @@ pub fn create_resolver_with_local_net(
         }
 
         if hostname_is_domain && !param_server_ip.is_empty() {
-            new_resolver.info.ip = param_server_ip
+            let ip = param_server_ip
                 .parse::<IpAddr>()
-                .ok()
-                .map(|ip| ip.to_canonical());
-            new_resolver.server_address = format_host_and_port(&param_server_ip, port);
+                .map_err(|_| ParseResolverError::InvalidIp(param_server_ip.clone()))?
+                .to_canonical();
+            new_resolver.info.ip = Some(ip);
+            new_resolver.server_address = format_ip_and_port(ip, port);
             new_resolver.info.domain = hostname;
         } else if let Some(ip) = parsed_ip {
             new_resolver.info.domain = verify_domain;

@@ -158,7 +158,7 @@ impl PortApiClient {
 
                         // Re-subscribe active subscriptions on the newly established connection
                         let resend_msgs: Vec<String> = {
-                            let inner_guard = inner.lock().expect("lock client inner");
+                            let inner_guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                             inner_guard
                                 .subscriptions
                                 .values()
@@ -218,7 +218,7 @@ impl PortApiClient {
 
                 // Cleanup broken requests and notify waiters of socket disconnection
                 {
-                    let mut inner_guard = inner.lock().expect("lock client inner");
+                    let mut inner_guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner_guard.pending_oneshot.clear();
                     inner_guard.pending_query_stream.clear();
                 }
@@ -235,7 +235,7 @@ impl PortApiClient {
 
     /// Dispatches an incoming frame to pending oneshots or subscriptions.
     fn dispatch_frame(inner_lock: &Arc<Mutex<ClientInner>>, frame: PortApiFrame) {
-        let mut inner = inner_lock.lock().expect("lock client inner");
+        let mut inner = inner_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // 1. Check for single-request oneshots (e.g. get, create, update, delete)
         if let Some(sender) = inner.pending_oneshot.remove(&frame.id) {
@@ -294,7 +294,7 @@ impl PortApiClient {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         {
-            let mut inner = self.inner.lock().expect("lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.pending_oneshot.insert(op_id, resp_tx);
         }
 
@@ -319,7 +319,7 @@ impl PortApiClient {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         {
-            let mut inner = self.inner.lock().expect("lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner
                 .pending_query_stream
                 .insert(op_id, (Vec::new(), resp_tx));
@@ -343,7 +343,7 @@ impl PortApiClient {
         let wire = req.to_wire();
 
         {
-            let mut inner = self.inner.lock().expect("lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner
                 .subscriptions
                 .insert(op_id.clone(), (wire.clone(), Arc::new(callback)));
@@ -363,7 +363,7 @@ impl PortApiClient {
         let wire = req.to_wire();
 
         {
-            let mut inner = self.inner.lock().expect("lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner
                 .subscriptions
                 .insert(op_id.clone(), (wire.clone(), Arc::new(callback)));
@@ -376,7 +376,7 @@ impl PortApiClient {
     /// Cancels an active subscription.
     pub fn cancel(&self, op_id: &str) {
         {
-            let mut inner = self.inner.lock().expect("lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.subscriptions.remove(op_id);
         }
         let req = PortApiRequest::cancel(op_id);
@@ -400,7 +400,7 @@ impl PortApiClient {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         {
-            let mut inner = self.inner.lock().expect("lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.pending_oneshot.insert(op_id, resp_tx);
         }
 
@@ -425,7 +425,7 @@ impl PortApiClient {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         {
-            let mut inner = self.inner.lock().expect("lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.pending_oneshot.insert(op_id, resp_tx);
         }
 

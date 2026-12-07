@@ -351,58 +351,57 @@ impl AppState {
                     "bytes_sent", "bytes_received", "active", "started"
                 ]
             });
-            if let Ok(resp) = gloo_net::http::Request::post(&nq_url)
+            if let Ok(req) = gloo_net::http::Request::post(&nq_url)
                 .header("Content-Type", "application/json")
                 .body(query_payload.to_string())
-                .unwrap()
-                .send()
-                .await
             {
-                #[derive(serde::Deserialize)]
-                struct NqResponse {
-                    results: Option<Vec<ConnectionRecord>>,
-                }
-                if let Ok(nq) = resp.json::<NqResponse>().await {
-                    if let Some(mut conns) = nq.results {
-                        // Reverse so newest connections are on top
-                        conns.reverse();
-                        for conn in &mut conns {
-                            if conn.time_ago.is_empty() {
-                                conn.time_ago = relative_time(&conn.started);
+                if let Ok(resp) = req.send().await {
+                    #[derive(serde::Deserialize)]
+                    struct NqResponse {
+                        results: Option<Vec<ConnectionRecord>>,
+                    }
+                    if let Ok(nq) = resp.json::<NqResponse>().await {
+                        if let Some(mut conns) = nq.results {
+                            // Reverse so newest connections are on top
+                            conns.reverse();
+                            for conn in &mut conns {
+                                if conn.time_ago.is_empty() {
+                                    conn.time_ago = relative_time(&conn.started);
+                                }
                             }
-                        }
-                        nq_set_conns.set(conns.clone());
+                            nq_set_conns.set(conns.clone());
 
-                        // Update or populate profiles bandwidth & active counts from real connections
-                        nq_set_profiles.update(|profs| {
-                            for c in &conns {
-                                let prof_id = if let Some((_, id)) = c.profile_id.split_once('/') {
-                                    id.to_string()
-                                } else {
-                                    c.profile_id.clone()
-                                };
-                                let target = if let Some(p) = profs.iter_mut().find(|p| p.id == prof_id || p.id == c.profile_id || p.name.eq_ignore_ascii_case(&c.profile_name)) {
-                                    p
-                                } else {
-                                    let mut new_p = AppProfile::new(prof_id, &c.profile_name);
-                                    if let Some((src, _)) = c.profile_id.split_once('/') {
-                                        new_p.source = src.to_string();
+                            // Update or populate profiles bandwidth & active counts from real connections
+                            nq_set_profiles.update(|profs| {
+                                for c in &conns {
+                                    let prof_id = if let Some((_, id)) = c.profile_id.split_once('/') {
+                                        id.to_string()
+                                    } else {
+                                        c.profile_id.clone()
+                                    };
+                                    let target = if let Some(p) = profs.iter_mut().find(|p| p.id == prof_id || p.id == c.profile_id || p.name.eq_ignore_ascii_case(&c.profile_name)) {
+                                        p
+                                    } else {
+                                        let mut new_p = AppProfile::new(prof_id, &c.profile_name);
+                                        if let Some((src, _)) = c.profile_id.split_once('/') {
+                                            new_p.source = src.to_string();
+                                        }
+                                        profs.push(new_p);
+                                        profs.last_mut().expect("just pushed")
+                                    };
+
+                                    let stats = target.stats.get_or_insert_with(Default::default);
+                                    if c.active {
+                                        stats.connections_count = stats.connections_count.saturating_add(1);
                                     }
-                                    profs.push(new_p);
-                                    profs.last_mut().unwrap()
-                                };
-
-                                let stats = target.stats.get_or_insert_with(Default::default);
-                                if c.active {
-                                    stats.connections_count = stats.connections_count.saturating_add(1);
+                                    if c.is_blocked() {
+                                        stats.blocked_count = stats.blocked_count.saturating_add(1);
+                                    }
+                                    stats.bytes_sent = stats.bytes_sent.saturating_add(c.bytes_sent);
+                                    stats.bytes_received = stats.bytes_received.saturating_add(c.bytes_received);
                                 }
-                                if c.is_blocked() {
-                                    stats.blocked_count = stats.blocked_count.saturating_add(1);
-                                }
-                                stats.bytes_sent = stats.bytes_sent.saturating_add(c.bytes_sent);
-                                stats.bytes_received = stats.bytes_received.saturating_add(c.bytes_received);
-                            }
-                        });
+                            });
+                        }
                     }
                 }
             }

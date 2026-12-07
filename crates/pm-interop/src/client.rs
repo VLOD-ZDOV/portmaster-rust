@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -100,6 +100,7 @@ pub struct TcpIvpnClient {
     waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<Value>>>>,
     next_idx: AtomicU32,
     reader_cancel: Mutex<Option<CancellationToken>>,
+    disconnect_emitted: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl TcpIvpnClient {
@@ -116,6 +117,7 @@ impl TcpIvpnClient {
             waiters: Arc::new(Mutex::new(HashMap::new())),
             next_idx: AtomicU32::new(1),
             reader_cancel: Mutex::new(None),
+            disconnect_emitted: Mutex::new(None),
         }
     }
 
@@ -157,24 +159,30 @@ impl TcpIvpnClient {
             .unwrap_or_else(|error| error.into_inner())
             .insert(idx, sender);
 
-        let write_result = {
-            let mut guard = self.write_half.lock().await;
-            match guard.as_mut() {
-                Some(stream) => stream.write_all(&line).await,
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "not connected to IVPN daemon",
-                )),
-            }
-        };
-        if let Err(error) = write_result {
-            self.waiters.lock().unwrap_or_else(|error| error.into_inner()).remove(&idx);
-            return Err(format!("failed to send command: {error}"));
-        }
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let write_result = {
+                let mut guard = self.write_half.lock().await;
+                match guard.as_mut() {
+                    Some(stream) => stream.write_all(&line).await,
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "not connected to IVPN daemon",
+                    )),
+                }
+            };
+            write_result.map_err(|error| format!("failed to send command: {error}"))?;
+            receiver
+                .await
+                .map_err(|_| "IVPN daemon closed before answering".to_string())
+        })
+        .await;
 
-        match tokio::time::timeout(REQUEST_TIMEOUT, receiver).await {
+        match result {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(_)) => Err("IVPN daemon closed before answering".to_string()),
+            Ok(Err(error)) => {
+                self.waiters.lock().unwrap_or_else(|error| error.into_inner()).remove(&idx);
+                Err(error)
+            }
             Err(_) => {
                 self.waiters.lock().unwrap_or_else(|error| error.into_inner()).remove(&idx);
                 Err("timed out waiting for IVPN daemon response".to_string())
@@ -196,15 +204,41 @@ impl IvpnClient for TcpIvpnClient {
             .map_err(|error| {
                 format!("failed to connect to IVPN daemon (is it running?): {error}")
             })?;
+        if let Some(old_cancel) = self
+            .reader_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            old_cancel.cancel();
+        }
+        if let Some(old_emitted) = self
+            .disconnect_emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            old_emitted.store(true, Ordering::SeqCst);
+        }
+        self.waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+
         let (read_half, write_half) = stream.into_split();
         *self.write_half.lock().await = Some(write_half);
 
         let cancel = CancellationToken::new();
         *self.reader_cancel.lock().unwrap_or_else(|error| error.into_inner()) = Some(cancel.clone());
+        let disconnect_emitted = Arc::new(AtomicBool::new(false));
+        *self
+            .disconnect_emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&disconnect_emitted));
         let events_tx = self.events_tx.clone();
         let waiters = Arc::clone(&self.waiters);
         tokio::spawn(async move {
-            read_loop(read_half, events_tx, waiters, cancel).await;
+            read_loop(read_half, events_tx, waiters, cancel, disconnect_emitted).await;
         });
         Ok(())
     }
@@ -260,7 +294,19 @@ impl IvpnClient for TcpIvpnClient {
         if let Ok(mut write_half) = self.write_half.try_lock() {
             *write_half = None;
         }
-        let _ = self.events_tx.send(ClientEvent::Disconnected);
+        self.waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let should_emit = self
+            .disconnect_emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .is_some_and(|emitted| !emitted.swap(true, Ordering::SeqCst));
+        if should_emit {
+            let _ = self.events_tx.send(ClientEvent::Disconnected);
+        }
     }
 }
 
@@ -270,6 +316,7 @@ async fn read_loop(
     events_tx: broadcast::Sender<ClientEvent>,
     waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<Value>>>>,
     cancel: CancellationToken,
+    disconnect_emitted: Arc<AtomicBool>,
 ) {
     let mut lines = BufReader::new(read_half).lines();
     loop {
@@ -306,7 +353,13 @@ async fn read_loop(
             }
         }
     }
-    let _ = events_tx.send(ClientEvent::Disconnected);
+    waiters
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    if !disconnect_emitted.swap(true, Ordering::SeqCst) {
+        let _ = events_tx.send(ClientEvent::Disconnected);
+    }
 }
 
 /// Factory for the real TCP client.
@@ -387,5 +440,42 @@ mod tests {
         let first = client.next_message_idx();
         assert_ne!(first, 0);
         assert_eq!(client.next_message_idx(), first + 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_cancels_previous_reader_and_emits_disconnected_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let port_file = temp_file("reconnect-port", &format!("{port}:1"));
+        let secret_file = temp_file("reconnect-secret", "");
+
+        let client = TcpIvpnClient::new(port_file.clone(), secret_file.clone());
+        let mut events = client.subscribe();
+
+        let accept_task = tokio::spawn(async move {
+            let (s1, _) = listener.accept().await.unwrap();
+            let (s2, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(s1);
+            drop(s2);
+        });
+
+        client.connect().await.unwrap();
+        client.connect().await.unwrap();
+        client.disconnect();
+        client.disconnect();
+
+        let mut disconnected_count = 0usize;
+        while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(120), events.recv()).await
+        {
+            if event == ClientEvent::Disconnected {
+                disconnected_count += 1;
+            }
+        }
+        assert_eq!(disconnected_count, 1);
+
+        let _ = accept_task.await;
+        std::fs::remove_file(port_file).ok();
+        std::fs::remove_file(secret_file).ok();
     }
 }

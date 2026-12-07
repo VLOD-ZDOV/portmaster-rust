@@ -188,7 +188,8 @@ pub fn sample() -> ProcessSample {
     // Counting directory entries via the standard library needs no unsafe:
     // `read_dir` yields one entry per open descriptor.
     if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
-        result.open_fds = entries.count() as f64;
+        // Subtract the directory fd opened by `read_dir` itself.
+        result.open_fds = entries.count().saturating_sub(1) as f64;
     }
 
     result

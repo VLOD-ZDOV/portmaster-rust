@@ -133,12 +133,7 @@ impl Drop for QueueHandle {
     }
 }
 
-/// Opens and binds the queue; packets go to `out`.
-pub fn start(
-    num: u16,
-    inbound: bool,
-    out: mpsc::Sender<QueuedPacket>,
-) -> std::io::Result<QueueHandle> {
+fn open_queue(num: u16) -> std::io::Result<AsyncFd<nfq::Queue>> {
     let mut queue = nfq::Queue::open()?;
     queue.bind(num)?;
     queue.set_copy_range(num, MAX_PACKET_LEN)?;
@@ -148,7 +143,16 @@ pub fn start(
     {
         tune_nfqueue_socket(queue.as_raw_fd());
     }
-    let fd = register(queue)?;
+    register(queue)
+}
+
+/// Opens and binds the queue; packets go to `out`.
+pub fn start(
+    num: u16,
+    inbound: bool,
+    out: mpsc::Sender<QueuedPacket>,
+) -> std::io::Result<QueueHandle> {
+    let fd = open_queue(num)?;
     let (stop_tx, stop_rx) = oneshot::channel();
     let task = tokio::spawn(run(fd, num, inbound, out, stop_rx));
     Ok(QueueHandle {
@@ -179,89 +183,126 @@ async fn run(
     out: mpsc::Sender<QueuedPacket>,
     mut stop: oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
+    const INITIAL_RESTART_BACKOFF: Duration = Duration::from_millis(100);
+    const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(5);
+
     let (verdict_tx, mut verdict_rx) = mpsc::unbounded_channel::<(u32, Mark)>();
     let mut pending: HashMap<u32, (nfq::Message, Instant)> = HashMap::new();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
 
-    loop {
-        tokio::select! {
-            _ = &mut stop => break,
-            Some((id, mark)) = verdict_rx.recv() => {
-                if let Some((msg, _)) = pending.remove(&id) {
-                    let _ = send_verdict(fd.get_mut(), msg, mark, num);
-                }
-            }
-            _ = sweep.tick() => {
-                let now = Instant::now();
-                let expired: Vec<u32> = pending
-                    .iter()
-                    .filter(|(_, (_, seen))| now.duration_since(*seen) > VERDICT_TIMEOUT)
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in expired {
+    'outer: loop {
+        let restart_err: std::io::Error = 'restart_inner: loop {
+            tokio::select! {
+                _ = &mut stop => break 'outer,
+                Some((id, mark)) = verdict_rx.recv() => {
                     if let Some((msg, _)) = pending.remove(&id) {
-                        tracing::warn!(queue = num, id, "nfqueue: no verdict set after 20s, dropping");
-                        let _ = send_verdict(fd.get_mut(), msg, Mark::Drop, num);
+                        let _ = send_verdict(fd.get_mut(), msg, mark, num);
                     }
                 }
-            }
-            guard = fd.readable_mut() => {
-                const MAX_RECV_BATCH: usize = 64;
-                let mut guard = guard?;
-                let mut batch = 0usize;
-                loop {
-                    if batch >= MAX_RECV_BATCH {
-                        // Yield back to select! so shutdown, verdict, and timer branches cannot starve under load.
-                        break;
-                    }
-                    let msg = match guard.get_inner_mut().recv() {
-                        Ok(msg) => {
-                            batch += 1;
-                            msg
+                _ = sweep.tick() => {
+                    let now = Instant::now();
+                    let expired: Vec<u32> = pending
+                        .iter()
+                        .filter(|(_, (_, seen))| now.duration_since(*seen) > VERDICT_TIMEOUT)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in expired {
+                        if let Some((msg, _)) = pending.remove(&id) {
+                            tracing::warn!(queue = num, id, "nfqueue: no verdict set after 20s, dropping");
+                            let _ = send_verdict(fd.get_mut(), msg, Mark::Drop, num);
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            guard.clear_ready();
+                    }
+                }
+                guard = fd.readable_mut() => {
+                    const MAX_RECV_BATCH: usize = 64;
+                    let mut guard = match guard {
+                        Ok(g) => g,
+                        Err(e) => break 'restart_inner e,
+                    };
+                    let mut batch = 0usize;
+                    loop {
+                        if batch >= MAX_RECV_BATCH {
+                            // Yield back to select! so shutdown, verdict, and timer branches cannot starve under load.
                             break;
                         }
-                        // The kernel drops packets when our socket buffer is full; keep going.
-                        Err(e) if e.raw_os_error() == Some(105) => {
-                            tracing::warn!(queue = num, "nfqueue: receive buffer overrun");
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let id = msg.get_packet_id();
-                    let raw_bytes = msg.get_payload();
-                    let info = match parse_layer3(raw_bytes) {
-                        Ok(info) => info,
-                        Err(e) => {
-                            tracing::warn!(queue = num, id, error = %e, "nfqueue: failed to parse payload");
-                            if let Err(ve) = send_verdict(guard.get_inner_mut(), msg, Mark::Drop, num) {
-                                tracing::warn!(queue = num, id, error = %ve, "nfqueue: failed to send drop verdict for unparseable packet");
+                        let msg = match guard.get_inner_mut().recv() {
+                            Ok(msg) => {
+                                batch += 1;
+                                msg
                             }
-                            continue;
-                        }
-                    };
-                    let payload = raw_bytes.to_vec();
-                    let packet = QueuedPacket {
-                        queue: num,
-                        id,
-                        inbound,
-                        info,
-                        payload,
-                        verdict: VerdictHandle { id, tx: verdict_tx.clone(), sent: false },
-                    };
-                    match out.try_send(packet) {
-                        Ok(()) => {
-                            pending.insert(id, (msg, Instant::now()));
-                        }
-                        Err(_) => {
-                            tracing::warn!(queue = num, id, "nfqueue: failed to queue packet, dropping");
-                            if let Err(ve) = send_verdict(guard.get_inner_mut(), msg, Mark::Drop, num) {
-                                tracing::warn!(queue = num, id, error = %ve, "nfqueue: failed to send drop verdict for unqueued packet");
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                guard.clear_ready();
+                                break;
+                            }
+                            // The kernel drops packets when our socket buffer is full; keep going.
+                            Err(e) if e.raw_os_error() == Some(105) => {
+                                tracing::warn!(queue = num, "nfqueue: receive buffer overrun");
+                                continue;
+                            }
+                            Err(e) => {
+                                drop(guard);
+                                break 'restart_inner e;
+                            }
+                        };
+                        let id = msg.get_packet_id();
+                        let raw_bytes = msg.get_payload();
+                        let info = match parse_layer3(raw_bytes) {
+                            Ok(info) => info,
+                            Err(e) => {
+                                tracing::warn!(queue = num, id, error = %e, "nfqueue: failed to parse payload");
+                                if let Err(ve) = send_verdict(guard.get_inner_mut(), msg, Mark::Drop, num) {
+                                    tracing::warn!(queue = num, id, error = %ve, "nfqueue: failed to send drop verdict for unparseable packet");
+                                }
+                                continue;
+                            }
+                        };
+                        let payload = raw_bytes.to_vec();
+                        let packet = QueuedPacket {
+                            queue: num,
+                            id,
+                            inbound,
+                            info,
+                            payload,
+                            verdict: VerdictHandle { id, tx: verdict_tx.clone(), sent: false },
+                        };
+                        match out.try_send(packet) {
+                            Ok(()) => {
+                                pending.insert(id, (msg, Instant::now()));
+                            }
+                            Err(_) => {
+                                tracing::warn!(queue = num, id, "nfqueue: failed to queue packet, dropping");
+                                if let Err(ve) = send_verdict(guard.get_inner_mut(), msg, Mark::Drop, num) {
+                                    tracing::warn!(queue = num, id, error = %ve, "nfqueue: failed to send drop verdict for unqueued packet");
+                                }
                             }
                         }
+                        continue;
                     }
+                }
+            }
+        };
+
+        tracing::error!(queue = num, error = %restart_err, "nfqueue: receive error, restarting queue");
+        for (_, (msg, _)) in pending.drain() {
+            let _ = send_verdict(fd.get_mut(), msg, Mark::Drop, num);
+        }
+        let _ = fd.get_mut().unbind(num);
+
+        let mut backoff = INITIAL_RESTART_BACKOFF;
+        loop {
+            tokio::select! {
+                _ = &mut stop => return Ok(()),
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            match open_queue(num) {
+                Ok(new_fd) => {
+                    fd = new_fd;
+                    tracing::info!(queue = num, "nfqueue: restarted queue");
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(queue = num, error = %e, "nfqueue: failed to restart queue, retrying");
+                    backoff = (backoff * 2).min(MAX_RESTART_BACKOFF);
                 }
             }
         }

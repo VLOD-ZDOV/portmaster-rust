@@ -12,6 +12,9 @@ pub struct LocalBinding {
     /// the outgoing socket to.
     pub interface: Option<String>,
 
+    /// InterfaceIndex is the OS interface index used on Windows (`IP_UNICAST_IF`).
+    pub interface_index: Option<u32>,
+
     /// AltIP is an optional local source address of the other IP version than IP.
     /// It is used instead of IP when the remote address is of that IP version.
     pub alt_ip: Option<IpAddr>,
@@ -33,6 +36,11 @@ impl LocalBinding {
 
     pub fn with_interface(mut self, iface: impl Into<String>) -> Self {
         self.interface = Some(iface.into());
+        self
+    }
+
+    pub fn with_interface_index(mut self, index: u32) -> Self {
+        self.interface_index = Some(index);
         self
     }
 

@@ -188,6 +188,15 @@ impl Metrics {
             return Err(Error::AlreadyInitialized);
         }
 
+        if let Err(err) = self.start_inner(databases) {
+            self.started.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn start_inner(self: &Arc<Self>, databases: &Arc<Databases>) -> Result<()> {
+
         if !self.values.instance.is_empty() {
             self.registry
                 .add_global_label("instance", &self.values.instance)?;

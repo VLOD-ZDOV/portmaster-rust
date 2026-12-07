@@ -94,6 +94,12 @@ impl ResolverService {
         // Check query compliance.
         self.check_query_compliance(&q)?;
 
+        let fqdn_lower = q.fqdn.to_ascii_lowercase();
+        if fqdn_lower == crate::scopes::INTERNAL_SPECIAL_USE_DOMAIN
+            || fqdn_lower.ends_with(&format!(".{}", crate::scopes::INTERNAL_SPECIAL_USE_DOMAIN))
+        {
+            q.no_caching = true;
+        }
         let mut rr_cache = None;
         let mut _guard = None;
         let use_shared_cache = !q.no_caching && q.override_nameservers.is_empty();
@@ -623,7 +629,11 @@ impl ResolverService {
         rr_cache.clean(MIN_TTL, self.clean_context(&rr_cache.domain));
 
         // Save the new entry if the cache is enabled and the record may be cached.
-        if !q.no_caching && q.override_nameservers.is_empty() && rr_cache.cacheable() {
+        let from_env = rr_cache
+            .resolver
+            .as_ref()
+            .is_some_and(|r| r.source == SERVER_SOURCE_ENV);
+        if !q.no_caching && !from_env && q.override_nameservers.is_empty() && rr_cache.cacheable() {
             if let Err(err) = self.inner.store.save_rrcache(&rr_cache) {
                 tracing::warn!("resolver: failed to cache RR for {}: {err}", query_id(q));
             }

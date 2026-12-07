@@ -684,3 +684,25 @@ fn sessions_are_issued_used_and_reset() {
     );
     assert_eq!(response.status, 401);
 }
+
+#[test]
+fn raw_handler_receives_auth_token() {
+    let api = open_api();
+    api.update_api_keys(&["user-key?read=user&write=user".to_string()]);
+    api.register_handler(
+        "/raw-auth",
+        Arc::new(|request| {
+            let read = request.auth.as_ref().map(|t| t.read).unwrap_or(0);
+            Response::body(200, read.to_string().into_bytes(), "text/plain")
+        }),
+    )
+    .unwrap();
+
+    let response = api.handle(
+        Request::new("GET", "/raw-auth")
+            .with_host("host")
+            .with_header("authorization", "Bearer user-key"),
+    );
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body_string(), PERMIT_USER.to_string());
+}

@@ -95,6 +95,18 @@ impl Artifact {
 
     /// Returns a copy of the artifact with a local path, like Go `export`.
     pub fn export(&self, dir: &str, index_version: Option<&Version>) -> Artifact {
+        let rel_path = Path::new(&self.filename);
+        let local_file = if !self.filename.is_empty()
+            && rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            Path::new(dir).join(rel_path)
+        } else if let Some(name) = rel_path.file_name() {
+            Path::new(dir).join(name)
+        } else {
+            Path::new(dir).to_path_buf()
+        };
         let mut copied = Artifact {
             filename: self.filename.clone(),
             sha256: self.sha256.clone(),
@@ -102,10 +114,7 @@ impl Artifact {
             platform: self.platform.clone(),
             unpack: self.unpack.clone(),
             version: self.version.clone(),
-            local_file: Path::new(dir)
-                .join(&self.filename)
-                .to_string_lossy()
-                .into_owned(),
+            local_file: local_file.to_string_lossy().into_owned(),
             version_num: self.version_num.clone(),
         };
 
@@ -162,7 +171,11 @@ fn deserialize_time<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<i64, D::Error> {
     let text = String::deserialize(deserializer)?;
-    Ok(pm_dsd::gotime::parse_rfc3339(&text).unwrap_or(0))
+    if text.is_empty() {
+        return Ok(0);
+    }
+    pm_dsd::gotime::parse_rfc3339(&text)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid Published timestamp: {text}")))
 }
 
 impl Index {

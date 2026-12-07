@@ -1,6 +1,6 @@
 //! Persistent storage of user-defined Zapret profiles in `pm-database`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pm_database::{DatabaseInfo, Databases, Interface, Key, Meta, Options, Record};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ struct StoredProfiles {
 /// Persistent store backed by `pm-database`.
 pub struct ZapretStore {
     db: Interface,
+    op_lock: Mutex<()>,
 }
 
 impl ZapretStore {
@@ -39,6 +40,7 @@ impl ZapretStore {
                 internal: true,
                 ..Options::default()
             }),
+            op_lock: Mutex::new(()),
         })
     }
 
@@ -62,6 +64,7 @@ impl ZapretStore {
     }
 
     pub fn upsert_profile(&self, mut profile: ZapretProfile) -> Result<ZapretProfile> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         profile.builtin = false;
         let mut list = self.list_custom_profiles()?;
         if let Some(existing) = list.iter_mut().find(|p| p.id == profile.id) {
@@ -74,6 +77,7 @@ impl ZapretStore {
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut list = self.list_custom_profiles()?;
         let before = list.len();
         list.retain(|p| p.id != id);

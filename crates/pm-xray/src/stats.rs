@@ -263,12 +263,16 @@ impl GrpcTransport for H2Transport {
                         .map_err(|error| StatsError::Transport(format!("response: {error}")))?;
                     let http_status = response.status();
                     let headers = response.headers().clone();
+                    const MAX_GRPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
                     let mut body = response.into_body();
                     let mut payload = Vec::new();
                     while let Some(chunk) = body.data().await {
-                        payload.extend_from_slice(
-                            &chunk.map_err(|error| StatsError::Transport(format!("body: {error}")))?,
-                        );
+                        let chunk = chunk
+                            .map_err(|error| StatsError::Transport(format!("body: {error}")))?;
+                        if payload.len().saturating_add(chunk.len()) > MAX_GRPC_RESPONSE_BYTES {
+                            return Err(StatsError::Transport("response too large".into()));
+                        }
+                        payload.extend_from_slice(&chunk);
                     }
                     let trailers = body
                         .trailers()
@@ -342,12 +346,16 @@ pub trait StatsService: Send + Sync {
     /// Uplink/downlink totals for one outbound tag.
     fn traffic(&self, tag: &str) -> Result<TrafficSnapshot, String> {
         let pattern = format!("{tag}>>>traffic>>>");
+        let expected_prefix = format!("outbound>>>{tag}>>>traffic>>>");
         let counters = self.query_stats(&pattern).map_err(|error| error.to_string())?;
         let mut snapshot = TrafficSnapshot::default();
         for counter in counters {
-            if counter.name.ends_with(">>>uplink") {
+            let Some(direction) = counter.name.strip_prefix(&expected_prefix) else {
+                continue;
+            };
+            if direction == "uplink" {
                 snapshot.uplink = snapshot.uplink.saturating_add(counter.value.max(0) as u64);
-            } else if counter.name.ends_with(">>>downlink") {
+            } else if direction == "downlink" {
                 snapshot.downlink = snapshot.downlink.saturating_add(counter.value.max(0) as u64);
             }
         }

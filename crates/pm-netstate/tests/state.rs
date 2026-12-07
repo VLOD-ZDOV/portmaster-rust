@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Behavior tests of the state lookups, using a fake proc tree.
 
 #[cfg(unix)]

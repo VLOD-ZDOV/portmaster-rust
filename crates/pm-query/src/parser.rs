@@ -41,6 +41,9 @@ pub fn parse_query(query: &str) -> Result<Query> {
     // Get the prefix.
     let prefix = cursor.next()?;
     let mut parsed = Query::new_raw(&prefix.text);
+    let mut has_orderby = false;
+    let mut has_limit = false;
+    let mut has_offset = false;
 
     while cursor.remaining() > 0 {
         let command = cursor.next()?;
@@ -54,30 +57,32 @@ pub fn parse_query(query: &str) -> Result<Query> {
                     });
                 }
 
-                let condition = parse_and_or(&mut cursor, true)?;
+                let condition = parse_and_or(&mut cursor, true, 0)?;
                 // Go steps back one snippet, as `parse_and_or` had to check
                 // whether it is done.
                 cursor.back();
                 parsed.where_ = Some(condition);
             }
             b"orderby" => {
-                if !parsed.order_by.is_empty() {
+                if has_orderby {
                     return Err(Error::DuplicateClause {
                         clause: "orderby".to_string(),
                         position: command.position,
                     });
                 }
+                has_orderby = true;
 
                 let order_by = cursor.next()?;
                 parsed.order_by = order_by.text.clone();
             }
             b"limit" => {
-                if parsed.limit != 0 {
+                if has_limit {
                     return Err(Error::DuplicateClause {
                         clause: "limit".to_string(),
                         position: command.position,
                     });
                 }
+                has_limit = true;
 
                 let snippet = cursor.next()?;
                 let limit = parse_uint31(&snippet.text).ok_or_else(|| Error::Integer {
@@ -87,12 +92,13 @@ pub fn parse_query(query: &str) -> Result<Query> {
                 parsed.limit = limit;
             }
             b"offset" => {
-                if parsed.offset != 0 {
+                if has_offset {
                     return Err(Error::DuplicateClause {
                         clause: "offset".to_string(),
                         position: command.position,
                     });
                 }
+                has_offset = true;
 
                 let snippet = cursor.next()?;
                 let offset = parse_uint31(&snippet.text).ok_or_else(|| Error::Integer {
@@ -265,8 +271,16 @@ fn combine(mut conditions: Vec<Condition>, is_or: bool) -> Condition {
     }
 }
 
+/// Maximum parenthesized nesting depth allowed in a `where` expression.
+const MAX_CONDITION_DEPTH: usize = 64;
+
 /// Parses a condition group, like Go `parseAndOr`.
-fn parse_and_or(cursor: &mut Cursor<'_>, root_condition: bool) -> Result<Condition> {
+fn parse_and_or(cursor: &mut Cursor<'_>, root_condition: bool, depth: usize) -> Result<Condition> {
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(Error::Condition(
+            "query nesting exceeds maximum allowed depth".to_string(),
+        ));
+    }
     let mut is_or = false;
     let mut type_set = false;
     let mut wrap_in_not = false;
@@ -291,7 +305,7 @@ fn parse_and_or(cursor: &mut Cursor<'_>, root_condition: bool) -> Result<Conditi
 
         match first.text.as_slice() {
             b"(" => {
-                let condition = parse_and_or(cursor, false)?;
+                let condition = parse_and_or(cursor, false, depth + 1)?;
                 if wrap_in_not {
                     conditions.push(Condition::not(condition));
                     wrap_in_not = false;

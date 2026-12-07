@@ -104,10 +104,20 @@ impl MetricSender for HttpMetricSender {
         };
 
         // Go ignores a body read failure in its error path, so do the same.
-        let response_body = response
-            .bytes()
-            .await
-            .map_or_else(|_| Vec::new(), |bytes| bytes.to_vec());
+        const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+        let mut response_body = Vec::new();
+        let mut resp = response;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let remaining = MAX_RESPONSE_BYTES.saturating_sub(response_body.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            response_body.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                break;
+            }
+        }
 
         Ok(PushResponse {
             status_code,
@@ -151,9 +161,12 @@ impl SleepyTicker {
     /// Waits until the next tick, honouring sleep mode and wake-ups.
     pub async fn tick(&self) {
         loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_sleeping() && self.sleep.is_zero() {
                 // Go returns an unclosed channel here: wait until we wake.
-                self.changed.notified().await;
+                notified.await;
                 continue;
             }
             let period = if self.is_sleeping() {
@@ -163,7 +176,7 @@ impl SleepyTicker {
             };
             tokio::select! {
                 () = tokio::time::sleep(period) => return,
-                () = self.changed.notified() => continue,
+                () = notified => continue,
             }
         }
     }

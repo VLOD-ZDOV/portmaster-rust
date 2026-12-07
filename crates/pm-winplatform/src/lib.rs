@@ -33,7 +33,10 @@ pub mod iphelper;
 pub mod osdetail;
 pub mod process;
 
-pub use process::{get_process_created_at, get_process_info, WinProcessInfo};
+pub use process::{
+    get_process_created_at, get_process_created_at_result, get_process_info, list_running_pids,
+    WinProcessInfo,
+};
 
 use thiserror::Error;
 

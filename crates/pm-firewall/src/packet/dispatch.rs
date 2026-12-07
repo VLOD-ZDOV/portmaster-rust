@@ -32,6 +32,8 @@ use crate::preauth::PreAuthPorts;
 
 /// Size of the packet queue of a connection (Go `make(chan packet.Packet, 100)`).
 const QUEUE_SIZE: usize = 100;
+/// Maximum queued inline-fallback jobs when a connection lock is contended.
+const INLINE_QUEUE_LIMIT: usize = 1024;
 /// Stale handler states are looked for every this many new connections.
 const PRUNE_EVERY: u64 = 1024;
 
@@ -41,10 +43,12 @@ pub type Executor = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
 fn thread_executor() -> Executor {
     Arc::new(|job| {
-        std::thread::Builder::new()
+        let result = std::thread::Builder::new()
             .name("packet worker".to_string())
-            .spawn(job)
-            .expect("failed to spawn packet worker");
+            .spawn(job);
+        if let Err(err) = result {
+            tracing::error!(error = %err, "failed to spawn packet worker, cannot queue inline fallback");
+        }
     })
 }
 
@@ -83,6 +87,8 @@ struct Shared {
     states: Mutex<HashMap<String, Arc<ConnState>>>,
     /// Packets that are queued or being handled.
     inflight: AtomicUsize,
+    /// Inline-fallback jobs scheduled while waiting on a busy connection lock.
+    inline_pending: AtomicUsize,
     shutdown: AtomicBool,
     created: AtomicU64,
 }
@@ -132,6 +138,7 @@ impl PacketHandler {
                 core: HandlerCore::new(network, env, profiles, preauth, conntrack, None),
                 states: Mutex::new(HashMap::new()),
                 inflight: AtomicUsize::new(0),
+                inline_pending: AtomicUsize::new(0),
                 shutdown: AtomicBool::new(false),
                 created: AtomicU64::new(0),
             }),
@@ -289,16 +296,33 @@ impl PacketHandler {
                     .handle_without_handler(conn, &mut guard, pkt.as_ref());
             }
             Err(std::sync::TryLockError::WouldBlock) => {
+                if shared
+                    .inline_pending
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < INLINE_QUEUE_LIMIT).then_some(n + 1)
+                    })
+                    .is_err()
+                {
+                    tracing::debug!("filter: dropping inline packet, fallback queue full");
+                    let _ = pkt.set_verdict(PktVerdict::Drop);
+                    return;
+                }
                 shared.inflight.fetch_add(1, Ordering::SeqCst);
                 let shared = Arc::clone(&self.shared);
                 let conn = Arc::clone(conn);
                 (self.executor)(Box::new(move || {
+                    struct InlineGuard<'a>(&'a Shared);
+                    impl Drop for InlineGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.inline_pending.fetch_sub(1, Ordering::AcqRel);
+                            self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = InlineGuard(&shared);
                     let mut guard = locked(&conn);
                     shared
                         .core
                         .handle_without_handler(&conn, &mut guard, pkt.as_ref());
-                    drop(guard);
-                    shared.inflight.fetch_sub(1, Ordering::SeqCst);
                 }));
             }
         }

@@ -31,17 +31,21 @@ struct ManagerInner {
     cancel_token: CancellationToken,
     abort_handles: Vec<AbortHandle>,
     worker_count: usize,
+    generation: u64,
 }
 
 struct WorkerGuard {
     inner: Arc<Mutex<ManagerInner>>,
     notify: Arc<Notify>,
+    generation: u64,
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.worker_count = inner.worker_count.saturating_sub(1);
+        if inner.generation == self.generation {
+            inner.worker_count = inner.worker_count.saturating_sub(1);
+        }
         drop(inner);
         self.notify.notify_waiters();
     }
@@ -64,6 +68,7 @@ impl Manager {
                 cancel_token: CancellationToken::new(),
                 abort_handles: Vec::new(),
                 worker_count: 0,
+                generation: 0,
             })),
             notify: Arc::new(Notify::new()),
         }
@@ -80,8 +85,20 @@ impl Manager {
                 cancel_token,
                 abort_handles: Vec::new(),
                 worker_count: 0,
+                generation: 0,
             })),
             notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn new_guard(&self) -> WorkerGuard {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.worker_count += 1;
+        let generation = inner.generation;
+        WorkerGuard {
+            inner: Arc::clone(&self.inner),
+            notify: Arc::clone(&self.notify),
+            generation,
         }
     }
 
@@ -132,10 +149,7 @@ impl Manager {
         let worker_name = name.into();
         let supervisor_name = worker_name.clone();
 
-        let guard = WorkerGuard {
-            inner: Arc::clone(&self.inner),
-            notify: Arc::clone(&self.notify),
-        };
+        let guard = self.new_guard();
 
         let worker_task = tokio::spawn(async move { fut.await.into_result() });
 
@@ -195,10 +209,7 @@ impl Manager {
         let cancel_token = self.cancel_token();
         let supervisor_name = worker_name.clone();
 
-        let guard = WorkerGuard {
-            inner: Arc::clone(&self.inner),
-            notify: Arc::clone(&self.notify),
-        };
+        let guard = self.new_guard();
 
         let worker_task = tokio::spawn(async move {
             let mut ticker = interval_at(Instant::now() + interval, interval);
@@ -281,10 +292,7 @@ impl Manager {
         let cancel_token = self.cancel_token();
         let supervisor_name = worker_name.clone();
 
-        let guard = WorkerGuard {
-            inner: Arc::clone(&self.inner),
-            notify: Arc::clone(&self.notify),
-        };
+        let guard = self.new_guard();
 
         let worker_task = tokio::spawn(async move {
             tokio::select! {
@@ -339,8 +347,14 @@ impl Manager {
     pub async fn wait_for_workers(&self, timeout: Option<Duration>) {
         let notify = Arc::clone(&self.notify);
         let wait_fut = async {
-            while self.worker_count() > 0 {
-                notify.notified().await;
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.worker_count() == 0 {
+                    break;
+                }
+                notified.await;
             }
         };
 
@@ -365,14 +379,16 @@ impl Manager {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.cancel_token = CancellationToken::new();
         inner.worker_count = 0;
+        inner.generation = inner.generation.wrapping_add(1);
     }
 
     fn register_worker(&self, abort_handles: &[AbortHandle]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.worker_count += 1;
         inner.abort_handles.retain(|h| !h.is_finished());
         for h in abort_handles {
-            inner.abort_handles.push(h.clone());
+            if !h.is_finished() {
+                inner.abort_handles.push(h.clone());
+            }
         }
     }
 

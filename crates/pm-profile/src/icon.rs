@@ -54,6 +54,8 @@ impl Icon {
 
 /// Sorts and de-duplicates icons, like Go `SortAndCompactIcons`.
 pub fn sort_and_compact_icons(icons: &mut Vec<Icon>) {
-    icons.sort_by(|a, b| (a.sort_order(), &a.value).cmp(&(b.sort_order(), &b.value)));
+    icons.sort_by(|a, b| {
+        (a.sort_order(), &a.type_, &a.value).cmp(&(b.sort_order(), &b.type_, &b.value))
+    });
     icons.dedup_by(|a, b| a.type_ == b.type_ && a.value == b.value);
 }

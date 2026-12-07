@@ -66,6 +66,7 @@ struct CompatState {
 pub struct Compat {
     deps: CompatDeps,
     state: Mutex<CompatState>,
+    selfcheck_lock: Mutex<()>,
 }
 
 impl Compat {
@@ -82,6 +83,7 @@ impl Compat {
         Arc::new(Compat {
             deps,
             state: Mutex::new(state),
+            selfcheck_lock: Mutex::new(()),
         })
     }
 
@@ -132,6 +134,10 @@ impl Compat {
 
     /// Runs one self-check, used by the API endpoint and the periodic worker.
     pub fn run_selfcheck(&self) -> Result<(), SelfcheckError> {
+        let _guard = self
+            .selfcheck_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         selfcheck(self.deps.probe.as_ref(), &self.config())
     }
 

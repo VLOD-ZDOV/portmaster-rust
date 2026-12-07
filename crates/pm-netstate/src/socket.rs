@@ -20,7 +20,7 @@ impl Address {
 
     /// Returns whether the address listens on all interfaces (zero IP).
     pub fn listens_any(&self) -> bool {
-        self.ip.is_unspecified()
+        self.ip.to_canonical().is_unspecified()
     }
 }
 

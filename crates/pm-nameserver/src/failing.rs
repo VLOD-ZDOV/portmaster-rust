@@ -11,6 +11,7 @@ const FAILING_BASE_DURATION: Duration = Duration::from_millis(900);
 const FAILING_FACTOR_DURATION: Duration = Duration::from_millis(500);
 const FAILING_MAX_DURATION: Duration = Duration::from_secs(30);
 const FAILING_KEEP_ADDED_DURATION: Duration = Duration::from_secs(10);
+const MAX_FAILING_ENTRIES: usize = 10_000;
 
 #[derive(Debug, Clone)]
 struct FailingQuery {
@@ -65,6 +66,18 @@ impl FailingQueries {
     /// Registers a failure of the query.
     pub fn add(&self, id: &str, err: &str, now: Instant) {
         let mut queries = self.queries.lock().unwrap_or_else(|error| error.into_inner());
+        if !queries.contains_key(id) && queries.len() >= MAX_FAILING_ENTRIES {
+            queries.retain(|_, v| now <= v.keep);
+            if queries.len() >= MAX_FAILING_ENTRIES {
+                if let Some(evict_key) = queries
+                    .iter()
+                    .min_by_key(|(_, v)| v.keep)
+                    .map(|(k, _)| k.clone())
+                {
+                    queries.remove(&evict_key);
+                }
+            }
+        }
         let failing = queries.entry(id.to_string()).or_insert_with(|| FailingQuery {
             until: now,
             keep: now,
@@ -85,6 +98,9 @@ impl FailingQueries {
     /// Removes up to `max_remove` expired entries, giving up after
     /// `max_miss` entries that are still kept.
     pub fn clean(&self, mut max_remove: usize, mut max_miss: usize, now: Instant) {
+        if max_remove == 0 || max_miss == 0 {
+            return;
+        }
         let mut queries = self.queries.lock().unwrap_or_else(|error| error.into_inner());
         let mut remove = Vec::new();
         for (key, failing) in queries.iter() {

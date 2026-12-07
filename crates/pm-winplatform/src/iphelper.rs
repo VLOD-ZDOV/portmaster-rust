@@ -732,6 +732,56 @@ pub fn get_table(_ip_version: u8, _protocol: u8) -> Result<TableData> {
     Err(TableError::InvalidProtocol)
 }
 
+/// Binds an outbound socket handle to a specific Windows interface index via
+/// `IP_UNICAST_IF` (network byte order) / `IPV6_UNICAST_IF` (host byte order).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn bind_socket_to_interface(
+    raw_socket: usize,
+    is_ipv6: bool,
+    if_index: u32,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
+        SOCKET_ERROR,
+    };
+
+    if if_index == 0 {
+        return Ok(());
+    }
+
+    let (level, optname, optval) = if is_ipv6 {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, if_index)
+    } else {
+        (IPPROTO_IP, IP_UNICAST_IF, if_index.to_be())
+    };
+
+    let ret = unsafe {
+        setsockopt(
+            raw_socket,
+            level,
+            optname,
+            (&optval as *const u32).cast::<u8>(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if ret == SOCKET_ERROR {
+        let code = unsafe { WSAGetLastError() };
+        return Err(std::io::Error::from_raw_os_error(code));
+    }
+    Ok(())
+}
+
+/// Non-Windows stub for [`bind_socket_to_interface`].
+#[cfg(not(windows))]
+pub fn bind_socket_to_interface(
+    _raw_socket: usize,
+    _is_ipv6: bool,
+    _if_index: u32,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

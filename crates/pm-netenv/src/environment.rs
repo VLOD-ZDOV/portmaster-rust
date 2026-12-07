@@ -255,7 +255,7 @@ pub fn parse_ipv6_routes(data: &str) -> Vec<GatewayInfo> {
 }
 
 fn decode_hex(value: &str, expected: usize) -> Option<Vec<u8>> {
-    if value.len() != expected * 2 {
+    if !value.is_ascii() || value.len() != expected * 2 {
         return None;
     }
     (0..expected)

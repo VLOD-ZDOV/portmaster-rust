@@ -558,10 +558,9 @@ impl Config {
     /// Loads and applies a configuration file.
     pub fn load_config(&self, path: impl AsRef<Path>) -> Result<LoadOutcome> {
         let path = path.as_ref().to_path_buf();
-        *self.config_file.write().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
-
         let data = std::fs::read(&path)?;
         let values = persistence::json_to_map(&data)?;
+        *self.config_file.write().unwrap_or_else(|error| error.into_inner()) = Some(path);
         let outcome = self.replace_config(&values);
 
         let mut loaded_errors = self.loaded_errors.lock().unwrap_or_else(|error| error.into_inner());

@@ -47,6 +47,23 @@ fn extract_semver(text: &str) -> Option<Version> {
     None
 }
 
+fn is_valid_github_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if name.contains('/') {
+        return false;
+    }
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(name)
+}
+
 /// Checks the specified GitHub repository (`owner/repo`) for the latest release.
 pub fn check_github_repo_release(
     client: &dyn HttpClient,
@@ -56,6 +73,9 @@ pub fn check_github_repo_release(
     let repo = repo.trim().trim_matches('/');
     if repo.is_empty() {
         return GithubCheckResult::Error("empty GitHub repository specified".to_string());
+    }
+    if !is_valid_github_repo(repo) {
+        return GithubCheckResult::Error("invalid GitHub repository specified".to_string());
     }
 
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
@@ -94,11 +114,16 @@ pub fn check_github_repo_release(
         } else {
             latest_tag.to_string()
         };
+        let html_url = if release.html_url.starts_with("https://") {
+            release.html_url
+        } else {
+            String::new()
+        };
         GithubCheckResult::UpdateAvailable {
             current: current.to_string(),
             latest: display_tag,
             release_name: release.name.unwrap_or_else(|| latest_tag.to_string()),
-            html_url: release.html_url,
+            html_url,
         }
     } else {
         GithubCheckResult::UpToDate {

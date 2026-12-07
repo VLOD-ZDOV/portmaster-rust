@@ -53,7 +53,11 @@ pub fn prevent_bypassing(
     }
 
     // Block firefox canary domain to disable DoH.
-    if entity.domain.to_lowercase() == "use-application-dns.net." {
+    if entity
+        .domain
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("use-application-dns.net")
+    {
         return (
             EpResult::Denied,
             "blocked canary domain to prevent enabling of DNS-over-HTTPs".to_string(),

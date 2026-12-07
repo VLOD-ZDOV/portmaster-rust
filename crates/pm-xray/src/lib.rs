@@ -25,9 +25,11 @@ pub mod subscription;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use pm_config::{Config, ConfigOption, PossibleValue};
 use pm_database::Databases;
@@ -837,12 +839,24 @@ fn installed_binary_version(binary: &str, bin_dir: &Path) -> Option<String> {
         return None;
     };
     let validated = validate_xray_binary_path(&resolved, bin_dir).ok()?;
-    let mut child = Command::new(&validated)
-        .arg("version")
+    let mut cmd = Command::new(&validated);
+    cmd.arg("version")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    // Drain stdout concurrently so verbose binary output cannot fill the OS pipe buffer before exit.
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = Read::take(stdout, 64 * 1024).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
     let started = Instant::now();
     loop {
         match child.try_wait().ok()? {
@@ -850,15 +864,14 @@ fn installed_binary_version(binary: &str, bin_dir: &Path) -> Option<String> {
             None => {
                 if started.elapsed() > Duration::from_secs(3) {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
-    let mut stdout = child.stdout.take()?;
-    let mut text = String::new();
-    let _ = stdout.read_to_string(&mut text);
+    let text = reader_handle.join().ok()?;
     extract_version(&text)
 }
 
@@ -916,6 +929,8 @@ pub struct Xray {
     extra_node_ids: RwLock<Vec<String>>,
     /// Cached result of the last `check_updates` call (timestamp, value).
     update_cache: std::sync::Mutex<Option<(i64, Value)>>,
+    /// Serializes connect/disconnect transitions and config persistence.
+    connect_op_lock: Mutex<()>,
 }
 
 impl Xray {
@@ -1023,6 +1038,7 @@ impl Xray {
             bin_dir,
             extra_node_ids: RwLock::new(Vec::new()),
             update_cache: std::sync::Mutex::new(None),
+            connect_op_lock: Mutex::new(()),
         })
     }
 
@@ -1079,6 +1095,7 @@ impl Xray {
             bin_dir,
             extra_node_ids: RwLock::new(Vec::new()),
             update_cache: std::sync::Mutex::new(None),
+            connect_op_lock: Mutex::new(()),
         })
     }
 
@@ -1275,14 +1292,14 @@ impl Xray {
         if self.is_connected() {
             self.manager.stop();
         }
-        let mut last_err = None;
-        for attempt in 0..10 {
-            match std::fs::rename(tmp_path, final_path) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    last_err = Some(err);
-                    #[cfg(windows)]
-                    {
+        #[cfg(windows)]
+        let rename_err = {
+            let mut last_err = None;
+            for attempt in 0..10 {
+                match std::fs::rename(tmp_path, final_path) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        last_err = Some(err);
                         // Windows Defender or lingering child handles can briefly lock the target exe.
                         if attempt == 2 && final_path.exists() {
                             let backup_old = final_path.with_extension("exe.old");
@@ -1295,22 +1312,21 @@ impl Xray {
                             }
                         }
                         std::thread::sleep(std::time::Duration::from_millis(250));
-                        let _ = attempt;
-                        continue;
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        let _ = attempt;
-                        break;
                     }
                 }
             }
-        }
+            last_err
+        };
+        #[cfg(not(windows))]
+        let rename_err = match std::fs::rename(tmp_path, final_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => Some(err),
+        };
         let _ = std::fs::remove_file(tmp_path);
         Err(Error::Process(format!(
             "failed to install binary {}: {}",
             final_path.display(),
-            last_err.map(|e| e.to_string()).unwrap_or_default()
+            rename_err.map(|e| e.to_string()).unwrap_or_default()
         )))
     }
 
@@ -1390,28 +1406,43 @@ impl Xray {
                     Err(_) => continue,
                 };
                 if raw_name == inner_binary_name || raw_name.ends_with(&format!("/{inner_binary_name}")) {
-                    if file.size() > 128 * 1024 * 1024 {
+                    const MAX_BIN: u64 = 128 * 1024 * 1024;
+                    if file.size() > MAX_BIN {
                         return Err(Error::Process("Xray binary inside archive is too large".to_string()));
                     }
                     let mut buf = Vec::new();
-                    file.read_to_end(&mut buf)
+                    Read::take(&mut file, MAX_BIN + 1)
+                        .read_to_end(&mut buf)
                         .map_err(|e| Error::Process(format!("failed to extract binary: {e}")))?;
+                    if buf.len() as u64 > MAX_BIN {
+                        return Err(Error::Process("Xray binary inside archive is too large".to_string()));
+                    }
                     extracted = Some(buf);
                 } else if raw_name == "geoip.dat" || raw_name.ends_with("/geoip.dat") {
-                    if file.size() > 64 * 1024 * 1024 {
+                    const MAX_DAT: u64 = 64 * 1024 * 1024;
+                    if file.size() > MAX_DAT {
                         return Err(Error::Process("Xray geoip.dat is too large".to_string()));
                     }
                     let mut buf = Vec::new();
-                    file.read_to_end(&mut buf)
+                    Read::take(&mut file, MAX_DAT + 1)
+                        .read_to_end(&mut buf)
                         .map_err(|e| Error::Process(format!("failed to extract geoip.dat: {e}")))?;
+                    if buf.len() as u64 > MAX_DAT {
+                        return Err(Error::Process("Xray geoip.dat is too large".to_string()));
+                    }
                     geoip_bytes = Some(buf);
                 } else if raw_name == "geosite.dat" || raw_name.ends_with("/geosite.dat") {
-                    if file.size() > 64 * 1024 * 1024 {
+                    const MAX_DAT: u64 = 64 * 1024 * 1024;
+                    if file.size() > MAX_DAT {
                         return Err(Error::Process("Xray geosite.dat is too large".to_string()));
                     }
                     let mut buf = Vec::new();
-                    file.read_to_end(&mut buf)
+                    Read::take(&mut file, MAX_DAT + 1)
+                        .read_to_end(&mut buf)
                         .map_err(|e| Error::Process(format!("failed to extract geosite.dat: {e}")))?;
+                    if buf.len() as u64 > MAX_DAT {
+                        return Err(Error::Process("Xray geosite.dat is too large".to_string()));
+                    }
                     geosite_bytes = Some(buf);
                 }
             }
@@ -1444,7 +1475,11 @@ impl Xray {
         }
 
         let final_path = self.bin_dir.join(target_binary_name);
-        let tmp_path = self.bin_dir.join(format!("{target_binary_name}.tmp"));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.bin_dir.join(format!(
+            "{target_binary_name}.tmp.{}.{seq}",
+            std::process::id()
+        ));
         std::fs::write(&tmp_path, &binary_data)
             .map_err(|e| Error::Process(format!("failed to write binary {}: {e}", tmp_path.display())))?;
         #[cfg(unix)]
@@ -1573,7 +1608,8 @@ impl Xray {
 
         let write_atomic = |name: &str, bytes: &[u8]| -> Result<String> {
             let final_path = xray_dir.join(name);
-            let tmp_path = xray_dir.join(format!("{name}.tmp"));
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = xray_dir.join(format!("{name}.tmp.{}.{seq}", std::process::id()));
             std::fs::write(&tmp_path, bytes)
                 .map_err(|e| Error::Process(format!("failed to write {}: {e}", tmp_path.display())))?;
             #[cfg(unix)]
@@ -2145,7 +2181,14 @@ impl Xray {
     pub fn routing_rules(&self) -> Vec<String> {
         let mut rules = self.config.get_as_string_array("xray/rules", &[])();
         // Always ensure private LAN subnets and local addresses are bypassed directly.
-        if !rules.iter().any(|r| r.contains("LAN") || r.contains("geoip:private") || r.contains("192.168.")) {
+        let has_lan_bypass = rules.iter().any(|r| {
+            let trimmed = r.trim();
+            trimmed.starts_with('-')
+                && (trimmed.contains("LAN")
+                    || trimmed.contains("geoip:private")
+                    || trimmed.contains("192.168."))
+        });
+        if !has_lan_bypass {
             rules.insert(0, "- LAN".to_string());
             rules.insert(1, "- Localhost".to_string());
         }
@@ -2708,6 +2751,10 @@ impl Xray {
         inbound_port_override: Option<u16>,
         reset_on_error: bool,
     ) -> Result<XrayStatus> {
+        let _connect_guard = self
+            .connect_op_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if !self.is_enabled() {
             if reset_on_error {
                 self.reset_vpn_config();
@@ -2805,6 +2852,10 @@ impl Xray {
 
     /// Disconnects Xray and resets proxy/spn config while preserving last_node_id in database.
     pub fn disconnect(&self) -> XrayStatus {
+        let _connect_guard = self
+            .connect_op_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _ = self.manager.disconnect();
         self.store.clear_active();
         self.reset_vpn_config();

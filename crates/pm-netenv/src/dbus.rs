@@ -12,10 +12,13 @@
 //! fails, the callers fall back to `/etc/resolv.conf`, just like Go logs the
 //! D-Bus error and continues with the file-based nameservers.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::environment::Nameserver;
 use crate::OnlineStatus;
+
+const BUSCTL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// NetworkManager bus name.
 pub const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
@@ -71,7 +74,7 @@ impl DbusClient for SystemDbus {
         interface: &str,
         property: &str,
     ) -> Result<DbusValue, String> {
-        let output = Command::new("busctl")
+        let mut child = Command::new("busctl")
             .args([
                 "--system",
                 "--no-pager",
@@ -81,8 +84,36 @@ impl DbusClient for SystemDbus {
                 interface,
                 property,
             ])
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|error| format!("failed to run busctl: {error}"))?;
+
+        let deadline = Instant::now() + BUSCTL_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "busctl get-property {interface}.{property} timed out"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("failed while waiting for busctl: {error}"));
+                }
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|error| format!("failed to read busctl output: {error}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(format!(
@@ -93,6 +124,48 @@ impl DbusClient for SystemDbus {
     }
 }
 
+fn tokenize_busctl(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => current.push(ch),
+            }
+            has_token = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            has_token = true;
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// Parses one line of `busctl get-property` output.
 ///
 /// Known scalar and array signatures are decoded; anything else is kept as
@@ -100,20 +173,20 @@ impl DbusClient for SystemDbus {
 /// connectivity-state parser.
 pub fn parse_busctl_value(output: &str) -> DbusValue {
     let line = output.trim().lines().next().unwrap_or_default().trim();
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    let Some(signature) = parts.first().copied() else {
+    let parts = tokenize_busctl(line);
+    let Some(signature) = parts.first().cloned() else {
         return DbusValue::Other(String::new());
     };
 
     // Scalars are printed as `uint32 4` or `os "/path"` - the second token is
     // the value, not an array count.
-    if parts.len() == 2 && matches!(signature, "u" | "uint32") {
+    if parts.len() == 2 && matches!(signature.as_str(), "u" | "uint32") {
         return parts[1]
             .parse::<u32>()
             .map_or(DbusValue::Other(line.to_string()), DbusValue::U32);
     }
-    if parts.len() == 2 && matches!(signature, "o" | "os") {
-        return DbusValue::ObjectPath(unquote(parts[1]));
+    if parts.len() == 2 && matches!(signature.as_str(), "o" | "os") {
+        return DbusValue::ObjectPath(parts[1].clone());
     }
 
     let mut tokens = parts.into_iter();
@@ -122,22 +195,26 @@ pub fn parse_busctl_value(output: &str) -> DbusValue {
         return DbusValue::Other(line.to_string());
     };
 
-    match signature {
+    match signature.as_str() {
         "u" | "uint32" if count == 1 => tokens
             .next()
             .and_then(|value| value.parse::<u32>().ok())
             .map_or(DbusValue::Other(line.to_string()), DbusValue::U32),
         "o" | "os" if count == 1 => tokens
             .next()
-            .map(|value| DbusValue::ObjectPath(unquote(value)))
+            .map(DbusValue::ObjectPath)
             .unwrap_or_else(|| DbusValue::Other(line.to_string())),
-        "as" => DbusValue::StringArray(tokens.take(count).map(unquote).collect()),
-        "au" => DbusValue::U32Array(
-            tokens
+        "as" => DbusValue::StringArray(tokens.take(count).collect()),
+        "au" => {
+            let parsed: Option<Vec<u32>> = tokens
                 .take(count)
-                .filter_map(|value| value.parse::<u32>().ok())
-                .collect(),
-        ),
+                .map(|value| value.parse::<u32>().ok())
+                .collect();
+            match parsed {
+                Some(values) if values.len() == count => DbusValue::U32Array(values),
+                _ => DbusValue::Other(line.to_string()),
+            }
+        }
         "aay" => {
             let mut arrays = Vec::new();
             for _ in 0..count {

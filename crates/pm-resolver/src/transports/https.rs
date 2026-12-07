@@ -108,13 +108,14 @@ impl HttpsResolver {
                 .map_err(|e| ResolveError::Http(e.to_string()))?
         } else {
             let b64_dns = BASE64_URL_SAFE_NO_PAD.encode(&wire_bytes);
-            let url = format!(
-                "{}{}{}dns={}",
-                base,
-                path,
-                if path.contains('?') { "&" } else { "?" },
-                b64_dns
-            );
+            let sep = if path.ends_with('?') || path.ends_with('&') {
+                ""
+            } else if path.contains('?') {
+                "&"
+            } else {
+                "?"
+            };
+            let url = format!("{base}{path}{sep}dns={b64_dns}");
             client
                 .get(&url)
                 .header(reqwest::header::ACCEPT, MIME_DNS_MESSAGE)

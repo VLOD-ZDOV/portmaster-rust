@@ -14,6 +14,7 @@ pub mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -178,6 +179,8 @@ pub struct Zapret {
     pub bin_dir: PathBuf,
     app_overrides: RwLock<Vec<AppZapretOverride>>,
     app_slots: RwLock<HashMap<String, Option<u8>>>,
+    global_slot_active: AtomicBool,
+    runtime_ready: AtomicBool,
     update_cache: Mutex<Option<(i64, Value)>>,
 }
 
@@ -198,6 +201,8 @@ impl Zapret {
             bin_dir,
             app_overrides: RwLock::new(Vec::new()),
             app_slots: RwLock::new(HashMap::new()),
+            global_slot_active: AtomicBool::new(false),
+            runtime_ready: AtomicBool::new(false),
             update_cache: Mutex::new(None),
         })
     }
@@ -278,8 +283,37 @@ impl Zapret {
             .unwrap_or_else(|| builtin_zapret2_profiles().remove(0))
     }
 
-    /// Computes slot assignments (`0..15`) from the global profile + per-app overrides.
-    fn compute_slot_plan(&self, flavor: ZapretFlavor) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>) {
+    fn override_enables_zapret(ov: &AppZapretOverride) -> bool {
+        let mode = ov.mode.trim().to_ascii_lowercase();
+        if mode == "disabled" {
+            return false;
+        }
+        mode == "enabled" || !ov.profile_id.trim().is_empty() || !ov.custom_args.trim().is_empty()
+    }
+
+    pub fn has_enabled_app_overrides(&self) -> bool {
+        self.app_overrides
+            .read()
+            .map(|list| list.iter().any(Self::override_enables_zapret))
+            .unwrap_or(false)
+    }
+
+    /// Returns whether Zapret should currently be active: either globally enabled
+    /// or (on Linux) requested by at least one per-app override.
+    pub fn should_run(&self) -> bool {
+        if cfg!(target_os = "linux") {
+            self.is_enabled() || self.has_enabled_app_overrides()
+        } else {
+            self.is_enabled()
+        }
+    }
+
+    /// Computes slot assignments (`0..15`) from the global profile (when enabled) + per-app overrides.
+    fn compute_slot_plan_for(
+        &self,
+        flavor: ZapretFlavor,
+        include_global: bool,
+    ) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>) {
         let profiles = self.list_profiles();
         let global_prof = self.resolve_active_profile(flavor);
         let overrides = self
@@ -288,13 +322,16 @@ impl Zapret {
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        let mut specs: Vec<SlotSpec> = vec![SlotSpec {
-            slot: 0,
-            profile: global_prof.clone(),
-            apps_count: 0,
-        }];
+        let mut specs: Vec<SlotSpec> = Vec::new();
         let mut key_to_slot: HashMap<(String, String), u8> = HashMap::new();
-        key_to_slot.insert((global_prof.id.clone(), String::new()), 0);
+        if include_global {
+            specs.push(SlotSpec {
+                slot: 0,
+                profile: global_prof.clone(),
+                apps_count: 0,
+            });
+            key_to_slot.insert((global_prof.id.clone(), String::new()), 0);
+        }
 
         let mut app_map: HashMap<String, Option<u8>> = HashMap::new();
 
@@ -304,9 +341,14 @@ impl Zapret {
                 app_map.insert(ov.app_id, None);
                 continue;
             }
+            if !include_global && !Self::override_enables_zapret(&ov) {
+                app_map.insert(ov.app_id, None);
+                continue;
+            }
+
             let pid_str = ov.profile_id.trim();
             let custom_str = ov.custom_args.trim();
-            if pid_str.is_empty() && custom_str.is_empty() {
+            if include_global && pid_str.is_empty() && custom_str.is_empty() {
                 app_map.insert(ov.app_id, Some(0));
                 specs[0].apps_count += 1;
                 continue;
@@ -350,13 +392,20 @@ impl Zapret {
                     apps_count: 1,
                 });
                 app_map.insert(ov.app_id, Some(slot));
-            } else {
+            } else if !specs.is_empty() {
                 app_map.insert(ov.app_id, Some(0));
                 specs[0].apps_count += 1;
+            } else {
+                app_map.insert(ov.app_id, None);
             }
         }
 
         (specs, app_map)
+    }
+
+    #[cfg(test)]
+    fn compute_slot_plan(&self, flavor: ZapretFlavor) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>) {
+        self.compute_slot_plan_for(flavor, true)
     }
 
     /// Returns the Linux Zapret NFQUEUE slot for `app_id`, or `None` when disabled for this app.
@@ -367,11 +416,11 @@ impl Zapret {
         let guard = self.app_slots.read().ok()?;
         match guard.get(app_id) {
             Some(opt) => *opt,
-            None => Some(0),
+            None => self.global_slot_active.load(Ordering::Acquire).then_some(0),
         }
     }
 
-    /// Updates per-app overrides and restarts Zapret if currently running and slots changed.
+    /// Updates per-app overrides and reconciles Zapret if active or per-app overrides demand it.
     pub fn sync_app_overrides(&self, overrides: Vec<AppZapretOverride>) {
         let changed = {
             let mut guard = self.app_overrides.write().unwrap_or_else(|e| e.into_inner());
@@ -382,22 +431,30 @@ impl Zapret {
                 true
             }
         };
-        if changed && self.manager.is_running() {
-            let _ = self.restart();
+        if changed && self.runtime_ready.load(Ordering::Acquire) {
+            if self.should_run() {
+                let _ = self.restart();
+            } else if self.manager.is_running() {
+                self.manager.stop();
+                self.global_slot_active.store(false, Ordering::Release);
+            }
         }
     }
 
     pub fn start_if_enabled(&self) {
-        if self.is_enabled() && self.auto_start_enabled() {
-            if let Err(err) = self.start() {
+        self.runtime_ready.store(true, Ordering::Release);
+        if self.should_run() && self.auto_start_enabled() {
+            if let Err(err) = self.restart() {
                 tracing::warn!(%err, "zapret: auto-start skipped");
             }
         }
     }
 
     pub fn start(&self) -> Result<()> {
+        self.runtime_ready.store(true, Ordering::Release);
         let flavor = self.flavor();
-        let (specs, app_map) = self.compute_slot_plan(flavor);
+        let (specs, app_map) = self.compute_slot_plan_for(flavor, true);
+        self.global_slot_active.store(true, Ordering::Release);
         if let Ok(mut guard) = self.app_slots.write() {
             *guard = app_map;
         }
@@ -416,6 +473,7 @@ impl Zapret {
     }
 
     pub fn stop(&self) {
+        self.global_slot_active.store(false, Ordering::Release);
         self.manager.stop();
         let _ = self
             .config
@@ -424,14 +482,23 @@ impl Zapret {
 
     /// Stops Zapret processes and iptables rules during core shutdown without altering `zapret/enable`.
     pub fn shutdown(&self) {
+        self.global_slot_active.store(false, Ordering::Release);
         self.manager.stop();
     }
 
     pub fn restart(&self) -> Result<()> {
+        self.runtime_ready.store(true, Ordering::Release);
         let flavor = self.flavor();
-        let (specs, app_map) = self.compute_slot_plan(flavor);
+        let include_global = self.is_enabled();
+        let (specs, app_map) = self.compute_slot_plan_for(flavor, include_global);
+        self.global_slot_active
+            .store(include_global && !specs.is_empty(), Ordering::Release);
         if let Ok(mut guard) = self.app_slots.write() {
             *guard = app_map;
+        }
+        if specs.is_empty() {
+            self.manager.stop();
+            return Ok(());
         }
         let custom_hosts = self
             .config
@@ -497,9 +564,18 @@ impl Zapret {
         if was_running {
             self.manager.stop();
         }
-        let tag = match flavor {
-            ZapretFlavor::Zapret2 => download_zapret2(&self.bin_dir, &self.data_dir)?,
-            ZapretFlavor::Flowseal => download_flowseal(&self.bin_dir, &self.data_dir)?,
+        let download_res = match flavor {
+            ZapretFlavor::Zapret2 => download_zapret2(&self.bin_dir, &self.data_dir),
+            ZapretFlavor::Flowseal => download_flowseal(&self.bin_dir, &self.data_dir),
+        };
+        let tag = match download_res {
+            Ok(tag) => tag,
+            Err(err) => {
+                if was_running {
+                    let _ = self.start();
+                }
+                return Err(err);
+            }
         };
         if let Ok(mut cache) = self.update_cache.lock() {
             *cache = None;
@@ -637,10 +713,63 @@ mod tests {
         assert_eq!(map.get("local/discord"), Some(&Some(1)));
         assert_eq!(map.get("local/bank"), Some(&None));
 
+        let (app_only_specs, app_only_map) = z.compute_slot_plan_for(ZapretFlavor::Zapret2, false);
+        assert_eq!(app_only_specs.len(), 1);
+        assert_eq!(app_only_specs[0].slot, 0);
+        assert_eq!(app_only_specs[0].profile.id, "zapret2-discord-only");
+        assert_eq!(app_only_map.get("local/discord"), Some(&Some(0)));
+        assert_eq!(app_only_map.get("local/bank"), Some(&None));
+        assert_eq!(app_only_map.get("local/unlisted"), None);
+        assert!(z.has_enabled_app_overrides());
+        assert_eq!(z.should_run(), cfg!(target_os = "linux"));
+
         let api = pm_api::Api::new("127.0.0.1:0");
         z.register_api(&api).unwrap();
         assert!(api.endpoint("zapret/status").is_some());
         assert!(api.endpoint("zapret/autotune/start").is_some());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn profile_item_endpoint_accepts_both_put_and_delete() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-profile-api-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        let api = pm_api::Api::new("127.0.0.1:0");
+        api.set_dev_mode(true);
+        z.register_api(&api).unwrap();
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": "custom-test",
+            "name": "Custom Test",
+            "flavor": "zapret2",
+            "args": ["--dpi-desync=fake"],
+        }))
+        .unwrap();
+        let put_req = pm_api::Request::new("PUT", "/api/v1/zapret/profiles/custom-test")
+            .with_host("127.0.0.1:817")
+            .with_body(body);
+        let put_resp = api.handle(put_req);
+        assert_eq!(put_resp.status, 200, "{}", put_resp.body_string());
+
+        let del_req = pm_api::Request::new("DELETE", "/api/v1/zapret/profiles/custom-test")
+            .with_host("127.0.0.1:817");
+        let del_resp = api.handle(del_req);
+        assert_eq!(del_resp.status, 200, "{}", del_resp.body_string());
 
         let _ = std::fs::remove_dir_all(&temp);
     }

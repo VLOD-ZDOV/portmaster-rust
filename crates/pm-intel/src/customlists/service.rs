@@ -114,6 +114,12 @@ impl CustomListService {
             .unwrap_or_else(|error| error.into_inner());
 
         if file_path.is_empty() {
+            self.lists.reset();
+            let mut last = self
+                .last_parse
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *last = LastParse::default();
             return Ok(UpdateOutcome::NotConfigured);
         }
 

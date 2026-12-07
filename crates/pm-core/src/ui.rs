@@ -50,13 +50,14 @@ pub struct PilotDir(pub PathBuf);
 /// (preferring `<bin-dir>/rust-ui`, then system `/usr/lib/portmaster/rust-ui`
 /// on Unix, and legacy `<bin-dir>/pilot-web` only when `rust-ui` is absent).
 pub fn find_rust_ui_dir(_data_dir: &Path, bin_dir: &Path) -> PathBuf {
-    #[cfg_attr(windows, allow(unused_mut))]
-    let mut rust_candidates = vec![bin_dir.join(RUST_UI_ASSET_DIR)];
+    #[cfg(windows)]
+    let rust_candidates = [bin_dir.join(RUST_UI_ASSET_DIR)];
     #[cfg(not(windows))]
-    {
-        rust_candidates.push(PathBuf::from("/usr/lib/portmaster").join(RUST_UI_ASSET_DIR));
-        rust_candidates.push(PathBuf::from("/opt/safing/portmaster").join(RUST_UI_ASSET_DIR));
-    }
+    let rust_candidates = [
+        bin_dir.join(RUST_UI_ASSET_DIR),
+        PathBuf::from("/usr/lib/portmaster").join(RUST_UI_ASSET_DIR),
+        PathBuf::from("/opt/safing/portmaster").join(RUST_UI_ASSET_DIR),
+    ];
     if let Some(found) = rust_candidates
         .iter()
         .find(|p| p.is_dir() && p.join("index.html").is_file())
@@ -64,13 +65,14 @@ pub fn find_rust_ui_dir(_data_dir: &Path, bin_dir: &Path) -> PathBuf {
         return found.clone();
     }
 
-    #[cfg_attr(windows, allow(unused_mut))]
-    let mut pilot_candidates = vec![bin_dir.join(PILOT_ASSET_DIR)];
+    #[cfg(windows)]
+    let pilot_candidates = [bin_dir.join(PILOT_ASSET_DIR)];
     #[cfg(not(windows))]
-    {
-        pilot_candidates.push(PathBuf::from("/usr/lib/portmaster").join(PILOT_ASSET_DIR));
-        pilot_candidates.push(PathBuf::from("/opt/safing/portmaster").join(PILOT_ASSET_DIR));
-    }
+    let pilot_candidates = [
+        bin_dir.join(PILOT_ASSET_DIR),
+        PathBuf::from("/usr/lib/portmaster").join(PILOT_ASSET_DIR),
+        PathBuf::from("/opt/safing/portmaster").join(PILOT_ASSET_DIR),
+    ];
     if let Some(found) = pilot_candidates
         .iter()
         .find(|p| p.is_dir() && p.join("index.html").is_file())
@@ -403,6 +405,9 @@ impl ApiPortController {
                 return Ok(());
             }
 
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.should_listen() {
                 if let Some(l) = initial_listener.take() {
                     drop(l);
@@ -410,7 +415,7 @@ impl ApiPortController {
                 self.listening.store(false, Ordering::Release);
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(()),
-                    _ = self.notify.notified() => {}
+                    _ = notified => {}
                 }
                 continue;
             }
@@ -450,6 +455,9 @@ impl ApiPortController {
                         watcher_trigger.cancel();
                         break;
                     }
+                    let notified = watcher_ctrl.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if !watcher_ctrl.should_listen() {
                         // Allow the HTTP response that disabled the port over TCP to flush.
                         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -463,7 +471,7 @@ impl ApiPortController {
                             watcher_trigger.cancel();
                             break;
                         }
-                        _ = watcher_ctrl.notify.notified() => {}
+                        _ = notified => {}
                     }
                 }
             });
@@ -657,10 +665,20 @@ async fn handle_axum(
     State(api): State<Arc<Api>>,
     request: axum::extract::Request,
 ) -> AxumResponse {
+    const MAX_BODY_BYTES: usize = 20_000_000;
     let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, 20_000_000)
-        .await
-        .unwrap_or_default();
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("length limit exceeded") {
+                http::StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                http::StatusCode::BAD_REQUEST
+            };
+            return (status, msg).into_response();
+        }
+    };
 
     let mut api_request = pm_api::Request::new(parts.method.as_str(), parts.uri.path());
     api_request.query_string = parts.uri.query().unwrap_or("").to_string();

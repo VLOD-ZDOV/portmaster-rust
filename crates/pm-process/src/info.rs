@@ -8,9 +8,11 @@ use std::time::SystemTime;
 
 use pm_netstate::ProcFs;
 
+#[cfg(not(windows))]
 use crate::UNDEFINED_PROCESS_ID;
 
 /// Clock ticks per second used by the kernel; matches Go `gopsutil.ClockTicks`.
+#[cfg_attr(windows, allow(dead_code))]
 const CLOCK_TICKS: i64 = 100;
 
 /// Errors of the proc reader.
@@ -47,12 +49,18 @@ pub struct ProcInfo {
     pub environ: BTreeMap<String, String>,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+type UserCache = (Option<SystemTime>, HashMap<i32, String>);
+
 /// Reads process details from a proc root.
 pub struct ProcReader {
     procfs: ProcFs,
+    #[cfg_attr(windows, allow(dead_code))]
     passwd: PathBuf,
+    #[cfg_attr(windows, allow(dead_code))]
     boot_time: Mutex<Option<i64>>,
-    passwd_cache: Mutex<Option<(Option<SystemTime>, HashMap<i32, String>)>>,
+    #[cfg_attr(windows, allow(dead_code))]
+    passwd_cache: Mutex<Option<UserCache>>,
 }
 
 impl ProcReader {
@@ -80,90 +88,104 @@ impl ProcReader {
     pub fn read_created_at(&self, pid: i32) -> Result<i64> {
         #[cfg(windows)]
         {
-            if pid >= 0 {
-                if let Some(created_at) = pm_winplatform::get_process_created_at(pid as u32) {
-                    return Ok(created_at);
+            if pid < 0 {
+                return Err(Error::NoSuchProcess(pid));
+            }
+            match pm_winplatform::get_process_created_at_result(pid as u32) {
+                Ok(created_at) => Ok(created_at),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Err(Error::NoSuchProcess(pid))
                 }
+                Err(error) => Err(Error::Io(error)),
             }
         }
-        let dir = self.procfs.root().join(pid.to_string());
-        let stat = fs::read_to_string(dir.join("stat")).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Error::NoSuchProcess(pid)
-            } else {
-                Error::Io(error)
-            }
-        })?;
-        let stat = parse_stat(&stat)?;
-        Ok((stat.start_ticks / CLOCK_TICKS + self.boot_time()) * 1000)
+        #[cfg(not(windows))]
+        {
+            let dir = self.procfs.root().join(pid.to_string());
+            let stat = fs::read_to_string(dir.join("stat")).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Error::NoSuchProcess(pid)
+                } else {
+                    Error::Io(error)
+                }
+            })?;
+            let stat = parse_stat(&stat)?;
+            Ok((stat.start_ticks / CLOCK_TICKS + self.boot_time()) * 1000)
+        }
     }
 
     /// Reads the details of a process.
     pub fn read(&self, pid: i32) -> Result<ProcInfo> {
         #[cfg(windows)]
         {
-            if pid >= 0 {
-                if let Some(win) = pm_winplatform::get_process_info(pid as u32) {
-                    return Ok(ProcInfo {
-                        pid,
-                        ppid: win.ppid as i32,
-                        pgrp: 0,
-                        created_at: win.created_at,
-                        uid: 0,
-                        username: "User".to_string(),
-                        name: win.name,
-                        exe: win.exe,
-                        cwd: String::new(),
-                        cmdline: String::new(),
-                        environ: BTreeMap::new(),
-                    });
-                }
+            if pid < 0 {
+                return Err(Error::NoSuchProcess(pid));
+            }
+            if let Some(win) = pm_winplatform::get_process_info(pid as u32) {
+                Ok(ProcInfo {
+                    pid,
+                    ppid: win.ppid as i32,
+                    pgrp: 0,
+                    created_at: win.created_at,
+                    uid: 0,
+                    username: "User".to_string(),
+                    name: win.name,
+                    exe: win.exe,
+                    cwd: String::new(),
+                    cmdline: String::new(),
+                    environ: BTreeMap::new(),
+                })
+            } else {
+                Err(Error::NoSuchProcess(pid))
             }
         }
+        #[cfg(not(windows))]
+        {
+            let dir = self.procfs.root().join(pid.to_string());
 
-        let dir = self.procfs.root().join(pid.to_string());
+            let stat = fs::read_to_string(dir.join("stat")).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Error::NoSuchProcess(pid)
+                } else {
+                    Error::Io(error)
+                }
+            })?;
+            let stat = parse_stat(&stat)?;
 
-        let stat = fs::read_to_string(dir.join("stat")).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Error::NoSuchProcess(pid)
-            } else {
-                Error::Io(error)
-            }
-        })?;
-        let stat = parse_stat(&stat)?;
+            let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
+            let uid = parse_uid(&status).unwrap_or(UNDEFINED_PROCESS_ID);
 
-        let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
-        let uid = parse_uid(&status).unwrap_or(UNDEFINED_PROCESS_ID);
+            let exe = fs::read_link(dir.join("exe"))
+                .map_err(Error::Io)?
+                .to_string_lossy()
+                .to_string();
+            let exe = exe.trim_end_matches(" (deleted)").to_string();
 
-        let exe = fs::read_link(dir.join("exe"))
-            .map_err(Error::Io)?
-            .to_string_lossy()
-            .to_string();
-        let exe = exe.trim_end_matches(" (deleted)").to_string();
+            let cwd = fs::read_link(dir.join("cwd"))
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default();
 
-        let cwd = fs::read_link(dir.join("cwd"))
-            .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_default();
+            let cmdline = read_list(&dir.join("cmdline"));
+            let environ = read_environ(&dir.join("environ"));
 
-        let cmdline = read_list(&dir.join("cmdline"));
-        let environ = read_environ(&dir.join("environ"));
-
-        Ok(ProcInfo {
-            pid,
-            ppid: stat.ppid,
-            pgrp: stat.pgrp,
-            created_at: (stat.start_ticks / CLOCK_TICKS + self.boot_time()) * 1000,
-            uid,
-            username: self.username(uid),
-            name: stat.name,
-            exe,
-            cwd,
-            cmdline,
-            environ,
-        })
+            Ok(ProcInfo {
+                pid,
+                ppid: stat.ppid,
+                pgrp: stat.pgrp,
+                created_at: (stat.start_ticks / CLOCK_TICKS + self.boot_time()) * 1000,
+                uid,
+                username: self.username(uid),
+                name: stat.name,
+                exe,
+                cwd,
+                cmdline,
+                environ,
+            })
+        }
     }
 
     /// Returns the boot time of the system in seconds.
+    #[cfg_attr(windows, allow(dead_code))]
     fn boot_time(&self) -> i64 {
         let mut cached = self.boot_time.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(boot_time) = *cached {
@@ -182,6 +204,7 @@ impl ProcReader {
     }
 
     /// Resolves a UID to a username, like Go `user.LookupId`, caching `/etc/passwd` by mtime.
+    #[cfg_attr(windows, allow(dead_code))]
     fn username(&self, uid: i32) -> String {
         let mtime = fs::metadata(&self.passwd)
             .ok()
@@ -214,6 +237,7 @@ impl ProcReader {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 struct Stat {
     name: String,
     ppid: i32,
@@ -222,6 +246,7 @@ struct Stat {
 }
 
 /// Parses `/proc/<pid>/stat`, handling names with spaces and parentheses.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_stat(stat: &str) -> Result<Stat> {
     let Some(name_start) = stat.find('(') else {
         return Err(Error::Parse("stat: missing process name".to_string()));
@@ -252,6 +277,7 @@ fn parse_stat(stat: &str) -> Result<Stat> {
 }
 
 /// Parses the first value of the `Uid:` line of `/proc/<pid>/status`.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_uid(status: &str) -> Option<i32> {
     status
         .lines()
@@ -261,6 +287,7 @@ fn parse_uid(status: &str) -> Option<i32> {
 }
 
 /// Reads a NUL-separated list and joins it with spaces like gopsutil.
+#[cfg_attr(windows, allow(dead_code))]
 fn read_list(path: &std::path::Path) -> String {
     let Ok(data) = fs::read(path) else {
         return String::new();
@@ -273,6 +300,7 @@ fn read_list(path: &std::path::Path) -> String {
 }
 
 /// Reads a NUL-separated environment into a map.
+#[cfg_attr(windows, allow(dead_code))]
 fn read_environ(path: &std::path::Path) -> BTreeMap<String, String> {
     let Ok(data) = fs::read(path) else {
         return BTreeMap::new();

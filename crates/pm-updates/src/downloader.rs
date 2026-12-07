@@ -222,9 +222,18 @@ impl Downloader {
                 let entry = entry.map_err(|error| {
                     Error::Process(format!("searching for existing files: {error}"))
                 })?;
+                let file_type = entry.file_type().map_err(|error| {
+                    Error::Process(format!("searching for existing files: {error}"))
+                })?;
+                if file_type.is_symlink() {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_dir() {
+                if file_type.is_dir() {
                     stack.push(path);
+                    continue;
+                }
+                if !file_type.is_file() {
                     continue;
                 }
                 let data = std::fs::read(&path).map_err(|error| {

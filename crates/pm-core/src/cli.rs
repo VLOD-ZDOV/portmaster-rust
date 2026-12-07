@@ -102,6 +102,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 .ok_or_else(|| format!("flag needs an argument: {name}"))
         };
 
+        let parse_bool = |name: &str| -> Result<bool, String> {
+            match inline_value.as_deref() {
+                None => Ok(true),
+                Some("true" | "1") => Ok(true),
+                Some("false" | "0") => Ok(false),
+                Some(other) => Err(format!("invalid boolean value {other:?} for flag {name}")),
+            }
+        };
+
         match name.as_str() {
             "--bin-dir" => options.bin_dir = PathBuf::from(value(&name)?),
             "--data-dir" => options.data_dir = PathBuf::from(value(&name)?),
@@ -109,8 +118,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--log" => options.log_level = value(&name)?,
             "--api-address" => options.api_address = value(&name)?,
             "--nameserver-address" => options.nameserver_address = value(&name)?,
-            "--log-stdout" => options.log_to_stdout = true,
-            "--devmode" => options.dev_mode = true,
+            "--log-stdout" => options.log_to_stdout = parse_bool(&name)?,
+            "--devmode" => options.dev_mode = parse_bool(&name)?,
             "--write-packet-metrics" => {
                 options.packet_metrics_file = Some(PathBuf::from(value(&name)?))
             }
@@ -120,9 +129,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--metrics-instance" => options.metrics_instance = value(&name)?,
             "--metrics-comment" => options.metrics_comment = value(&name)?,
             "--push-metrics" => options.push_metrics = value(&name)?,
-            "--version" => options.print_version = true,
-            "--help" | "-h" => options.help = true,
-            "--recover-iptables" | "recover-iptables" => options.recover_iptables = true,
+            "--version" => options.print_version = parse_bool(&name)?,
+            "--help" | "-h" => options.help = parse_bool(&name)?,
+            "--recover-iptables" | "recover-iptables" => {
+                options.recover_iptables = parse_bool(&name)?
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }

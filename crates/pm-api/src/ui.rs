@@ -117,21 +117,28 @@ impl Archive {
         let mut zip = zip::ZipArchive::new(file)
             .map_err(|error| format!("failed to read module {module}: {error}"))?;
 
+        const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
         let mut files = HashMap::new();
         for index in 0..zip.len() {
-            let mut entry = zip
+            let entry = zip
                 .by_index(index)
                 .map_err(|error| format!("failed to read module {module}: {error}"))?;
             if entry.is_dir() {
                 continue;
+            }
+            if entry.size() > MAX_ASSET_BYTES {
+                return Err(format!("module {module} asset exceeds size limit"));
             }
             let Some(name) = entry.enclosed_name() else {
                 continue;
             };
             let name = name.to_string_lossy().trim_start_matches('/').to_string();
             let mut data = Vec::with_capacity(entry.size() as usize);
-            std::io::Read::read_to_end(&mut entry, &mut data)
+            std::io::Read::read_to_end(&mut std::io::Read::take(entry, MAX_ASSET_BYTES + 1), &mut data)
                 .map_err(|error| format!("failed to read module {module}: {error}"))?;
+            if data.len() as u64 > MAX_ASSET_BYTES {
+                return Err(format!("module {module} asset exceeds size limit"));
+            }
             files.insert(name, data);
         }
 

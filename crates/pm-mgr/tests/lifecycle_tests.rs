@@ -363,3 +363,26 @@ async fn test_group_invalid_state_and_double_calls() {
     assert!(group_fail.stop().await.is_err());
     assert!(group_fail.is_stopped().is_err());
 }
+
+#[tokio::test]
+async fn reset_generation_isolation_and_wait_for_workers_wakeup() {
+    let mgr = Arc::new(Manager::new("gen-isolation"));
+
+    let _old = mgr.delay("old_gen_worker", Duration::from_millis(200), || async {});
+    assert_eq!(mgr.worker_count(), 1);
+
+    mgr.reset();
+    assert_eq!(mgr.worker_count(), 0);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let new_handle = mgr.delay("new_gen_worker", Duration::from_millis(20), move || async move {
+        done_clone.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(mgr.worker_count(), 1);
+
+    mgr.wait_for_workers(Some(Duration::from_secs(2))).await;
+    assert_eq!(mgr.worker_count(), 0);
+    assert!(done.load(Ordering::SeqCst));
+    let _ = new_handle.await;
+}

@@ -82,7 +82,7 @@ impl NotificationHandle {
     pub fn to_record(&self) -> Result<Record> {
         let notification = self.snapshot();
         let meta = self.meta();
-        let data = if meta.is_deleted() || notification.message.is_empty() {
+        let data = if meta.is_deleted() {
             Vec::new()
         } else {
             pm_dsd::gojson::to_vec(&notification)?
@@ -231,10 +231,15 @@ impl Notifications {
         // instead of waiting for the full decision timeout.
         let _ = handle.expired.send(true);
         let _ = handle.response.send(None);
-        self.notifications
+        let event_id = handle.snapshot().event_id;
+        let mut map = self
+            .notifications
             .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&handle.snapshot().event_id);
+            .unwrap_or_else(|error| error.into_inner());
+        if map.get(&event_id).is_some_and(|existing| Arc::ptr_eq(existing, handle)) {
+            map.remove(&event_id);
+        }
+        drop(map);
 
         if push_update {
             self.push_update(handle);
@@ -320,10 +325,13 @@ impl Notifications {
     }
 
     /// Applies an update from the database, like Go `applyUpdate`.
-    pub fn apply_update(&self, incoming: Notification, key: &str) -> Result<Notification> {
+    pub fn apply_update(&self, mut incoming: Notification, key: &str) -> Result<Notification> {
         let Some(event_id) = key.strip_prefix(NOTIFICATIONS_DB_PATH) else {
             return Err(Error::InvalidPath);
         };
+        if incoming.event_id.is_empty() {
+            incoming.event_id = event_id.to_string();
+        }
 
         let Some(existing) = self.get(event_id) else {
             // A completely new notification. Go saves the incoming object in
@@ -355,7 +363,15 @@ impl Notifications {
         }
 
         // A selected action is executed when the notification is still active.
-        if !incoming.selected_action_id.is_empty() && existing.snapshot().state == STATE_ACTIVE {
+        let snap = existing.snapshot();
+        if !incoming.selected_action_id.is_empty()
+            && snap.state == STATE_ACTIVE
+            && (snap.available_actions.is_empty()
+                || snap
+                    .available_actions
+                    .iter()
+                    .any(|a| a.id == incoming.selected_action_id))
+        {
             self.select_action(event_id, &incoming.selected_action_id);
         }
 
@@ -422,10 +438,15 @@ impl Notifications {
             meta.created = meta.modified;
         }
 
-        self.notifications
+        let previous = self
+            .notifications
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .insert(event_id, Arc::clone(&handle));
+        if let Some(old_handle) = previous {
+            let _ = old_handle.expired.send(true);
+            let _ = old_handle.response.send(None);
+        }
 
         if push_update {
             self.push_update(&handle);

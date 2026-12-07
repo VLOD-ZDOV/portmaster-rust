@@ -237,7 +237,7 @@ pub fn serialize_profile_export(
     let profile_data = emit_root(&profile_export_root(&without_icon));
 
     let mut icon_data = String::from("iconData: ");
-    icon_data.push_str(&scalar(&export.icon_data));
+    icon_data.push_str(&scalar(&export.icon_data, 4));
     icon_data.push('\n');
 
     let comment = "\n\
@@ -392,7 +392,7 @@ fn emit_standalone(node: &YamlNode, indent: usize, out: &mut String) {
         YamlNode::Seq(items) => emit_seq(items, indent, out),
         YamlNode::Scalar(value) => {
             out.push_str(&spaces(indent));
-            out.push_str(&scalar(value));
+            out.push_str(&scalar(value, indent + 4));
             out.push('\n');
         }
         YamlNode::Raw(value) => {
@@ -425,7 +425,7 @@ fn emit_child(child: &YamlNode, key_indent: usize, out: &mut String) {
     match child {
         YamlNode::Scalar(value) => {
             out.push(' ');
-            out.push_str(&scalar(value));
+            out.push_str(&scalar(value, key_indent + 4));
             out.push('\n');
         }
         YamlNode::Raw(value) => {
@@ -452,7 +452,7 @@ fn emit_seq(items: &[YamlNode], indent: usize, out: &mut String) {
             YamlNode::Scalar(value) => {
                 out.push_str(&spaces(indent));
                 out.push_str("- ");
-                out.push_str(&scalar(value));
+                out.push_str(&scalar(value, indent + 4));
                 out.push('\n');
             }
             YamlNode::Raw(value) => {
@@ -461,9 +461,17 @@ fn emit_seq(items: &[YamlNode], indent: usize, out: &mut String) {
                 out.push_str(value);
                 out.push('\n');
             }
+            YamlNode::Map(fields) if fields.is_empty() => {
+                out.push_str(&spaces(indent));
+                out.push_str("- {}\n");
+            }
             YamlNode::Map(fields) => {
                 out.push_str(&spaces(indent));
                 emit_map(fields, indent + 2, Some("- "), out);
+            }
+            YamlNode::Seq(inner) if inner.is_empty() => {
+                out.push_str(&spaces(indent));
+                out.push_str("- []\n");
             }
             YamlNode::Seq(inner) => {
                 out.push_str(&spaces(indent));
@@ -475,22 +483,14 @@ fn emit_seq(items: &[YamlNode], indent: usize, out: &mut String) {
 }
 
 /// Quotes a string scalar the way Go yaml.v3 does for the subset used here.
-fn scalar(value: &str) -> String {
+fn scalar(value: &str, block_indent: usize) -> String {
     if value.is_empty() {
         return "\"\"".to_string();
     }
-    if value.contains('\n') {
-        let mut out = String::from("|-\n");
-        for line in value.split('\n') {
-            out.push_str("    ");
-            out.push_str(line);
-            out.push('\n');
-        }
-        // Drop the trailing newline added for the (empty) last split segment.
-        out.pop();
-        return out;
-    }
-    if value.chars().any(|c| (c as u32) < 0x20 && c != '\n' || (c as u32) > 0xffff) {
+    if value
+        .chars()
+        .any(|c| (c as u32) < 0x20 && c != '\n' || (c as u32) > 0xffff)
+    {
         let mut out = String::from("\"");
         for c in value.chars() {
             match c {
@@ -508,14 +508,29 @@ fn scalar(value: &str) -> String {
         out.push('"');
         return out;
     }
+    if value.contains('\n') {
+        let indent_pad = spaces(block_indent.max(4));
+        let mut out = String::from("|-\n");
+        for line in value.split('\n') {
+            out.push_str(&indent_pad);
+            out.push_str(line);
+            out.push('\n');
+        }
+        // Drop the trailing newline added for the (empty) last split segment.
+        out.pop();
+        return out;
+    }
 
     let first = value.chars().next().unwrap();
     let indicator = matches!(
         first,
         '-' | '?' | ':' | '[' | ']' | '{' | '}' | ',' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`'
     ) && (value.len() == 1 || matches!(first, '[' | ']' | '{' | '}' | ',' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`') || value.as_bytes().get(1) == Some(&b' '));
-    let needs_space_quote = value.starts_with(' ') || value.ends_with(' ')
-        || value.contains(": ") || value.contains(" #");
+    let needs_space_quote = value.starts_with(' ')
+        || value.ends_with(' ')
+        || value.ends_with(':')
+        || value.contains(": ")
+        || value.contains(" #");
     let resolves = resolves_to_non_string(value);
 
     if resolves {
@@ -597,5 +612,31 @@ mod accept_tests {
             .expect("parse yaml export without checksum");
         assert_eq!(format, pm_dsd::format::YAML);
         assert_eq!(parsed.type_, "settings");
+    }
+
+    #[test]
+    fn yaml_emitter_formats_empty_collections_nested_multiline_and_trailing_colon() {
+        let root = YamlNode::Map(vec![
+            (
+                "items".to_string(),
+                YamlNode::Seq(vec![YamlNode::Map(vec![]), YamlNode::Seq(vec![])]),
+            ),
+            (
+                "nested".to_string(),
+                YamlNode::Map(vec![(
+                    "multi".to_string(),
+                    YamlNode::Scalar("line1\nline2".to_string()),
+                )]),
+            ),
+            ("colon".to_string(), YamlNode::Scalar("foo:".to_string())),
+        ]);
+        let rendered = emit_root(&root);
+        assert!(rendered.contains("    - {}\n"), "{rendered}");
+        assert!(rendered.contains("    - []\n"), "{rendered}");
+        assert!(
+            rendered.contains("    multi: |-\n        line1\n        line2\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("colon: 'foo:'\n"), "{rendered}");
     }
 }

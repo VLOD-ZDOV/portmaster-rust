@@ -82,7 +82,8 @@ impl ResolvedDomain {
     /// the chain for up to 50 layers (case-insensitively, stored lowercase).
     pub fn add_cnames(&mut self, cnames: &HashMap<String, String>) {
         let mut domain = self.domain.to_ascii_lowercase();
-        let origin = domain.clone();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(domain.clone());
         for _ in 0..50 {
             let next = cnames.get(&domain).or_else(|| {
                 cnames
@@ -94,7 +95,7 @@ impl ResolvedDomain {
                 break;
             };
             let next_lower = next.to_ascii_lowercase();
-            if next_lower == origin || next_lower == domain {
+            if !visited.insert(next_lower.clone()) {
                 break;
             }
             self.cnames
@@ -187,7 +188,12 @@ impl fmt::Display for IpInfo {
 
 /// Returns the database key of an IP info record.
 pub fn make_ip_info_key(profile_id: &str, ip: &str) -> String {
-    format!("cache:intel/ipInfo/{profile_id}/{ip}")
+    let scope = if profile_id.is_empty() {
+        IP_INFO_PROFILE_SCOPE_GLOBAL
+    } else {
+        profile_id
+    };
+    format!("cache:intel/ipInfo/{scope}/{ip}")
 }
 
 /// Access to the IP info records in the cache database.
@@ -229,7 +235,16 @@ impl IpInfoStore {
         expires += 3600;
 
         // Keep the creation time of an existing record.
-        let mut meta = self.db.get_meta(&key).unwrap_or_default();
+        let mut meta = match self.db.get_meta(&key) {
+            Ok(meta) => meta,
+            Err(pm_database::Error::NotFound | pm_database::Error::StorageNotFound) => {
+                pm_record::Meta::default()
+            }
+            Err(error) => {
+                tracing::warn!(%error, key, "ipinfo: failed to load existing metadata");
+                pm_record::Meta::default()
+            }
+        };
         meta.set_absolute_expiry(expires);
         let record = Record {
             key: Key::parse(&key),
@@ -312,5 +327,19 @@ mod tests {
         };
         r.add_cnames(&map);
         assert_eq!(r.cnames, Some(vec!["tracker.example.com.".into()]));
+    }
+
+    #[test]
+    fn cname_chain_breaks_figure_eight_cycle() {
+        let mut map = HashMap::new();
+        map.insert("a.".to_string(), "b.".to_string());
+        map.insert("b.".to_string(), "c.".to_string());
+        map.insert("c.".to_string(), "b.".to_string());
+        let mut r = ResolvedDomain {
+            domain: "a.".into(),
+            ..ResolvedDomain::default()
+        };
+        r.add_cnames(&map);
+        assert_eq!(r.cnames, Some(vec!["b.".into(), "c.".into()]));
     }
 }

@@ -275,13 +275,40 @@ impl Endpoint {
         let mut params = Vec::new();
         for (part, segment) in pattern.iter().zip(segments) {
             if let Some(name) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
-                params.push((name.to_string(), (*segment).to_string()));
+                if segment.is_empty() {
+                    return None;
+                }
+                params.push((name.to_string(), percent_decode_segment(segment)));
             } else if part != segment {
                 return None;
             }
         }
         Some(params)
     }
+}
+
+fn percent_decode_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Creates an endpoint that is open to anyone.

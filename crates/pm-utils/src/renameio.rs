@@ -125,14 +125,16 @@ pub struct PendingFile {
     temp_path: PathBuf,
     dest: PathBuf,
     done: bool,
+    cleaned_up: bool,
 }
 
 impl PendingFile {
     /// Removes the temporary file unless the atomic replace already succeeded.
     pub fn cleanup(&mut self) -> io::Result<()> {
-        if self.done {
+        if self.done || self.cleaned_up {
             return Ok(());
         }
+        self.cleaned_up = true;
         self.done = true;
 
         drop(self.file.take());
@@ -145,6 +147,9 @@ impl PendingFile {
 
     /// Closes, fsyncs and atomically renames the temporary file to `dest`.
     pub fn close_atomically_replace(&mut self) -> io::Result<()> {
+        if self.cleaned_up {
+            return Err(io::Error::other("pending file was cleaned up"));
+        }
         if self.done {
             return Ok(());
         }
@@ -250,6 +255,7 @@ pub fn temp_file(dir: Option<&Path>, path: &Path) -> io::Result<PendingFile> {
         temp_path,
         dest: path.to_path_buf(),
         done: false,
+        cleaned_up: false,
     })
 }
 
@@ -438,6 +444,19 @@ mod tests {
         symlink(&second, &link).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), second);
         assert_eq!(std::fs::read(&link).unwrap(), b"2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_after_cleanup_returns_error() {
+        let dir = scratch_dir("cleanup-then-close");
+        let dest = dir.join("dest");
+        let mut pending = temp_file(Some(&dir), &dest).unwrap();
+        pending.write_all(b"partial").unwrap();
+        pending.cleanup().unwrap();
+        let err = pending.close_atomically_replace().unwrap_err();
+        assert!(err.to_string().contains("cleaned up"), "{err}");
+        assert!(!dest.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

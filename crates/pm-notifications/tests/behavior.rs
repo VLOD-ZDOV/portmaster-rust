@@ -343,3 +343,34 @@ fn config_option_is_registered() {
         "Desktop Notifications"
     );
 }
+
+#[test]
+fn replacing_notification_wakes_old_waiters_and_rejects_invalid_action() {
+    let notifications = Notifications::new();
+    let first = notifications
+        .notify_info("test:replace-me", "First", "Message 1")
+        .unwrap();
+    let mut rx = first.response();
+
+    // Replacing the active handle marks the superseded handle expired and notifies waiters.
+    let _second = notifications
+        .notify_info("test:replace-me", "Second", "Message 2")
+        .unwrap();
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(*rx.borrow_and_update(), None);
+
+    // Invalid action IDs must not execute a notification that declares available actions.
+    let actionable = notifications
+        .notify(
+            Notification::info("test:action-check", "Action", "Pick one")
+                .with_action(pm_notifications::Action::new("valid-id", "Valid")),
+        )
+        .unwrap();
+    let mut update = actionable.snapshot();
+    update.selected_action_id = "bogus-action".to_string();
+    let updated = notifications
+        .apply_update(update, "all/test:action-check")
+        .unwrap();
+    assert_eq!(updated.state, STATE_ACTIVE);
+    assert_eq!(actionable.snapshot().state, STATE_ACTIVE);
+}

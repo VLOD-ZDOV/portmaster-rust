@@ -44,7 +44,7 @@ struct EventVisitor {
 
 impl Visit for EventVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        let text = format!("{value:?}");
+        let text = sanitize_log_text(&format!("{value:?}"));
         if field.name() == "message" {
             self.message = Some(text);
         } else {
@@ -53,12 +53,17 @@ impl Visit for EventVisitor {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
+        let text = sanitize_log_text(value);
         if field.name() == "message" {
-            self.message = Some(value.to_owned());
+            self.message = Some(text);
         } else {
-            self.fields.push((field.name().to_owned(), value.to_owned()));
+            self.fields.push((field.name().to_owned(), text));
         }
     }
+}
+
+fn sanitize_log_text(value: &str) -> String {
+    value.replace('\r', "\\r").replace('\n', "\\n")
 }
 
 impl EventVisitor {

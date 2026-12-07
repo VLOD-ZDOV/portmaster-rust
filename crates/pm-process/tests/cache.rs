@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Tests of the process cache, tags and the process tree database.
 
 mod common;
@@ -330,4 +332,43 @@ fn portmaster_special_profile_helpers() {
     assert!(!pm_process::is_portmaster_component_profile_id(
         "_portmaster"
     ));
+}
+
+#[test]
+fn leader_terminates_on_parent_cycle() {
+    let root = common::temp_dir("cycle");
+    common::set_boot_time(&root, 1_700_000_000);
+    // Parent cycle between 1500 and 2000 while leader 1000 is missing.
+    common::add_process(&root, 1500, 2000, 1000, 200, "p1", "/usr/bin/p1");
+    common::add_process(&root, 2000, 1500, 1000, 300, "p2", "/usr/bin/p2");
+    let passwd = common::write_passwd(&root);
+    let cache = common::cache(&root, &passwd);
+
+    let child = cache.get_or_find(2000).unwrap();
+    let leader = cache.leader(&child);
+    assert_eq!(leader.map(|p| p.pid), Some(1500));
+    let _ = root;
+}
+
+#[test]
+fn clean_storage_evicts_reused_pid_with_newer_start_time() {
+    let (root, cache) = setup("pid-reuse");
+
+    let old = cache.get_or_find(2000).unwrap();
+    let old_key = old.key().to_string();
+    cache
+        .set_last_seen(&old_key, pm_process::now() - 3600)
+        .unwrap();
+
+    // Simulate OS reusing PID 2000 with a newer start time.
+    std::fs::remove_dir_all(root.join("2000")).unwrap();
+    common::add_process(&root, 2000, 1500, 1000, 999, "child2", "/usr/bin/child2");
+    let new_proc = cache.get_or_find(2000).unwrap();
+    assert_ne!(new_proc.key(), old_key);
+
+    let mut active = HashSet::new();
+    cache.clean_storage(&mut active);
+    assert!(cache.get_from_storage(&old_key).is_none());
+    assert!(cache.get_from_storage(new_proc.key()).is_some());
+    let _ = root;
 }

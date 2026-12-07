@@ -72,14 +72,17 @@ pub fn copy_file_atomic<P: AsRef<Path>, Q: AsRef<Path>>(
     let opts = opts.unwrap_or(&default);
 
     let options = if opts.mode.is_none() || opts.mode == Some(0) {
-        let metadata = std::fs::metadata(src)?;
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o7777
+            let metadata = std::fs::metadata(src)?;
+            metadata.permissions().mode() & 0o777
         };
         #[cfg(not(unix))]
-        let mode = 0o600;
+        let mode = {
+            let _ = std::fs::metadata(src)?;
+            0o600
+        };
         AtomicFileOptions {
             mode: Some(mode),
             temp_dir: opts.temp_dir.clone(),
@@ -106,11 +109,11 @@ pub fn replace_file_atomic<P: AsRef<Path>, Q: AsRef<Path>>(
 
     let options = if opts.mode.is_none() || opts.mode == Some(0) {
         match std::fs::metadata(dest) {
-            Ok(metadata) => {
+            Ok(_metadata) => {
                 #[cfg(unix)]
                 let mode = {
                     use std::os::unix::fs::PermissionsExt;
-                    metadata.permissions().mode() & 0o7777
+                    _metadata.permissions().mode() & 0o777
                 };
                 #[cfg(not(unix))]
                 let mode = 0o600;
@@ -132,6 +135,7 @@ pub fn replace_file_atomic<P: AsRef<Path>, Q: AsRef<Path>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs::Permissions;
 
     fn scratch_dir(name: &str) -> PathBuf {

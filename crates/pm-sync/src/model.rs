@@ -24,13 +24,21 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn de_null_vec<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Request for an export (`ExportRequest` in Go).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportRequest {
     #[serde(rename = "from")]
     pub from: String,
-    #[serde(rename = "keys")]
+    #[serde(rename = "keys", deserialize_with = "de_null_vec")]
     pub keys: Vec<String>,
 }
 
@@ -158,7 +166,7 @@ pub struct ProfileExport {
     pub icon_data: String,
 
     // Process matching.
-    #[serde(rename = "fingerprints")]
+    #[serde(rename = "fingerprints", deserialize_with = "de_null_vec")]
     pub fingerprints: Vec<ProfileFingerprint>,
 
     // Settings.
@@ -223,6 +231,6 @@ pub struct ProfileImportRequest {
 pub struct ProfileImportResult {
     #[serde(flatten)]
     pub result: ImportResult,
-    #[serde(rename = "replacesProfiles")]
+    #[serde(rename = "replacesProfiles", deserialize_with = "de_null_vec")]
     pub replaces_profiles: Vec<String>,
 }

@@ -158,7 +158,7 @@ pub async fn prompt(
     tokio::select! {
         changed = response.changed() => {
             if changed.is_err() {
-                return PromptOutcome::NoPrompt;
+                return apply_response(conn, "");
             }
             let action = response.borrow().clone().unwrap_or_default();
             apply_response(conn, &action)

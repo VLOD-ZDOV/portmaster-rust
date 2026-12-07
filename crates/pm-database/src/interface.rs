@@ -266,3 +266,9 @@ impl Subscription {
         }
     }
 }
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}

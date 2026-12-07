@@ -22,11 +22,13 @@ impl Default for FakeEnv {
             ipv6: true,
             ipv4_iface: InterfaceInfo {
                 name: "eth0".to_string(),
+                index: 0,
                 ipv4: Some("192.168.1.10".parse().unwrap()),
                 ipv6: Some("2001:db8::10".parse().unwrap()),
             },
             ipv6_iface: InterfaceInfo {
                 name: "eth0".to_string(),
+                index: 0,
                 ipv4: Some("192.168.1.10".parse().unwrap()),
                 ipv6: Some("2001:db8::10".parse().unwrap()),
             },
@@ -295,4 +297,46 @@ fn tcp_and_udp_same_local_port_do_not_collide() {
     assert!(queue.consume_proto(pm_network::protocol::TCP, "192.168.1.5:40020").is_ok());
     assert!(queue.consume_proto(pm_network::protocol::UDP, "192.168.1.5:40020").is_ok());
     assert!(queue.is_empty());
+}
+
+#[test]
+fn request_queue_enforces_cap_and_handles_unknown_ip_version_with_ipv6_fallback() {
+    let queue = RequestQueue::new();
+    let env_v6_only = FakeEnv {
+        ipv6: false,
+        ipv4_iface: InterfaceInfo {
+            name: "eth6".to_string(),
+            index: 0,
+            ipv4: None,
+            ipv6: Some("2001:db8::99".parse().unwrap()),
+        },
+        ipv6_iface: InterfaceInfo {
+            name: "eth6".to_string(),
+            index: 0,
+            ipv4: None,
+            ipv6: Some("2001:db8::99".parse().unwrap()),
+        },
+    };
+    let mut unknown_ver = connection(4, 30000);
+    unknown_ver.ip_version = 0;
+    let ctx = queue
+        .await_request(&unknown_ver, "", "", &env_v6_only)
+        .expect("unknown ip_version falls back to available IPv6 address");
+    assert_eq!(ctx.ip.0, Some("2001:db8::99".parse().unwrap()));
+    queue.clear();
+
+    let env = FakeEnv::default();
+    for i in 0..4096usize {
+        let mut conn = connection(4, (10_000 + (i % 50_000)) as u16);
+        conn.local_ip = Some(IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            ((i >> 8) & 0xff) as u8,
+            (i & 0xff) as u8,
+            1,
+        )));
+        queue.await_request(&conn, "eth0", "", &env).unwrap();
+    }
+    let overflow = connection(4, 61000);
+    let err = queue.await_request(&overflow, "eth0", "", &env).unwrap_err();
+    assert!(err.contains("too many pending"), "{err}");
 }

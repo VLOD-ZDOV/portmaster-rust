@@ -261,8 +261,11 @@ impl NftHook {
     }
 
     fn remove_nft_rule(&self, has_nft: bool) {
+        if !has_nft {
+            return;
+        }
         let handle = self.nft_handle.swap(0, Ordering::SeqCst);
-        if !has_nft || handle == 0 {
+        if handle == 0 {
             return;
         }
         let handle_text = handle.to_string();
@@ -270,24 +273,31 @@ impl NftHook {
             NFT,
             &["delete", "rule", "ip", NFT_TABLE, NFT_CHAIN, "handle", &handle_text],
         ) {
+            let _ = self
+                .nft_handle
+                .compare_exchange(0, handle, Ordering::SeqCst, Ordering::SeqCst);
             tracing::warn!(%error, "IVPN: failed to delete managed nft rule");
         }
     }
 
     fn remove_iptables_rule(&self, has_iptables: bool) {
+        if !has_iptables {
+            return;
+        }
         let ip = self.iptables_ip.lock().unwrap_or_else(|error| error.into_inner()).take();
         let Some(ip) = ip else {
             return;
         };
-        if !has_iptables {
-            return;
-        }
         let cidr = format!("{ip}/32");
         let args = [
             "-t", "raw", "-D", "PREROUTING", "-d", &cidr, "-i", "lo", "-m", "addrtype", "!",
             "--src-type", "LOCAL", "-m", "comment", "--comment", BYPASS_COMMENT, "-j", "ACCEPT",
         ];
         if let Err(error) = self.runner.run(IPTABLES, &args) {
+            let mut guard = self.iptables_ip.lock().unwrap_or_else(|error| error.into_inner());
+            if guard.is_none() {
+                *guard = Some(ip);
+            }
             tracing::warn!(%error, "IVPN: failed to delete managed iptables rule");
         }
     }
@@ -466,5 +476,16 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("failed to insert nft rule"), "{error}");
         assert_eq!(hook.installed_handle(), 0);
+    }
+
+    #[test]
+    fn remove_nft_rule_preserves_handle_when_tool_missing() {
+        let runner = FakeRunner::with_tools(&[NFT]);
+        let hook = NftHook::new(runner);
+        hook.reconcile(&wg_config(true, false, "10.0.0.2")).unwrap();
+        assert_eq!(hook.installed_handle(), 77);
+
+        hook.remove_nft_rule(false);
+        assert_eq!(hook.installed_handle(), 77);
     }
 }

@@ -78,8 +78,8 @@ impl ContextTracer {
         if logs.is_empty() {
             return;
         }
-        let main = logs.pop().expect("logs is not empty");
-        let actions = logs.clone();
+        let mut actions = std::mem::take(&mut *logs);
+        let main = actions.pop().expect("logs is not empty");
         drop(logs);
 
         self.logger.submit_line(LogLine {

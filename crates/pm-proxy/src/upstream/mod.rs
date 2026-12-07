@@ -46,7 +46,7 @@ impl UpstreamScheme {
 }
 
 /// UpstreamProxy represents an outbound proxy configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpstreamProxy {
     pub scheme: UpstreamScheme,
     pub host: String,
@@ -54,6 +54,19 @@ pub struct UpstreamProxy {
     pub username: Option<String>,
     pub password: Option<String>,
     pub target_host_override: Option<String>,
+}
+
+impl std::fmt::Debug for UpstreamProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamProxy")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("target_host_override", &self.target_host_override)
+            .finish()
+    }
 }
 
 impl UpstreamProxy {

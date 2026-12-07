@@ -74,7 +74,10 @@ pub async fn run_live_cleaner_every(db: Arc<Database>, interval: Duration, cance
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
-            () = tokio::time::sleep(interval) => cleanup_live_once(&db, unix_now()),
+            () = tokio::time::sleep(interval) => {
+                let db = Arc::clone(&db);
+                let _ = tokio::task::spawn_blocking(move || cleanup_live_once(&db, unix_now())).await;
+            }
         }
     }
 }
@@ -101,7 +104,14 @@ pub async fn run_history_cleaner_every(
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
-            () = tokio::time::sleep(wait) => cleanup_history_once(&db, unix_now(), lookup.as_ref()),
+            () = tokio::time::sleep(wait) => {
+                let db = Arc::clone(&db);
+                let lookup = Arc::clone(&lookup);
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_history_once(&db, unix_now(), lookup.as_ref());
+                })
+                .await;
+            }
         }
         wait = interval;
     }

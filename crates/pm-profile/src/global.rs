@@ -231,7 +231,13 @@ impl GlobalProfileConfig {
             Ok(resolved) => resolved,
             Err(err) => {
                 last_err = Some(err);
-                Vec::new()
+                let prev = self
+                    .parsed
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .filter_lists
+                    .clone();
+                if prev.is_empty() { ids } else { prev }
             }
         };
 

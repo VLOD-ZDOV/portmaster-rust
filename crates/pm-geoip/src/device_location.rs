@@ -167,55 +167,30 @@ pub struct DeviceLocation {
 }
 
 impl DeviceLocation {
-    /// Returns whether this location is more accurate than `other`, using the
-    /// same ordered rules as Go `DeviceLocation.IsMoreAccurateThan`.
-    pub fn is_more_accurate_than(&self, other: &Self) -> bool {
-        if self.source_accuracy > other.source_accuracy {
-            // Higher source accuracy is better.
-            return true;
-        }
-        if self.ip.is_some() && other.ip.is_none() {
-            // Location based on IP is better than without.
-            return true;
-        }
-
-        let (asn, code, latitude, longitude, accuracy) = match &self.location {
+    fn accuracy_key(&self) -> (i32, bool, bool, bool, bool, std::cmp::Reverse<u16>) {
+        let (asn, has_code, has_coords, accuracy) = match &self.location {
             Some(location) => (
-                location.asn,
-                location.country.code.as_str(),
-                location.coordinates.latitude,
-                location.coordinates.longitude,
+                location.asn != 0,
+                !location.country.code.is_empty(),
+                location.coordinates.latitude != 0.0 || location.coordinates.longitude != 0.0,
                 location.coordinates.accuracy_radius,
             ),
-            None => (0, "", 0.0, 0.0, 0),
+            None => (false, false, false, 0),
         };
-        let other_location = other.location.as_ref();
-        let other_asn = other_location.map_or(0, |location| location.asn);
-        let other_code = other_location.map_or("", |location| location.country.code.as_str());
-        let other_latitude = other_location.map_or(0.0, |location| location.coordinates.latitude);
-        let other_longitude = other_location.map_or(0.0, |location| location.coordinates.longitude);
-        let other_accuracy =
-            other_location.map_or(0, |location| location.coordinates.accuracy_radius);
+        (
+            self.source_accuracy,
+            self.ip.is_some(),
+            asn,
+            has_code,
+            has_coords,
+            std::cmp::Reverse(accuracy),
+        )
+    }
 
-        if asn != 0 && other_asn == 0 {
-            // Having an ASN is better than having none.
-            return true;
-        }
-        if !code.is_empty() && other_code.is_empty() {
-            // Having a country is better than having none.
-            return true;
-        }
-        if (latitude != 0.0 || longitude != 0.0) && other_latitude == 0.0 && other_longitude == 0.0
-        {
-            // Having coordinates is better than having none.
-            return true;
-        }
-        if accuracy < other_accuracy {
-            // Smaller accuracy radius is better.
-            return true;
-        }
-
-        false
+    /// Returns whether this location is more accurate than `other`, using a
+    /// strict lexicographic total order compatible with `sort_unstable_by`.
+    pub fn is_more_accurate_than(&self, other: &Self) -> bool {
+        self.accuracy_key() > other.accuracy_key()
     }
 
     /// Returns the GeoIP location, if present, like Go `LocationOrNil`.
@@ -1030,5 +1005,46 @@ mod tests {
             service.get_internet_location().best().unwrap().ip,
             Some("8.8.8.8".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn accuracy_ordering_is_a_strict_total_order() {
+        let with_asn = DeviceLocation {
+            ip: None,
+            ip_version: IpVersion::V4,
+            source: DeviceLocationSource::Peer,
+            source_accuracy: 5,
+            location: Some(Location {
+                asn: 13335,
+                ..Location::default()
+            }),
+        };
+
+        let with_radius = DeviceLocation {
+            ip: None,
+            ip_version: IpVersion::V4,
+            source: DeviceLocationSource::Peer,
+            source_accuracy: 5,
+            location: Some(Location {
+                asn: 0,
+                coordinates: crate::Coordinates {
+                    accuracy_radius: 10,
+                    ..crate::Coordinates::default()
+                },
+                ..Location::default()
+            }),
+        };
+
+        let mut items = [with_radius.clone(), with_asn.clone(), with_radius, with_asn];
+        items.sort_unstable_by(|a, b| {
+            if a.is_more_accurate_than(b) {
+                std::cmp::Ordering::Less
+            } else if b.is_more_accurate_than(a) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        assert_eq!(items[0].location.as_ref().unwrap().asn, 13335);
     }
 }

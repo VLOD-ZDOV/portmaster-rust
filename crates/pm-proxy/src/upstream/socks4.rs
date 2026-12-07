@@ -14,6 +14,19 @@ pub async fn socks4_connect(
     port: u16,
     is_4a: bool,
 ) -> io::Result<()> {
+    if host.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socks4 host contains embedded NUL byte",
+        ));
+    }
+    if user_id.is_some_and(|u| u.as_bytes().contains(&0)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socks4 user ID contains embedded NUL byte",
+        ));
+    }
+
     let mut req = Vec::with_capacity(32);
     req.push(SOCKS4_VERSION);
     req.push(SOCKS4_CMD_CONNECT);

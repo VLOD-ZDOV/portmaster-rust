@@ -189,9 +189,6 @@ impl<E: ControlEnv> Control<E> {
             }
         }
 
-        // A new pause replaces the old timer.
-        stop_resume_worker(state);
-
         if !state.info.spn && spn_enabled {
             self.env.set_spn_enabled(false);
             self.observe_spn_enabled(false);
@@ -202,6 +199,9 @@ impl<E: ControlEnv> Control<E> {
             }
             state.info.spn = true;
         }
+
+        // A new pause replaces the old timer once SPN stop succeeds.
+        stop_resume_worker(state);
 
         if only_spn {
             start_resume_worker(self, state, duration);
@@ -219,12 +219,21 @@ impl<E: ControlEnv> Control<E> {
 
     /// Resumes normal operation.
     pub async fn resume(self: &Arc<Self>) -> Result<()> {
+        self.resume_inner(false).await
+    }
+
+    async fn resume_inner(self: &Arc<Self>, from_worker: bool) -> Result<()> {
         if self.env.is_shutting_down() {
             return Ok(());
         }
 
         let mut state = self.state.lock().await;
-        stop_resume_worker(&mut state);
+        if from_worker {
+            state.info.till_time = 0;
+            state.resume_worker = None;
+        } else {
+            stop_resume_worker(&mut state);
+        }
         let outcome = self.resume_locked(&mut state).await;
         match &outcome {
             Ok(()) => self.update_states_and_notify(&mut state),
@@ -287,6 +296,7 @@ impl<E: ControlEnv> Control<E> {
             if state.pause_notification.take().is_some() {
                 self.notifications.delete(PAUSED_EVENT_ID);
             }
+            self.notifications.delete(ERROR_EVENT_ID);
             return;
         }
 
@@ -369,9 +379,8 @@ fn start_resume_worker<E: ControlEnv>(
     let deadline = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .checked_add(duration)
-        .unwrap_or_default();
-    state.info.till_time = deadline.as_secs() as i64;
+        .saturating_add(duration);
+    state.info.till_time = deadline.as_secs().min(i64::MAX as u64) as i64;
 
     let mut spn_changes = control.spn_enabled.subscribe();
     let control = Arc::clone(control);
@@ -400,7 +409,7 @@ fn start_resume_worker<E: ControlEnv>(
                 }
             }
 
-            if let Err(error) = control.resume().await {
+            if let Err(error) = control.resume_inner(true).await {
                 tracing::warn!(%error, "control: automatic resume failed");
                 return;
             }
@@ -647,5 +656,36 @@ mod tests {
         // The normal state path must not run on error, so the paused
         // notification is not deleted.
         assert!(notifications.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_resume_timer_completes_without_self_aborting() {
+        let (control, env, _) = setup();
+        control
+            .pause(Duration::from_millis(30), false)
+            .await
+            .unwrap();
+        assert!(control.info().await.interception);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while control.info().await.interception {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "auto-resume timer did not restore interception"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(env.start_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn pause_till_time_saturates_on_huge_duration() {
+        let (control, _, _) = setup();
+        control
+            .pause(Duration::from_secs(u64::MAX / 2), false)
+            .await
+            .unwrap();
+        assert_eq!(control.info().await.till_time, i64::MAX);
+        control.resume().await.unwrap();
     }
 }

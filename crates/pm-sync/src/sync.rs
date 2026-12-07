@@ -446,7 +446,7 @@ pub fn import_profile(
         replaces_profiles: Vec::with_capacity(export.fingerprints.len()),
     };
 
-    let key = make_profile_key(&export.source, &profile_id);
+    let key = make_profile_key(required_source, &profile_id);
     let exists = sync
         .db
         .exists(&key)
@@ -455,7 +455,7 @@ pub fn import_profile(
         import_result.result.replaces_existing = true;
     }
 
-    let required_source_prefix = format!("{}/", export.source);
+    let required_source_prefix = format!("{required_source}/");
     for fp in &export.fingerprints {
         if fp.merged_from.is_empty() {
             continue;

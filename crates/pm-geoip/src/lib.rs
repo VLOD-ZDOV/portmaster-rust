@@ -193,8 +193,9 @@ impl Location {
             proximity += WEIGHT_COORDINATE_DISTANCE;
         } else {
             // Take a percentage, with a penalty for low accuracy.
-            let proximity_in_percent = (EARTH_CIRCUMFERENCE_IN_KM - km) / EARTH_CIRCUMFERENCE_IN_KM;
-            let accuracy_modifier = 1.0 - f64::from(accuracy) / 2000.0;
+            let proximity_in_percent =
+                ((EARTH_CIRCUMFERENCE_IN_KM - km) / EARTH_CIRCUMFERENCE_IN_KM).clamp(0.0, 1.0);
+            let accuracy_modifier = (1.0 - f64::from(accuracy) / 2000.0).max(0.0);
             proximity += (WEIGHT_COORDINATE_DISTANCE as f64
                 * proximity_in_percent
                 * accuracy_modifier) as f32;

@@ -399,7 +399,12 @@ impl Probe for RealProbe {
     fn random_number(&self, max: u64) -> Result<u64, String> {
         let mut bytes = [0u8; 8];
         getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
-        Ok(u64::from_le_bytes(bytes) % (max + 1))
+        let raw = u64::from_le_bytes(bytes);
+        if max == u64::MAX {
+            Ok(raw)
+        } else {
+            Ok(raw % (max + 1))
+        }
     }
 
     fn set_dns_answer(&self, ip: [u8; 4]) {
@@ -662,5 +667,11 @@ mod tests {
         let error = selfcheck(&probe, &SelfcheckConfig::default()).unwrap_err();
         let notification = system_issue_notification(error.issue.unwrap(), "127.0.0.1");
         assert_eq!(notification.event_id, "compat:system-integration-issue");
+    }
+
+    #[test]
+    fn real_probe_random_number_handles_u64_max() {
+        let probe = RealProbe::new();
+        assert!(probe.random_number(u64::MAX).is_ok());
     }
 }

@@ -243,7 +243,7 @@ impl AdminLock {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         }
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -253,10 +253,12 @@ impl AdminLock {
         state.sessions.retain(|_, sess| sess.expires_at > now);
     }
 
-    fn has_valid_unlock(&self, token: Option<&str>, peer: Option<&str>) -> bool {
-        let now = now_secs();
-        let peer_uid = parse_peer_uid(peer);
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+    fn has_valid_unlock_locked(
+        state: &LockState,
+        now: u64,
+        token: Option<&str>,
+        peer_uid: Option<u32>,
+    ) -> bool {
         if !state.config.enabled || state.config.hash_hex.is_empty() {
             return true;
         }
@@ -288,6 +290,13 @@ impl AdminLock {
         false
     }
 
+    fn has_valid_unlock(&self, token: Option<&str>, peer: Option<&str>) -> bool {
+        let now = now_secs();
+        let peer_uid = parse_peer_uid(peer);
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Self::has_valid_unlock_locked(&state, now, token, peer_uid)
+    }
+
     fn status_json(&self, token: Option<&str>, peer: Option<&str>) -> serde_json::Value {
         let now = now_secs();
         let peer_uid = parse_peer_uid(peer);
@@ -308,7 +317,7 @@ impl AdminLock {
                 }
             }
         }
-        let locked = password_set && !self.has_valid_unlock(token, peer);
+        let locked = password_set && !Self::has_valid_unlock_locked(&state, now, token, peer_uid);
         json!({
             "enabled": password_set,
             "passwordSet": password_set,
@@ -380,6 +389,7 @@ impl AdminLock {
         state.config.allow_prompts_when_locked && key.starts_with("notifications:")
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn install(self: &Arc<Self>, api: &Api) -> pm_api::Result<()> {
         let http_self = Arc::clone(self);
         api.set_lock_guard(Arc::new(move |request, endpoint| {

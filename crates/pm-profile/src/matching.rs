@@ -41,8 +41,10 @@ pub fn find_matching_profile<'a>(
                 conflicts.clear();
             }
             score if score == highest_score => {
-                if let Some(best) = best {
-                    conflicts.push(best.scoped_id());
+                if conflicts.is_empty() {
+                    if let Some(best) = best {
+                        conflicts.push(best.scoped_id());
+                    }
                 }
                 conflicts.push(profile.scoped_id());
             }

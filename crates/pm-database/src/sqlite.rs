@@ -59,6 +59,11 @@ impl SqliteStorage {
                 path.display()
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
@@ -68,6 +73,10 @@ impl SqliteStorage {
         conn.busy_timeout(Duration::from_millis(10000))?;
 
         run_migrations(&conn)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_records_expires ON records (expires);
+             CREATE INDEX IF NOT EXISTS idx_records_deleted ON records (deleted);",
+        )?;
 
         Ok(SqliteStorage {
             name: name.into(),
@@ -126,6 +135,10 @@ fn row_to_record(name: &str, row: &Row<'_>) -> rusqlite::Result<Record> {
     let key: String = row.get(0)?;
     let format: Option<i64> = row.get(1)?;
     let data: Option<Vec<u8>> = row.get(2)?;
+    let format = format
+        .unwrap_or(0)
+        .try_into()
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, format.unwrap_or(0)))?;
     Ok(Record {
         key: Key::new(name, &key),
         meta: Meta {
@@ -136,7 +149,7 @@ fn row_to_record(name: &str, row: &Row<'_>) -> rusqlite::Result<Record> {
             secret: row.get(7)?,
             cronjewel: row.get(8)?,
         },
-        format: format.unwrap_or(0) as u8,
+        format,
         data: data.unwrap_or_default(),
     })
 }
@@ -144,13 +157,12 @@ fn row_to_record(name: &str, row: &Row<'_>) -> rusqlite::Result<Record> {
 impl Storage for SqliteStorage {
     fn get(&self, key: &str) -> Result<Record> {
         self.with_conn(|conn| {
-            conn.query_row(
-                &format!("{SELECT_COLUMNS} FROM records WHERE key = ?1"),
-                [key],
-                |row| row_to_record(&self.name, row),
-            )
-            .optional()?
-            .ok_or(Error::StorageNotFound)
+            let mut stmt = conn.prepare_cached(&format!(
+                "{SELECT_COLUMNS} FROM records WHERE key = ?1"
+            ))?;
+            stmt.query_row([key], |row| row_to_record(&self.name, row))
+                .optional()?
+                .ok_or(Error::StorageNotFound)
         })
     }
 
@@ -164,7 +176,7 @@ impl Storage for SqliteStorage {
         };
 
         self.with_conn(|conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO records
                     (key, format, value, created, modified, expires, deleted, secret, crownjewel)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -177,6 +189,8 @@ impl Storage for SqliteStorage {
                     deleted = excluded.deleted,
                     secret = excluded.secret,
                     crownjewel = excluded.crownjewel",
+            )?;
+            stmt.execute(
                 rusqlite::params![
                     record.key.key,
                     format,
@@ -197,7 +211,8 @@ impl Storage for SqliteStorage {
 
     fn delete(&self, key: &str) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute("DELETE FROM records WHERE key = ?1", [key])?;
+            let mut stmt = conn.prepare_cached("DELETE FROM records WHERE key = ?1")?;
+            stmt.execute([key])?;
             Ok(())
         })
     }
@@ -210,7 +225,7 @@ impl Storage for SqliteStorage {
                 .replace('%', "\\%")
                 .replace('_', "\\_");
             let like = format!("{escaped}%");
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "{SELECT_COLUMNS} FROM records WHERE key LIKE ?1 ESCAPE '\\' ORDER BY rowid"
             ))?;
             let rows = stmt.query_map([like], |row| row_to_record(&self.name, row))?;
@@ -269,7 +284,7 @@ impl Storage for SqliteStorage {
     fn shutdown(&self) -> Result<()> {
         // Fold the WAL into the main file so the result is a single file.
         self.with_conn(|conn| {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
             Ok(())
         })
     }

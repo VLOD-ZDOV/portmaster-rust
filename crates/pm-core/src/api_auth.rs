@@ -315,7 +315,7 @@ impl Authenticator for ApiAuthenticator {
         // peer_cred PID/UID gives OS-verified local attribution.
         #[cfg(unix)]
         if let Some(rest) = request.remote_addr.strip_prefix("unix:") {
-            let euid = nix::unistd::Uid::current().as_raw();
+            let euid = nix::unistd::Uid::effective().as_raw();
             return self.authenticate_unix_peer(rest, euid);
         }
 

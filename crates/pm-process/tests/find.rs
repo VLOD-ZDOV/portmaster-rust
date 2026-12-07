@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Tests of connection attribution.
 
 mod common;

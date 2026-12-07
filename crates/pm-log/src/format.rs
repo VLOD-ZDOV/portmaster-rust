@@ -86,10 +86,11 @@ pub struct LineCounter(AtomicU16);
 impl LineCounter {
     /// Returns the next counter value (001..999) and wraps at 999, like Go.
     pub fn next(&self) -> u16 {
-        let previous = self.0.load(Ordering::Relaxed);
-        let next = previous % 999 + 1;
-        self.0.store(next, Ordering::Relaxed);
-        next
+        let prev = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v % 999) + 1))
+            .unwrap_or(0);
+        (prev % 999) + 1
     }
 }
 

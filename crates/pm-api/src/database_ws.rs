@@ -18,13 +18,14 @@
 //!   `done`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, State};
 use pm_database::{Databases, Interface, Key, Meta, Options, Query, Record};
 use serde_json::Value;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Api, Response, WsWriteGuard, PERMIT_ADMIN};
@@ -32,13 +33,23 @@ use crate::{Api, Response, WsWriteGuard, PERMIT_ADMIN};
 pub const DB_API_PATH: &str = "/api/database/v1";
 
 const SEPARATOR: u8 = b'|';
+const OUTBOUND_FRAME_CAPACITY: usize = 256;
+const SYNC_QUERY_THRESHOLD: usize = 128;
+
+struct SubEntry {
+    id: u64,
+    token: CancellationToken,
+    replaced: Arc<AtomicBool>,
+}
 
 /// A database API connection.
 pub struct DatabaseApi {
     db: Arc<Interface>,
-    sender: UnboundedSender<Vec<u8>>,
+    sender: Sender<Vec<u8>>,
     shutdown: CancellationToken,
-    subscriptions: Mutex<HashMap<String, CancellationToken>>,
+    next_sub_id: AtomicU64,
+    subscriptions: Mutex<HashMap<String, SubEntry>>,
+    insert_lock: Mutex<()>,
     write_guard: Option<WsWriteGuard>,
     admin_token: Option<String>,
     peer_addr: Option<String>,
@@ -46,7 +57,7 @@ pub struct DatabaseApi {
 
 impl DatabaseApi {
     /// Creates an API around the given databases and returns the frame receiver.
-    pub fn new(databases: Arc<Databases>) -> (Arc<DatabaseApi>, UnboundedReceiver<Vec<u8>>) {
+    pub fn new(databases: Arc<Databases>) -> (Arc<DatabaseApi>, Receiver<Vec<u8>>) {
         Self::with_guards(databases, None, None, None)
     }
 
@@ -56,13 +67,15 @@ impl DatabaseApi {
         write_guard: Option<WsWriteGuard>,
         admin_token: Option<String>,
         peer_addr: Option<String>,
-    ) -> (Arc<DatabaseApi>, UnboundedReceiver<Vec<u8>>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
+    ) -> (Arc<DatabaseApi>, Receiver<Vec<u8>>) {
+        let (sender, receiver) = mpsc::channel(OUTBOUND_FRAME_CAPACITY);
         let api = Arc::new(DatabaseApi {
             db: Arc::new(databases.interface(Options::default())),
             sender,
             shutdown: CancellationToken::new(),
+            next_sub_id: AtomicU64::new(1),
             subscriptions: Mutex::new(HashMap::new()),
+            insert_lock: Mutex::new(()),
             write_guard,
             admin_token,
             peer_addr,
@@ -148,7 +161,25 @@ impl DatabaseApi {
     }
 
     fn send(&self, op: &[u8], message_type: &str, key: Option<&str>, data: Option<&[u8]>) {
-        let _ = self.sender.send(build_frame(op, message_type, key, data));
+        if let Err(err) = self
+            .sender
+            .try_send(build_frame(op, message_type, key, data))
+        {
+            tracing::warn!(%err, message_type, "database_ws: dropping frame due to full or closed channel");
+        }
+    }
+
+    async fn send_async(
+        &self,
+        op: &[u8],
+        message_type: &str,
+        key: Option<&str>,
+        data: Option<&[u8]>,
+    ) -> bool {
+        self.sender
+            .send(build_frame(op, message_type, key, data))
+            .await
+            .is_ok()
     }
 
     fn handle_get(&self, op: &[u8], key: &[u8]) {
@@ -166,7 +197,7 @@ impl DatabaseApi {
         }
     }
 
-    fn handle_query(&self, op: &[u8], query_text: &[u8]) {
+    fn handle_query(self: &Arc<Self>, op: &[u8], query_text: &[u8]) {
         let query = match pm_query::parse_query(&scheme(query_text)) {
             Ok(query) => query,
             Err(err) => {
@@ -174,18 +205,22 @@ impl DatabaseApi {
                 return;
             }
         };
-        self.process_query(op, &query);
-    }
-
-    fn process_query(&self, op: &[u8], query: &Query) {
-        let records = match self.db.query(query) {
+        let records = match self.db.query(&query) {
             Ok(records) => records,
             Err(err) => {
                 self.send(op, "error", Some(&err.to_string()), None);
                 return;
             }
         };
-
+        if records.len() > SYNC_QUERY_THRESHOLD && tokio::runtime::Handle::try_current().is_ok() {
+            let api = Arc::clone(self);
+            let op = op.to_vec();
+            let cancel = self.shutdown.child_token();
+            tokio::spawn(async move {
+                let _ = api.stream_records(&op, records, &cancel).await;
+            });
+            return;
+        }
         for record in records {
             let key = record.key.to_string();
             match record.to_json_with_meta(true) {
@@ -194,6 +229,31 @@ impl DatabaseApi {
             }
         }
         self.send(op, "done", None, None);
+    }
+
+    async fn stream_records(
+        &self,
+        op: &[u8],
+        records: Vec<Record>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        for record in records {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let key = record.key.to_string();
+            let sent = match record.to_json_with_meta(true) {
+                Ok(data) => self.send_async(op, "ok", Some(&key), Some(&data)).await,
+                Err(err) => {
+                    self.send_async(op, "warning", Some(&err.to_string()), None)
+                        .await
+                }
+            };
+            if !sent {
+                return false;
+            }
+        }
+        self.send_async(op, "done", None, None).await
     }
 
     fn handle_sub(self: &Arc<Self>, op: &[u8], query_text: &[u8]) {
@@ -206,7 +266,7 @@ impl DatabaseApi {
         };
 
         if let Some(subscription) = self.subscribe(op, &query) {
-            self.spawn_subscription_reader(op, subscription);
+            self.spawn_subscription_reader(op, subscription, None);
         }
     }
 
@@ -220,11 +280,30 @@ impl DatabaseApi {
         };
 
         // Subscribe before querying, so that no update can be missed.
-        let Some(subscription) = self.subscribe(op, &query) else {
+        let Some(mut subscription) = self.subscribe(op, &query) else {
             return;
         };
-        self.process_query(op, &query);
-        self.spawn_subscription_reader(op, subscription);
+        let records = match self.db.query(&query) {
+            Ok(records) => records,
+            Err(err) => {
+                subscription.cancel();
+                self.send(op, "error", Some(&err.to_string()), None);
+                return;
+            }
+        };
+        if records.len() > SYNC_QUERY_THRESHOLD && tokio::runtime::Handle::try_current().is_ok() {
+            self.spawn_subscription_reader(op, subscription, Some(records));
+            return;
+        }
+        for record in records {
+            let key = record.key.to_string();
+            match record.to_json_with_meta(true) {
+                Ok(data) => self.send(op, "ok", Some(&key), Some(&data)),
+                Err(err) => self.send(op, "warning", Some(&err.to_string()), None),
+            }
+        }
+        self.send(op, "done", None, None);
+        self.spawn_subscription_reader(op, subscription, None);
     }
 
     fn subscribe(&self, op: &[u8], query: &Query) -> Option<pm_database::Subscription> {
@@ -241,49 +320,74 @@ impl DatabaseApi {
         self: &Arc<Self>,
         op: &[u8],
         mut subscription: pm_database::Subscription,
+        initial_records: Option<Vec<Record>>,
     ) {
         let token = self.shutdown.child_token();
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        let replaced = Arc::new(AtomicBool::new(false));
         let op_string = scheme(op);
         if let Some(previous) = self
             .subscriptions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(op_string.clone(), token.clone())
+            .insert(
+                op_string.clone(),
+                SubEntry {
+                    id: sub_id,
+                    token: token.clone(),
+                    replaced: Arc::clone(&replaced),
+                },
+            )
         {
-            previous.cancel();
+            previous.replaced.store(true, Ordering::SeqCst);
+            previous.token.cancel();
         }
 
         let api = Arc::clone(self);
         let op = op.to_vec();
         tokio::spawn(async move {
+            if let Some(records) = initial_records {
+                if !api.stream_records(&op, records, &token).await {
+                    subscription.cancel();
+                    let mut subs = api.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+                    if subs.get(&op_string).is_some_and(|e| e.id == sub_id) {
+                        subs.remove(&op_string);
+                    }
+                    return;
+                }
+            }
             loop {
                 tokio::select! {
                     _ = token.cancelled() => {
                         subscription.cancel();
-                        api.send(&op, "done", None, None);
+                        if !replaced.load(Ordering::SeqCst) {
+                            let _ = api.send_async(&op, "done", None, None).await;
+                        }
                         break;
                     }
                     record = subscription.recv() => {
                         let Some(record) = record else {
-                            api.send(&op, "done", None, None);
+                            let _ = api.send_async(&op, "done", None, None).await;
                             break;
                         };
-                        api.send_subscription_record(&op, &record);
+                        if !api.send_subscription_record_async(&op, &record).await {
+                            subscription.cancel();
+                            break;
+                        }
                     }
                 }
             }
-            api.subscriptions
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&op_string);
+            let mut subs = api.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+            if subs.get(&op_string).is_some_and(|e| e.id == sub_id) {
+                subs.remove(&op_string);
+            }
         });
     }
 
-    fn send_subscription_record(&self, op: &[u8], record: &Record) {
+    async fn send_subscription_record_async(&self, op: &[u8], record: &Record) -> bool {
         let key = record.key.to_string();
         if record.meta.is_deleted() {
-            self.send(op, "del", Some(&key), None);
-            return;
+            return self.send_async(op, "del", Some(&key), None).await;
         }
         match record.to_json_with_meta(true) {
             Ok(data) => {
@@ -292,20 +396,24 @@ impl DatabaseApi {
                 } else {
                     "upd"
                 };
-                self.send(op, message_type, Some(&key), Some(&data));
+                self.send_async(op, message_type, Some(&key), Some(&data))
+                    .await
             }
-            Err(err) => self.send(op, "warning", Some(&err.to_string()), None),
+            Err(err) => {
+                self.send_async(op, "warning", Some(&err.to_string()), None)
+                    .await
+            }
         }
     }
 
     fn handle_cancel(&self, op: &[u8]) {
-        let token = self
+        let entry = self
             .subscriptions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&scheme(op));
-        match token {
-            Some(token) => token.cancel(),
+        match entry {
+            Some(entry) => entry.token.cancel(),
             // Queries finish by themselves; only subscriptions can be missing.
             None => self.send(op, "error", Some("could not find subscription"), None),
         }
@@ -335,6 +443,10 @@ impl DatabaseApi {
     }
 
     fn handle_insert(&self, op: &[u8], key: &[u8], data: &[u8]) {
+        let _insert_guard = self
+            .insert_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let key = scheme(key);
         let mut record = match self.db.get(&key) {
             Ok(record) => record,

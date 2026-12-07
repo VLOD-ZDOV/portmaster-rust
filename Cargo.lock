@@ -1893,6 +1893,7 @@ dependencies = [
  "hickory-proto",
  "pm-config",
  "pm-dsd",
+ "pm-netenv",
  "pm-netstate",
  "pm-netutils",
  "pm-network",
@@ -2066,6 +2067,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "pm-winplatform",
  "socket2",
  "thiserror",
  "tokio",

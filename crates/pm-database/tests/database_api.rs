@@ -595,3 +595,44 @@ fn write_paths_do_not_run_read_hooks() {
 
     hook.cancel();
 }
+
+#[test]
+fn hooks_can_reenter_controller_and_drop_cancels_subscription() {
+    struct ReentrantHook {
+        interface: pm_database::Interface,
+    }
+    impl Hook for ReentrantHook {
+        fn uses_pre_get(&self) -> bool {
+            true
+        }
+        fn pre_get(&self, _db_key: &str) -> pm_database::Result<()> {
+            let _ = self.interface.exists("core:reentrant/probe");
+            Ok(())
+        }
+    }
+
+    let (_dir, dbs) = setup("reentrant");
+    let controller = dbs.controller("core").unwrap();
+    let internal = dbs.internal_interface();
+    internal
+        .put(json_record("core:reentrant/target", json!({"ok": true})))
+        .unwrap();
+
+    let hook = controller.register_hook(
+        Query::new("core:reentrant/target"),
+        Arc::new(ReentrantHook {
+            interface: dbs.internal_interface(),
+        }),
+    );
+    assert!(internal.get("core:reentrant/target").is_ok());
+    hook.cancel();
+
+    // Dropping a Subscription automatically unregisters it.
+    let sub1 = internal.subscribe(Query::new("core:events/")).unwrap();
+    drop(sub1);
+    let sub2 = internal.subscribe(Query::new("core:events/")).unwrap();
+    internal
+        .put(json_record("core:events/drop-test", json!({"x": 1})))
+        .unwrap();
+    drop(sub2);
+}

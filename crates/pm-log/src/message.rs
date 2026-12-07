@@ -76,8 +76,10 @@ impl LogLine {
 /// Strips the three-character language suffix from a source path, matching Go
 /// `file[:len(file)-3]` (which removes `.go`).
 pub(crate) fn strip_source_suffix(file: &str) -> String {
-    if file.len() > 3 {
-        file[..file.len() - 3].to_owned()
+    let mut chars = file.chars();
+    let count = chars.clone().count();
+    if count > 3 {
+        chars.by_ref().take(count - 3).collect()
     } else {
         String::new()
     }

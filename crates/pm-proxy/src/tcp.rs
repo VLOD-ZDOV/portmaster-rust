@@ -94,12 +94,14 @@ impl TcpProxy {
     pub async fn run(&self) -> io::Result<()> {
         self.running.store(true, Ordering::SeqCst);
         let mut shutdown_rx = self.shutdown_rx.clone();
+        let mut err_backoff = Duration::from_millis(5);
 
         loop {
             tokio::select! {
                 res = self.listener.accept() => {
                     match res {
                         Ok((client_stream, peer_addr)) => {
+                            err_backoff = Duration::from_millis(5);
                             let _ = client_stream.set_nodelay(true);
                             #[cfg(target_os = "linux")]
                             {
@@ -159,6 +161,8 @@ impl TcpProxy {
                                 break;
                             }
                             error!("tcp_proxy: accept error: {}", e);
+                            tokio::time::sleep(err_backoff).await;
+                            err_backoff = (err_backoff * 2).min(Duration::from_secs(1));
                         }
                     }
                 }

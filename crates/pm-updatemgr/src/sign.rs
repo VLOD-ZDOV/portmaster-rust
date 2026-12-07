@@ -136,18 +136,37 @@ pub fn sign(options: &SignOptions) -> Result<(), String> {
         .map_err(|error| format!("sign: {error}"))?;
     validate_index(&signed, "invalid index after signing")?;
 
-    // Like Go's os.WriteFile: 0644 is the creation mode, an existing file
-    // keeps its own permissions.
+    let index_path = std::path::Path::new(index_file);
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        index_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("index"),
+        std::process::id()
+    );
+    let tmp_path = index_path.with_file_name(tmp_name);
+    let _ = std::fs::remove_file(&tmp_path);
+
     let mut open_opts = std::fs::OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     open_opts.mode(0o644);
-    let mut file = open_opts
-        .open(index_file)
-        .map_err(|error| format!("write signed index file: {error}"))?;
-    use std::io::Write;
-    file.write_all(&signed)
-        .map_err(|error| format!("write signed index file: {error}"))?;
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = open_opts.open(&tmp_path)?;
+        file.write_all(&signed)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write signed index file: {error}"));
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, index_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write signed index file: {error}"));
+    }
     if options.verbose {
         println!("signed {index_file}");
     }

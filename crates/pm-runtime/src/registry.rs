@@ -118,13 +118,12 @@ impl Registry {
     ///
     /// The database must be registered as an injected database beforehand.
     pub fn inject_as_database(&self, databases: &Databases, name: &str) -> Result<Arc<Controller>> {
-        if self
+        let mut controller_guard = self
             .inner
             .controller
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
-        {
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if controller_guard.is_some() {
             return Err(Error::Injected);
         }
 
@@ -135,8 +134,12 @@ impl Registry {
             )
             .map_err(|error| Error::Database(error.to_string()))?;
 
-        *self.inner.database_name.write().unwrap_or_else(|error| error.into_inner()) = name.to_string();
-        *self.inner.controller.write().unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&controller));
+        *self
+            .inner
+            .database_name
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = name.to_string();
+        *controller_guard = Some(Arc::clone(&controller));
         Ok(controller)
     }
 

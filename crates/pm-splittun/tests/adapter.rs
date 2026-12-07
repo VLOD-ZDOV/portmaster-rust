@@ -22,6 +22,7 @@ impl InterfaceEnv for FakeInterfaces {
     fn get_interface(&self, _identifier: &str) -> Result<InterfaceInfo, String> {
         Ok(InterfaceInfo {
             name: "eth0".to_string(),
+            index: 0,
             ipv4: Some("192.168.1.10".parse().unwrap()),
             ipv6: None,
         })
@@ -31,6 +32,7 @@ impl InterfaceEnv for FakeInterfaces {
         Ok(BestPhysicalDefaultInterfaces {
             for_ipv4: Some(InterfaceInfo {
                 name: "eth0".to_string(),
+                index: 0,
                 ipv4: Some("192.168.1.10".parse().unwrap()),
                 ipv6: None,
             }),

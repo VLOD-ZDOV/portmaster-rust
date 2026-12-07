@@ -25,9 +25,12 @@ impl RunningChild {
         let _ = self.child.kill();
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let pid = self.pid;
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -156,8 +159,8 @@ impl ZapretManager {
         if let Ok(mut pids) = self.active_pids.write() {
             pids.clear();
         }
-        drop(guard);
         cleanup_iptables();
+        drop(guard);
     }
 
     /// Expands `{LUA}` / `{FAKE}` placeholders in strategy arguments, drops `--blob=` args
@@ -307,6 +310,12 @@ impl ZapretManager {
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if let Some(wd) = work_dir {
             cmd.current_dir(wd);
         }

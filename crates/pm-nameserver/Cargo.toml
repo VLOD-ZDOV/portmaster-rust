@@ -9,6 +9,7 @@ license.workspace = true
 async-trait.workspace = true
 hickory-proto.workspace = true
 pm-config = { path = "../pm-config" }
+pm-netenv = { path = "../pm-netenv" }
 pm-netstate = { path = "../pm-netstate" }
 pm-netutils = { path = "../pm-netutils" }
 pm-network = { path = "../pm-network" }

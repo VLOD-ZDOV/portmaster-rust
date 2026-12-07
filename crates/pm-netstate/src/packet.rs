@@ -40,9 +40,10 @@ pub struct PacketInfo {
 
 impl PacketInfo {
     pub fn new(src: IpAddr, dst: IpAddr, protocol: IpProtocol, inbound: bool) -> PacketInfo {
-        let version = match (src, dst) {
-            (IpAddr::V4(_), _) => IpVersion::V4,
-            (IpAddr::V6(_), _) => IpVersion::V6,
+        let version = match (src.to_canonical(), dst.to_canonical()) {
+            (IpAddr::V4(_), IpAddr::V4(_)) => IpVersion::V4,
+            (IpAddr::V6(_), IpAddr::V6(_)) => IpVersion::V6,
+            _ => IpVersion::Unknown,
         };
         PacketInfo {
             inbound,

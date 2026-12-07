@@ -470,3 +470,26 @@ fn spn_usage_policy_and_tunnel_precedence() {
     assert_eq!(custom_node_direct.xray_node_id(), "node-de-1");
     assert!(!custom_node_direct.should_tunnel_entity(&mut domain_entity(&env, "other.com.")).unwrap().0);
 }
+
+#[test]
+fn update_re_parses_layers_when_global_generation_changes() {
+    let env = env();
+    let mut local = Profile::new(Profile {
+        source: SOURCE_LOCAL.to_string(),
+        name: "app".to_string(),
+        ..Profile::default()
+    });
+    local.config = json!({}).as_object().cloned().unwrap();
+    let profile = LayeredProfile::new(Arc::new(local), &env.config, &env.global);
+    let rev_before = profile.revision();
+    assert!(!profile.needs_update());
+
+    env.config
+        .set_config_option(CFG_OPTION_DEFAULT_ACTION_KEY, json!("block"))
+        .unwrap();
+    assert!(profile.needs_update());
+
+    let rev_after = profile.update(|_| Err("unexpected local reload".to_string()));
+    assert_eq!(rev_after, rev_before + 1);
+    assert!(!profile.needs_update());
+}

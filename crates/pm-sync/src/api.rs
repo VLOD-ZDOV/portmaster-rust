@@ -202,6 +202,15 @@ fn query_all(request: &Request, name: &str) -> Vec<String> {
     values
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -213,8 +222,9 @@ fn percent_decode(text: &str) -> String {
                 index += 1;
             }
             b'%' if index + 2 < bytes.len() => {
-                if let Ok(byte) = u8::from_str_radix(&text[index + 1..index + 3], 16) {
-                    out.push(byte);
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[index + 1]), hex_val(bytes[index + 2]))
+                {
+                    out.push((hi << 4) | lo);
                     index += 3;
                     continue;
                 }
@@ -419,4 +429,15 @@ fn handle_import_profile(sync: &Sync, request: &Request) -> pm_api::Result<serde
     prepare_export(&parsed.request, &mut parsed.export).map_err(SyncError::api)?;
     let result = import_profile(sync, &mut parsed, SOURCE_LOCAL).map_err(SyncError::api)?;
     serde_json::to_value(result).map_err(pm_api::ApiError::Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_non_ascii_after_percent_without_panicking() {
+        assert_eq!(percent_decode("%1é"), "%1é");
+        assert_eq!(percent_decode("a+b%20c%2F"), "a b c/");
+    }
 }

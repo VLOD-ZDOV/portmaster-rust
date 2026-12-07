@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Tests of the proc reader.
 
 mod common;

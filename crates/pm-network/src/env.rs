@@ -115,18 +115,50 @@ impl ProcessResolver for SystemProcessResolver {
                 if protocol != 0 {
                     if let Ok(table) = get_table(version, protocol) {
                         for conn in &table.connections {
-                            if (conn.local.ip == src && conn.local.port == info.src_port && conn.remote.ip == dst && conn.remote.port == info.dst_port)
-                                || (conn.local.ip == dst && conn.local.port == info.dst_port && conn.remote.ip == src && conn.remote.port == info.src_port)
+                            if conn.local.ip == src
+                                && conn.local.port == info.src_port
+                                && conn.remote.ip == dst
+                                && conn.remote.port == info.dst_port
                             {
-                                return (conn.pid, conn.local.ip == dst);
+                                return (conn.pid, false);
+                            }
+                            if conn.local.ip == dst
+                                && conn.local.port == info.dst_port
+                                && conn.remote.ip == src
+                                && conn.remote.port == info.src_port
+                            {
+                                return (conn.pid, true);
                             }
                         }
-                        for bind in &table.binds {
-                            if bind.local.port == info.dst_port && (bind.local.ip.is_unspecified() || bind.local.ip == dst) {
-                                return (bind.pid, true);
+                        if info.inbound {
+                            for bind in &table.binds {
+                                if bind.local.port == info.dst_port
+                                    && (bind.local.ip.is_unspecified() || bind.local.ip == dst)
+                                {
+                                    return (bind.pid, true);
+                                }
                             }
-                            if bind.local.port == info.src_port && (bind.local.ip.is_unspecified() || bind.local.ip == src) {
-                                return (bind.pid, false);
+                            for bind in &table.binds {
+                                if bind.local.port == info.src_port
+                                    && (bind.local.ip.is_unspecified() || bind.local.ip == src)
+                                {
+                                    return (bind.pid, false);
+                                }
+                            }
+                        } else {
+                            for bind in &table.binds {
+                                if bind.local.port == info.src_port
+                                    && (bind.local.ip.is_unspecified() || bind.local.ip == src)
+                                {
+                                    return (bind.pid, false);
+                                }
+                            }
+                            for bind in &table.binds {
+                                if bind.local.port == info.dst_port
+                                    && (bind.local.ip.is_unspecified() || bind.local.ip == dst)
+                                {
+                                    return (bind.pid, true);
+                                }
                             }
                         }
                     }

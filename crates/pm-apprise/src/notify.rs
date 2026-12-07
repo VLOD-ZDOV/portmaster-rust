@@ -122,12 +122,12 @@ impl HttpClient for ReqwestClient {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload.to_vec())
             .build()
-            .map_err(|error| HttpClientError::CreateRequest(error.to_string()))?;
+            .map_err(|error| HttpClientError::CreateRequest(error.without_url().to_string()))?;
 
-        let response = client
+        let mut response = client
             .execute(request)
             .await
-            .map_err(|error| HttpClientError::Send(error.to_string()))?;
+            .map_err(|error| HttpClientError::Send(error.without_url().to_string()))?;
 
         let status_code = response.status().as_u16();
         let reason = response.status().canonical_reason().unwrap_or("");
@@ -138,8 +138,20 @@ impl HttpClient for ReqwestClient {
         };
 
         // Go ignores a body read failure (io.ReadAll) and falls back to a
-        // status-only error, so do the same instead of failing the request.
-        let body = response.bytes().await.map_or_else(|_| Vec::new(), |b| b.to_vec());
+        // status-only error, so do the same while bounding memory usage.
+        const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let remaining = MAX_RESPONSE_BYTES.saturating_sub(body.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            body.extend_from_slice(&chunk[..take]);
+            if body.len() >= MAX_RESPONSE_BYTES {
+                break;
+            }
+        }
 
         Ok(HttpResponse {
             status_code,

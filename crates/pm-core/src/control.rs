@@ -111,6 +111,33 @@ struct PauseRequest {
     only_spn: bool,
 }
 
+fn run_control_future<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else {
+                std::thread::scope(|scope| {
+                    let h = handle.clone();
+                    scope
+                        .spawn(move || h.block_on(fut))
+                        .join()
+                        .expect("control task panicked")
+                })
+            }
+        }
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create control runtime")
+            .block_on(fut),
+    }
+}
+
 /// Registers `control/pause` and `control/resume`.
 pub fn register_api(api: &Api, control: Arc<Control<CoreControlEnv>>) -> Result<(), ApiError> {
     let pause_control = Arc::clone(&control);
@@ -142,12 +169,10 @@ pub fn register_api(api: &Api, control: Arc<Control<CoreControlEnv>>) -> Result<
                 return Err(ApiError::Message("invalid pause duration".to_string()).with_status(400));
             }
             let control = Arc::clone(&pause_control);
-            let outcome = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(control.pause(
-                    Duration::from_secs(params.duration as u64),
-                    params.only_spn,
-                ))
-            });
+            let outcome = run_control_future(control.pause(
+                Duration::from_secs(params.duration as u64),
+                params.only_spn,
+            ));
             match outcome {
                 Ok(()) => Ok("Pause initiated".to_string()),
                 Err(error) => Err(ApiError::Message(format!("Failed to pause: {error}"))
@@ -167,9 +192,7 @@ pub fn register_api(api: &Api, control: Arc<Control<CoreControlEnv>>) -> Result<
         .with_write_method("POST")
         .with_action(move |_| {
             let control = Arc::clone(&resume_control);
-            let outcome = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(control.resume())
-            });
+            let outcome = run_control_future(control.resume());
             match outcome {
                 Ok(()) => Ok("Resume initiated".to_string()),
                 Err(error) => Err(ApiError::Message(format!("Failed to resume: {error}"))

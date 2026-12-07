@@ -87,6 +87,14 @@ impl Environment for CoreEnvironment {
         self.system.is_local_network(ip)
     }
 
+    fn gateways(&self) -> Vec<IpAddr> {
+        pm_netenv::gateways()
+    }
+
+    fn captive_portal_ip(&self) -> Option<IpAddr> {
+        pm_netenv::get_captive_portal().and_then(|portal| portal.ip)
+    }
+
     fn failing_resolvers_changed(&self, all_failing: bool) {
         if !all_failing {
             if self.notified.swap(false, Ordering::SeqCst) {
@@ -555,6 +563,11 @@ impl Dns {
         self.cancel.cancel();
         if let Ok(mut running) = self.running.try_lock() {
             running.take();
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let running = Arc::clone(&self.running);
+            handle.spawn(async move {
+                running.lock().await.take();
+            });
         }
         self.resolver.shutdown();
     }
@@ -565,5 +578,46 @@ async fn reload(resolver: &ResolverService) {
     let resolver = resolver.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || resolver.load_resolvers()).await {
         tracing::error!(%error, "resolver: failed to load resolvers");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_does_not_panic_when_running_lock_is_contended() {
+        let config = Config::new();
+        pm_resolver::settings::register_options(&config).unwrap();
+        let databases = Arc::new(pm_database::Databases::without_disk());
+        databases.register_injected("cache", "cache").unwrap();
+        databases
+            .inject("cache", Box::new(pm_database::MemoryStorage::new()))
+            .unwrap();
+        let store = NameRecordStore::new(databases.internal_interface());
+        let settings = Arc::new(ConfigSettings::new(config));
+        let notifications = Arc::new(Notifications::new());
+        let env = Arc::new(CoreEnvironment {
+            system: SystemEnvironment,
+            notifications,
+            notified: AtomicBool::new(false),
+        });
+        let resolver = ResolverService::new(settings, env, store);
+        let dns = Dns {
+            resolver,
+            running: Arc::new(tokio::sync::Mutex::new(None)),
+            matcher: Arc::new(RwLock::new(None)),
+            firewall_hook: Arc::new(OnceLock::new()),
+            attributor: Arc::new(OnceLock::new()),
+            matcher_sink: Arc::new(RwLock::new(None)),
+            cancel: CancellationToken::new(),
+            tasks: Mutex::new(Vec::new()),
+        };
+
+        let guard = dns.running.lock().await;
+        dns.stop();
+        assert!(dns.cancel.is_cancelled());
+        drop(guard);
+        tokio::task::yield_now().await;
     }
 }

@@ -164,9 +164,10 @@ pub(crate) fn percent_decode(text: &str) -> String {
                 out.push(b' ');
                 i += 1;
             }
-            b'%' if i + 2 < bytes.len() => {
-                // Slice the byte buffer: `text` is &str and i is a byte index,
-                // so slicing it here can split a multi-byte UTF-8 character.
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
                 let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
                 if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     out.push(byte);
@@ -265,7 +266,14 @@ fn split_endpoint(authority: &str, default_port: u16) -> Result<(String, u16), P
     let (host, port_text) = if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']').ok_or_else(|| ParseError::Syntax("unclosed IPv6 bracket".into()))?;
         let host = &rest[..end];
-        let port = rest[end + 1..].strip_prefix(':').unwrap_or("");
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            ""
+        } else if let Some(p) = after.strip_prefix(':') {
+            p
+        } else {
+            return Err(ParseError::Syntax("invalid IPv6 authority".into()));
+        };
         (host, port)
     } else {
         match authority.rsplit_once(':') {
@@ -715,7 +723,12 @@ fn parse_credentials(userinfo: &str) -> (String, String) {
     let decoded = if userinfo.contains(':') {
         percent_decode(userinfo)
     } else if let Some(bytes) = decode_base64(userinfo) {
-        String::from_utf8_lossy(&bytes).into_owned()
+        match std::str::from_utf8(&bytes) {
+            Ok(s) if s.contains(':') && !s.bytes().any(|b| b.is_ascii_control()) => {
+                s.to_string()
+            }
+            _ => percent_decode(userinfo),
+        }
     } else {
         percent_decode(userinfo)
     };
@@ -779,7 +792,14 @@ fn split_hysteria_endpoint(endpoint: &str) -> Result<(String, u16, String), Pars
     let (host, port_text) = if let Some(rest) = endpoint.strip_prefix('[') {
         let end = rest.find(']').ok_or_else(|| ParseError::Syntax("unclosed IPv6 bracket".into()))?;
         let host = &rest[..end];
-        let port = rest[end + 1..].strip_prefix(':').unwrap_or("");
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            ""
+        } else if let Some(p) = after.strip_prefix(':') {
+            p
+        } else {
+            return Err(ParseError::Syntax("invalid IPv6 authority".into()));
+        };
         (host, port)
     } else {
         match endpoint.rsplit_once(':') {
@@ -1592,7 +1612,13 @@ pub fn encode_share_link(p: &ParsedProfile) -> String {
             format!("ss://{b64}@{endpoint}{q}{frag}")
         }
         Protocol::Socks | Protocol::Http => {
-            let scheme = if p.protocol == Protocol::Socks { "socks" } else { "http" };
+            let scheme = if p.protocol == Protocol::Socks {
+                "socks"
+            } else if p.security.eq_ignore_ascii_case("tls") {
+                "https"
+            } else {
+                "http"
+            };
             let auth = if !p.credential.is_empty() {
                 if p.password.is_empty() {
                     format!("{}@", percent_encode(&p.credential))
@@ -1705,5 +1731,28 @@ mod tests {
         assert_eq!(country_from_name("Node \u{1F1E9}\u{1F1EA} 01"), Some(("DE".into(), country_info("DE").unwrap().name.clone())));
         assert_eq!(country_from_name("[RU] Moscow"), Some(("RU".into(), country_info("RU").unwrap().name.clone())));
         assert_eq!(country_from_name("Frankfurt, Germany #2"), Some(("DE".into(), country_info("DE").unwrap().name.clone())));
+    }
+
+    #[test]
+    fn http_tls_roundtrip_and_plain_username_credentials() {
+        let parsed = parse_link("https://user@proxy.example:443#HTTPSProxy")
+            .expect("parse https proxy");
+        assert_eq!(parsed.security, "tls");
+        assert_eq!(parsed.credential, "user");
+        assert_eq!(parsed.password, "");
+
+        let link = encode_share_link(&parsed);
+        assert!(link.starts_with("https://user@proxy.example:443"), "{link}");
+        let reparsed = parse_link(&link).expect("reparse https proxy");
+        assert_eq!(reparsed.security, "tls");
+        assert_eq!(reparsed.credential, "user");
+    }
+
+    #[test]
+    fn percent_decode_and_ipv6_authority_reject_malformed_inputs() {
+        assert_eq!(percent_decode("a%+5b"), "a% 5b");
+        assert_eq!(percent_decode("%2B5"), "+5");
+        assert!(split_endpoint("[2001:db8::1]garbage", 443).is_err());
+        assert!(split_hysteria_endpoint("[2001:db8::1]garbage").is_err());
     }
 }

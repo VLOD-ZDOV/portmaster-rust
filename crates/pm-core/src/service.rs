@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.52";
+pub const PORTMASTER_VERSION: &str = "2.2.53";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -419,6 +419,14 @@ impl Service {
 
         let profile_changes = config.subscribe_changes();
         let profile_config = Arc::new(pm_profile::GlobalProfileConfig::new(&config));
+        let fl_for_resolver = Arc::clone(&filter_lists);
+        profile_config.set_list_resolver(Box::new(move |ids| {
+            match pm_intel::resolve_list_ids(fl_for_resolver.cache(), ids) {
+                Ok(Some(resolved)) => Ok(resolved),
+                Ok(None) => Ok(ids.to_vec()),
+                Err(error) => Err(error.to_string()),
+            }
+        }));
         if let Err(error) = profile_config.refresh() {
             tracing::warn!(%error, "profile: some global settings are invalid");
         }
@@ -515,6 +523,8 @@ impl Service {
 
         let xray_for_updates: Arc<std::sync::OnceLock<Arc<pm_xray::Xray>>> =
             Arc::new(std::sync::OnceLock::new());
+        let profiles_for_updates: Arc<std::sync::OnceLock<Arc<crate::firewall::CoreProfiles>>> =
+            Arc::new(std::sync::OnceLock::new());
 
         register_update_endpoints(
             &api,
@@ -525,6 +535,8 @@ impl Service {
             Arc::clone(&geoip),
             api.ui_archives(),
             Arc::clone(&xray_for_updates),
+            Arc::clone(&profile_config),
+            Arc::clone(&profiles_for_updates),
         )?;
 
         let parsed_addr: std::net::SocketAddr = listen_address
@@ -632,6 +644,7 @@ impl Service {
         )
         .map_err(|error| anyhow::anyhow!("load local profiles: {error}"))?);
 
+        let _ = profiles_for_updates.set(Arc::clone(&profiles));
         cleanup_legacy_splittun_xray_coupling(&config, &profiles);
 
         // Save initial global configuration profile (profiles/special/global-config)
@@ -1290,10 +1303,12 @@ impl Service {
                     let module = Arc::clone(&update_module);
                     let lists = Arc::clone(&update_lists);
                     let geoip = Arc::clone(&update_geoip);
+                    let pcfg = Arc::clone(&profile_config);
+                    let profs = Arc::clone(&firewall_profiles);
                     tokio::task::spawn_blocking(move || {
                         let _ = module.handle_resources_updated(|| {
                             updater.update_check().map_err(|error| error.to_string())?;
-                            apply_intel_update(&updater, &lists, &geoip)
+                            apply_intel_update(&updater, &lists, &geoip, Some(&pcfg), Some(&profs))
                         });
                     });
                 }
@@ -1305,15 +1320,14 @@ impl Service {
                 if curr_zapret != prev_zapret {
                     prev_zapret = curr_zapret;
                     let zap = Arc::clone(&zapret_refresh);
-                    let enable = prev_zapret.enable;
                     tokio::task::spawn_blocking(move || {
                         let running = zap.manager.is_running();
-                        if !enable && running {
-                            zap.manager.stop();
-                        } else if enable {
+                        if zap.should_run() {
                             if let Err(err) = zap.restart() {
                                 tracing::warn!(%err, "zapret: failed to apply updated config");
                             }
+                        } else if running {
+                            zap.manager.stop();
                         }
                     });
                 }
@@ -1441,6 +1455,8 @@ impl Service {
             let module = Arc::clone(&self.filter_lists_module);
             let lists = Arc::clone(&self.filter_lists);
             let geoip = Arc::clone(&self.geoip);
+            let pcfg = Arc::clone(&self.profile_config);
+            let profs = Arc::clone(&self.firewall.profiles);
             let xray_geo = Arc::clone(&self.xray);
             let zapret_upd = Arc::clone(&self.zapret);
             tokio::spawn(async move {
@@ -1458,6 +1474,8 @@ impl Service {
                     let module = Arc::clone(&module);
                     let lists = Arc::clone(&lists);
                     let geoip = Arc::clone(&geoip);
+                    let pcfg = Arc::clone(&pcfg);
+                    let profs = Arc::clone(&profs);
                     let xray_geo = Arc::clone(&xray_geo);
                     let zapret_upd = Arc::clone(&zapret_upd);
                     let result = tokio::task::spawn_blocking(move || {
@@ -1465,7 +1483,7 @@ impl Service {
                             updater
                                 .update_check()
                                 .map_err(|error| error.to_string())?;
-                            apply_intel_update(&updater, &lists, &geoip)
+                            apply_intel_update(&updater, &lists, &geoip, Some(&pcfg), Some(&profs))
                         });
                         xray_geo.maybe_update_geodata_if_due();
                         xray_geo.maybe_auto_update();
@@ -2195,6 +2213,7 @@ fn register_options(config: &Config, options: &Options) -> anyhow::Result<()> {
 }
 
 /// Registers the update trigger endpoints.
+#[allow(clippy::too_many_arguments)]
 fn register_update_endpoints(
     api: &Api,
     binary_updater: Arc<pm_updates::Updater>,
@@ -2204,6 +2223,8 @@ fn register_update_endpoints(
     geoip: Arc<pm_geoip::GeoIp>,
     archives: Option<Arc<UiArchives>>,
     xray_slot: Arc<std::sync::OnceLock<Arc<pm_xray::Xray>>>,
+    profile_config: Arc<pm_profile::GlobalProfileConfig>,
+    profiles_slot: Arc<std::sync::OnceLock<Arc<crate::firewall::CoreProfiles>>>,
 ) -> anyhow::Result<()> {
     let check_binary = Arc::clone(&binary_updater);
     let check_intel = Arc::clone(&intel_updater);
@@ -2212,6 +2233,8 @@ fn register_update_endpoints(
     let check_geoip = Arc::clone(&geoip);
     let check_archives = archives.clone();
     let check_xray = Arc::clone(&xray_slot);
+    let check_profile_config = Arc::clone(&profile_config);
+    let check_profiles = Arc::clone(&profiles_slot);
     api.register_endpoint(
         pm_api::Endpoint::new(
             "updates/check",
@@ -2228,6 +2251,8 @@ fn register_update_endpoints(
             let geoip = Arc::clone(&check_geoip);
             let archives = check_archives.clone();
             let xray_slot = Arc::clone(&check_xray);
+            let profile_config = Arc::clone(&check_profile_config);
+            let profiles_slot = Arc::clone(&check_profiles);
             tokio::task::spawn_blocking(move || {
                 if let Some(archives) = &archives {
                     archives.enable_upgrade_lock();
@@ -2239,7 +2264,13 @@ fn register_update_endpoints(
                     intel_updater
                         .update_check()
                         .map_err(|error| error.to_string())?;
-                    apply_intel_update(&intel_updater, &lists, &geoip)
+                    apply_intel_update(
+                        &intel_updater,
+                        &lists,
+                        &geoip,
+                        Some(&profile_config),
+                        profiles_slot.get().map(Arc::as_ref),
+                    )
                 });
                 if let Some(xray) = xray_slot.get() {
                     xray.maybe_update_geodata_if_due();
@@ -2288,6 +2319,8 @@ fn register_update_endpoints(
                 let geoip = Arc::clone(&geoip);
                 let archives = archives.clone();
                 let xray_slot = Arc::clone(&xray_slot);
+                let profile_config = Arc::clone(&profile_config);
+                let profiles_slot = Arc::clone(&profiles_slot);
                 tokio::task::spawn_blocking(move || {
                     if let Some(archives) = &archives {
                         archives.enable_upgrade_lock();
@@ -2299,7 +2332,13 @@ fn register_update_endpoints(
                         intel_updater
                             .upgrade()
                             .map_err(|error| error.to_string())?;
-                        apply_intel_update(&intel_updater, &lists, &geoip)
+                        apply_intel_update(
+                            &intel_updater,
+                            &lists,
+                            &geoip,
+                            Some(&profile_config),
+                            profiles_slot.get().map(Arc::as_ref),
+                        )
                     });
                     if let Some(xray) = xray_slot.get() {
                         xray.maybe_update_geodata_if_due();
@@ -2364,6 +2403,8 @@ fn apply_intel_update(
     updater: &pm_updates::Updater,
     lists: &pm_intel::FilterLists,
     geoip: &pm_geoip::GeoIp,
+    profile_config: Option<&pm_profile::GlobalProfileConfig>,
+    profiles: Option<&crate::firewall::CoreProfiles>,
 ) -> std::result::Result<(), String> {
     load_geoip_databases(updater, geoip);
 
@@ -2386,6 +2427,17 @@ fn apply_intel_update(
         pm_database::now(),
     )
     .map_err(|error| error.to_string())?;
+
+    if let Some(pcfg) = profile_config {
+        if let Err(error) = pcfg.refresh() {
+            tracing::warn!(%error, "intel/filterlists: failed to refresh global profile config");
+        }
+    }
+    if let Some(profs) = profiles {
+        if let Err(error) = profs.refresh() {
+            tracing::warn!(%error, "intel/filterlists: failed to refresh local profiles");
+        }
+    }
 
     Ok(())
 }

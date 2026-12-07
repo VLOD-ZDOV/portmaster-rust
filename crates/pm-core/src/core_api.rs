@@ -8,8 +8,42 @@
 //! prompt, generate a random API key on "Authorize" and append it to
 //! `core/apiKeys`. The waiting is done on a blocking API worker, like Go.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_PENDING_AUTH_REQUESTS: usize = 4;
+const MAX_AUTH_TTL_SECONDS: i64 = 10 * 365 * 24 * 60 * 60;
+static PENDING_AUTH_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static API_KEYS_LOCK: Mutex<()> = Mutex::new(());
+
+struct PendingAuthGuard;
+
+impl PendingAuthGuard {
+    fn acquire() -> Option<Self> {
+        let mut current = PENDING_AUTH_REQUESTS.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_PENDING_AUTH_REQUESTS {
+                return None;
+            }
+            match PENDING_AUTH_REQUESTS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for PendingAuthGuard {
+    fn drop(&mut self) {
+        PENDING_AUTH_REQUESTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 use pm_api::{Api, ApiError, Endpoint, Result, PERMIT_ADMIN, PERMIT_ANYONE, PERMIT_USER};
 use pm_config::Config;
@@ -136,6 +170,10 @@ fn auth_app(
     write: &str,
     ttl: &str,
 ) -> Result<serde_json::Value> {
+    let _pending_guard = PendingAuthGuard::acquire().ok_or_else(|| {
+        ApiError::Message("too many pending auth requests".to_string()).with_status(429)
+    })?;
+
     let read_permission = pm_api::parse_permission(read).filter(|permission| {
         *permission == PERMIT_USER || *permission == pm_api::PERMIT_ADMIN
     });
@@ -149,9 +187,11 @@ fn auth_app(
     let ttl_seconds = if ttl.is_empty() {
         24 * 60 * 60
     } else {
-        parse_duration_seconds(ttl).ok_or_else(|| ApiError::Message("invalid ttl".to_string()))?
+        parse_duration_seconds(ttl)
+            .ok_or_else(|| ApiError::Message("invalid ttl".to_string()))?
+            .clamp(1, MAX_AUTH_TTL_SECONDS)
     };
-    let valid_until = now() + ttl_seconds;
+    let valid_until = now().saturating_add(ttl_seconds);
     let event_id = format!("core:authorize-app-{}", now());
 
     let mut notification = Notification::prompt(
@@ -167,6 +207,8 @@ fn auth_app(
     notification.show_on_system = true;
 
     let (tx, rx) = mpsc::channel::<String>();
+    let expired = Arc::new(AtomicBool::new(false));
+    let expired_for_action = Arc::clone(&expired);
     let config_for_action = config.clone();
     let api_for_action = std::sync::Arc::clone(api);
     let read_text = read.to_string();
@@ -180,6 +222,10 @@ fn auth_app(
             // an empty key. Send the same sentinel so it replies immediately
             // with "access denied" instead of blocking until the 60s timeout.
             let _ = tx.send(String::new());
+            return Ok(());
+        }
+        let _keys_guard = API_KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if expired_for_action.load(Ordering::SeqCst) {
             return Ok(());
         }
         // Use the shared Fortuna generator (seeded from the OS) for the API
@@ -219,7 +265,11 @@ fn auth_app(
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             Err(ApiError::Message("access denied".to_string()).with_status(403))
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(ApiError::Message("timeout".to_string())),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            expired.store(true, Ordering::SeqCst);
+            notifications.delete(&event_id);
+            Err(ApiError::Message("timeout".to_string()))
+        }
     }
 }
 
@@ -389,7 +439,7 @@ pub fn register_profile_icon_api(api: &Api, data_dir: &std::path::Path) -> Resul
                 let Some(id) = request.params.get("id") else {
                     return pm_api::Response::error(400, "missing icon id");
                 };
-                if id.contains('/') || id.contains('\\') || id.contains("..") {
+                if id.contains('/') || id.contains('\\') || id.contains("..") || id.contains(':') {
                     return pm_api::Response::error(400, "invalid icon id");
                 }
                 let ext = std::path::Path::new(id)
@@ -416,7 +466,15 @@ pub fn register_profile_icon_api(api: &Api, data_dir: &std::path::Path) -> Resul
                 };
                 match target {
                     Some(path) => match std::fs::read(&path) {
-                        Ok(data) => pm_api::Response::body(200, data, mime),
+                        Ok(data) => {
+                            let resp = pm_api::Response::body(200, data, mime);
+                            if mime == "image/svg+xml" {
+                                resp.with_header("content-security-policy", "sandbox; default-src 'none'")
+                                    .with_header("x-content-type-options", "nosniff")
+                            } else {
+                                resp
+                            }
+                        }
                         Err(_) => pm_api::Response::error(500, "failed to read icon"),
                     },
                     None => pm_api::Response::error(404, "icon not found"),

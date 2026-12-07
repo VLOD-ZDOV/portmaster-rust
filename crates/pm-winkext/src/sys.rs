@@ -45,25 +45,13 @@ mod ffi {
 
     /// Win32 `OVERLAPPED` structure (32 bytes on x64).
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     pub struct Overlapped {
         pub internal: usize,
         pub internal_high: usize,
         pub offset: u32,
         pub offset_high: u32,
         pub h_event: Handle,
-    }
-
-    impl Default for Overlapped {
-        fn default() -> Self {
-            Self {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: 0,
-            }
-        }
     }
 
     /// Win32 `SERVICE_STATUS` structure.

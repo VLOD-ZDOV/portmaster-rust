@@ -175,6 +175,9 @@ impl InterfaceSource for SystemInterfaces {
                 .map_err(|error| error.to_string())?;
             let mut routes = Vec::new();
             for adapter in adapters {
+                if !adapter.oper_status_up || adapter.is_loopback {
+                    continue;
+                }
                 let has_v4_gw = adapter.gateways.iter().any(|gw| gw.is_ipv4());
                 if has_v4_gw && adapter.if_index != 0 {
                     let name = if !adapter.friendly_name.is_empty() {
@@ -238,6 +241,9 @@ impl InterfaceSource for SystemInterfaces {
             };
             let mut routes = Vec::new();
             for adapter in adapters {
+                if !adapter.oper_status_up || adapter.is_loopback {
+                    continue;
+                }
                 let has_v6_gw = adapter.gateways.iter().any(|gw| gw.is_ipv6());
                 let index = if adapter.ipv6_if_index != 0 {
                     adapter.ipv6_if_index

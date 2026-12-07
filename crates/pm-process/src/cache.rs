@@ -369,9 +369,13 @@ impl ProcessCache {
         }
 
         // The leader exited; use the highest existing parent in the group.
+        let mut visited = HashSet::from([process.pid]);
         let mut next_parent_pid = process.parent_pid;
         let mut last_parent: Option<Arc<Process>> = None;
         loop {
+            if next_parent_pid <= 0 || !visited.insert(next_parent_pid) {
+                return last_parent;
+            }
             let parent = match self.get_or_find(next_parent_pid) {
                 Ok(parent) => parent,
                 Err(_) => return last_parent,
@@ -393,6 +397,15 @@ impl ProcessCache {
 
     /// Cleans the storage from processes that are no longer active.
     pub fn clean_storage(&self, active_pids: &mut HashSet<i32>) {
+        #[cfg(windows)]
+        {
+            for pid in pm_winplatform::list_running_pids() {
+                if let Ok(pid_i32) = i32::try_from(pid) {
+                    active_pids.insert(pid_i32);
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if let Ok(entries) = std::fs::read_dir(self.reader.procfs().root()) {
             for entry in entries.flatten() {
                 if let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() {
@@ -401,13 +414,25 @@ impl ProcessCache {
             }
         }
 
+        let snapshot: Vec<Arc<Process>> = self
+            .processes
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect();
         let threshold = now() - DELETE_PROCESSES_THRESHOLD.as_secs() as i64;
-        for process in self.all().into_values() {
+        for process in snapshot {
             match process.pid {
                 UNIDENTIFIED_PROCESS_ID | UNSOLICITED_PROCESS_ID | SYSTEM_PROCESS_ID => continue,
                 _ => {}
             }
-            if active_pids.contains(&process.pid) {
+            let pid_reused = active_pids.contains(&process.pid)
+                && self
+                    .reader
+                    .read_created_at(process.pid)
+                    .is_ok_and(|created| created != process.created_at);
+            if active_pids.contains(&process.pid) && !pid_reused {
                 continue;
             }
             match process.last_seen {

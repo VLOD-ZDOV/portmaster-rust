@@ -68,9 +68,12 @@ impl MetricValue {
         match self {
             MetricValue::UInt(value) => Value::from(value),
             MetricValue::Float(value) => {
-                let integer = value as i64;
-                if integer as f64 == value {
-                    Value::from(integer)
+                if value.is_finite()
+                    && value >= i64::MIN as f64
+                    && value < 9223372036854775808.0_f64
+                    && value.fract() == 0.0
+                {
+                    Value::from(value as i64)
                 } else {
                     Value::from(value)
                 }
@@ -134,8 +137,11 @@ pub fn go_quote(text: &str) -> String {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             '\u{b}' => out.push_str("\\v"),
-            c if c.is_control() && (c as u32) <= 0xff => {
+            c if c.is_control() && (c as u32) <= 0x7f => {
                 out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if c.is_control() && (c as u32) <= 0xff => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
         }

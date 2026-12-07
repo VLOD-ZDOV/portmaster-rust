@@ -92,7 +92,8 @@ impl Glob {
     /// Returns whether the path matches the pattern.
     pub fn is_match(&self, path: &str) -> bool {
         let chars: Vec<char> = path.chars().collect();
-        match_from(&self.tokens, &chars, 0, 0)
+        let mut memo = vec![None; (self.tokens.len() + 1) * (chars.len() + 1)];
+        match_from(&self.tokens, &chars, 0, 0, &mut memo)
     }
 }
 
@@ -153,50 +154,67 @@ fn is_separator(char: char) -> bool {
     char == '/'
 }
 
-fn match_from(tokens: &[Token], path: &[char], token_index: usize, path_index: usize) -> bool {
-    let Some(token) = tokens.get(token_index) else {
-        return path_index == path.len();
-    };
+fn match_from(
+    tokens: &[Token],
+    path: &[char],
+    token_index: usize,
+    path_index: usize,
+    memo: &mut [Option<bool>],
+) -> bool {
+    let key = token_index * (path.len() + 1) + path_index;
+    if let Some(cached) = memo[key] {
+        return cached;
+    }
 
-    match token {
-        Token::Literal(expected) => {
-            path.get(path_index) == Some(expected) && match_from(tokens, path, token_index + 1, path_index + 1)
+    let matched = match tokens.get(token_index) {
+        None => path_index == path.len(),
+        Some(Token::Literal(expected)) => {
+            path.get(path_index) == Some(expected)
+                && match_from(tokens, path, token_index + 1, path_index + 1, memo)
         }
-        Token::AnyChar => {
+        Some(Token::AnyChar) => {
             path.get(path_index).is_some_and(|&char| !is_separator(char))
-                && match_from(tokens, path, token_index + 1, path_index + 1)
+                && match_from(tokens, path, token_index + 1, path_index + 1, memo)
         }
-        Token::AnySequence => {
+        Some(Token::AnySequence) => {
             let mut end = path_index;
             loop {
-                if match_from(tokens, path, token_index + 1, end) {
-                    return true;
+                if match_from(tokens, path, token_index + 1, end, memo) {
+                    break true;
                 }
                 match path.get(end) {
                     Some(&char) if !is_separator(char) => end += 1,
-                    _ => return false,
+                    _ => break false,
                 }
             }
         }
-        Token::AnySequenceDeep => {
+        Some(Token::AnySequenceDeep) => {
+            let mut found = false;
             for end in path_index..=path.len() {
-                if match_from(tokens, path, token_index + 1, end) {
-                    return true;
+                if match_from(tokens, path, token_index + 1, end, memo) {
+                    found = true;
+                    break;
                 }
             }
-            false
+            found
         }
-        Token::Class { negated, ranges } => {
-            let Some(&char) = path.get(path_index) else {
-                return false;
-            };
-            if is_separator(char) {
-                return false;
+        Some(Token::Class { negated, ranges }) => {
+            if let Some(&char) = path.get(path_index) {
+                if is_separator(char) {
+                    false
+                } else {
+                    let contained = ranges
+                        .iter()
+                        .any(|&(from, to)| char >= from && char <= to);
+                    contained != *negated
+                        && match_from(tokens, path, token_index + 1, path_index + 1, memo)
+                }
+            } else {
+                false
             }
-            let contained = ranges
-                .iter()
-                .any(|&(from, to)| char >= from && char <= to);
-            contained != *negated && match_from(tokens, path, token_index + 1, path_index + 1)
         }
-    }
+    };
+
+    memo[key] = Some(matched);
+    matched
 }

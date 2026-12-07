@@ -111,6 +111,8 @@ fn parse_ipv6(data: &[u8]) -> Result<Parsed, ParseError> {
     Ok(parsed)
 }
 
+const MAX_IPV6_EXT_HEADERS: usize = 32;
+
 /// Walks the IPv6 extension headers; returns the transport protocol, the
 /// offset of the transport header and whether this is the first fragment.
 fn walk_ipv6_headers(data: &[u8]) -> Result<(u8, usize, bool), ParseError> {
@@ -118,47 +120,66 @@ fn walk_ipv6_headers(data: &[u8]) -> Result<(u8, usize, bool), ParseError> {
     let mut offset = 40usize;
     let mut first_fragment = true;
 
-    loop {
+    for _ in 0..MAX_IPV6_EXT_HEADERS {
         let header_len = match next {
             0 | 43 | 60 => {
+                let len_off = offset
+                    .checked_add(1)
+                    .ok_or(ParseError::Truncated("IPv6 extension"))?;
                 let len = *data
-                    .get(offset + 1)
+                    .get(len_off)
                     .ok_or(ParseError::Truncated("IPv6 extension"))?;
                 (usize::from(len) + 1) * 8
             }
             44 => {
+                let frag_start = offset
+                    .checked_add(2)
+                    .ok_or(ParseError::Truncated("IPv6 fragment"))?;
+                let frag_end = offset
+                    .checked_add(4)
+                    .ok_or(ParseError::Truncated("IPv6 fragment"))?;
                 let frag = data
-                    .get(offset + 2..offset + 4)
+                    .get(frag_start..frag_end)
                     .ok_or(ParseError::Truncated("IPv6 fragment"))?;
                 first_fragment = u16::from_be_bytes([frag[0], frag[1]]) >> 3 == 0;
                 8
             }
             51 => {
+                let len_off = offset
+                    .checked_add(1)
+                    .ok_or(ParseError::Truncated("IPv6 extension"))?;
                 let len = *data
-                    .get(offset + 1)
+                    .get(len_off)
                     .ok_or(ParseError::Truncated("IPv6 extension"))?;
                 (usize::from(len) + 2) * 4
             }
-            _ => break,
+            _ => return Ok((next, offset, first_fragment)),
         };
+        let next_offset = offset
+            .checked_add(header_len)
+            .ok_or(ParseError::Truncated("IPv6 extension"))?;
         let header = data
-            .get(offset..offset + header_len)
+            .get(offset..next_offset)
             .ok_or(ParseError::Truncated("IPv6 extension"))?;
         next = header[0];
-        offset += header_len;
+        offset = next_offset;
         if !first_fragment {
-            break;
+            return Ok((next, offset, first_fragment));
         }
     }
-    Ok((next, offset, first_fragment))
+    Err(ParseError::Truncated("IPv6 extension"))
 }
 
 /// Returns the ICMP/ICMPv6 type of an IP packet.
 pub fn icmp_type(data: &[u8]) -> Option<u8> {
     let offset = match data.first()? >> 4 {
         4 => {
-            let ihl = usize::from(data.first()? & 0x0f) * 4;
-            if ihl < 20 || *data.get(9)? != PROTO_ICMP {
+            if data.len() < 20 {
+                return None;
+            }
+            let ihl = usize::from(data[0] & 0x0f) * 4;
+            let frag_off = u16::from_be_bytes([data[6], data[7]]) & 0x1fff;
+            if ihl < 20 || data.len() < ihl || frag_off != 0 || data[9] != PROTO_ICMP {
                 return None;
             }
             ihl
@@ -323,6 +344,12 @@ mod tests {
         assert_eq!(icmp_type(&[0x41; 12]), None);
         assert_eq!(icmp_type(&[0x60; 10]), None);
         assert_eq!(icmp_type(&p[..40]), None);
+
+        // Non-first IPv4 fragment must not misread fragment payload bytes as ICMP type.
+        let mut frag_echo = echo.clone();
+        frag_echo[6] = 0x00;
+        frag_echo[7] = 0x10;
+        assert_eq!(icmp_type(&frag_echo), None);
     }
 
     #[test]
@@ -356,5 +383,15 @@ mod tests {
         let odd_data = [0x45, 0x00, 0x00, 0x3c, 0x1c, 0x46, 0x40, 0x00, 0x40];
         let csum_odd = internet_checksum(&odd_data);
         assert_ne!(csum_odd, 0);
+    }
+
+    #[test]
+    fn excessive_ipv6_extension_headers_are_rejected() {
+        let mut pkt = vec![0x60, 0, 0, 0, 0, 0, 60, 64];
+        pkt.extend_from_slice(&[0u8; 32]);
+        for _ in 0..=MAX_IPV6_EXT_HEADERS {
+            pkt.extend_from_slice(&[60, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        assert_eq!(parse_layer3(&pkt), Err(ParseError::Truncated("IPv6 extension")));
     }
 }

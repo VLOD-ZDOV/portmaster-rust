@@ -98,7 +98,16 @@ impl DirectoryFileSource {
 
 impl BroadcastFileSource for DirectoryFileSource {
     fn get_file(&self, name: &str) -> Option<PathBuf> {
-        let path = self.root.join(name);
+        let rel = std::path::Path::new(name);
+        if name.is_empty()
+            || rel.is_absolute()
+            || !rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
+            return None;
+        }
+        let path = self.root.join(rel);
         path.exists().then_some(path)
     }
 }

@@ -27,12 +27,12 @@ pub fn multiport_chunks(ports: &str) -> Vec<String> {
             continue;
         }
         let valid = if let Some((a, b)) = token.split_once(':') {
-            !a.is_empty()
-                && !b.is_empty()
-                && a.chars().all(|c| c.is_ascii_digit())
-                && b.chars().all(|c| c.is_ascii_digit())
+            matches!(
+                (a.parse::<u16>(), b.parse::<u16>()),
+                (Ok(start), Ok(end)) if start >= 1 && start <= end
+            )
         } else {
-            token.chars().all(|c| c.is_ascii_digit())
+            matches!(token.parse::<u16>(), Ok(p) if p >= 1)
         };
         if !valid {
             continue;
@@ -86,7 +86,11 @@ fn ensure_rule_at_top(bin: &str, table: &str, chain: &str, rule: &[&str]) {
 fn delete_rule_all(bin: &str, table: &str, chain: &str, rule: &[&str]) {
     let mut del_args = vec!["-t", table, "-D", chain];
     del_args.extend_from_slice(rule);
-    while run_ipt(bin, &del_args) {}
+    for _ in 0..64 {
+        if !run_ipt(bin, &del_args) {
+            break;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -423,5 +427,7 @@ mod tests {
         );
         let many = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16";
         assert_eq!(multiport_chunks(many).len(), 2);
+        assert!(multiport_chunks("0,70000,500-100,0-80").is_empty());
+        assert_eq!(multiport_chunks("0,443,500-100,80-80"), vec!["443,80:80"]);
     }
 }

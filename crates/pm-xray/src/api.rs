@@ -24,7 +24,12 @@ impl Xray {
 /// credentials never appear in an API reply or a UI tooltip.
 fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.split('?').next().unwrap_or(url).to_string();
+        let head = url.split(['?', '/']).next().unwrap_or(url);
+        return if url.contains('/') {
+            format!("{head}/<redacted>")
+        } else {
+            head.to_string()
+        };
     };
     // These formats carry credentials inside a base64 payload, not in userinfo.
     if matches!(scheme, "vmess" | "ss" | "ssr") {
@@ -99,7 +104,11 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
                         id.to_string()
                     };
                     let active_sub_id = subscriptions.store.active_subscription_id();
-                    let all_subs_count = subscriptions.store.list().map(|l| l.len()).unwrap_or(0);
+                    let all_subs_count = subscriptions
+                        .store
+                        .list()
+                        .map_err(crate::Error::api)?
+                        .len();
                     if active_sub_id.as_deref() == Some(&id) || all_subs_count <= 1 {
                         let _ = subscriptions.manager.disconnect();
                         subscriptions.store.clear_active();

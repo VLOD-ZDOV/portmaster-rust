@@ -32,6 +32,7 @@ struct OperationState {
     /// Last request, stored so it can be resent after reconnecting.
     request: Option<Message>,
     resuscitate: bool,
+    sent: bool,
 }
 
 struct State {
@@ -73,10 +74,11 @@ impl State {
     }
 
     fn resuscitate(&self) {
-        let operations = self.operations.lock().unwrap_or_else(|error| error.into_inner());
-        for operation in operations.values() {
-            if operation.resuscitate {
+        let mut operations = self.operations.lock().unwrap_or_else(|error| error.into_inner());
+        for operation in operations.values_mut() {
+            if operation.resuscitate && operation.sent {
                 if let Some(request) = &operation.request {
+                    operation.sent = false;
                     let _ = self.outgoing_tx.send(request.clone());
                     debug!(
                         "client: resuscitated {} {} {}",
@@ -207,6 +209,14 @@ impl Client {
                                     writer_fail.cancel();
                                     break;
                                 }
+                                if let Some(operation) = writer_state
+                                    .operations
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .get_mut(&message.op_id)
+                                {
+                                    operation.sent = true;
+                                }
                             }
                             Err(err) => warn!("client: failed to pack message: {err}"),
                         }
@@ -317,6 +327,7 @@ impl Client {
                 sender,
                 request: None,
                 resuscitate: false,
+                sent: false,
             },
         );
         Operation {
@@ -411,6 +422,7 @@ impl Operation {
             .get_mut(&self.id)
         {
             operation.request = Some(request.clone());
+            operation.sent = false;
         }
         let _ = self.client.state.outgoing_tx.send(request);
     }

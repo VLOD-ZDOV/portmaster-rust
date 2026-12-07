@@ -245,7 +245,7 @@ impl FilterLists {
                 new_filter = Some(ScopedBloom::new());
             }
 
-            let reader = std::fs::File::open(file.path())?;
+            let reader = std::io::BufReader::new(std::fs::File::open(file.path())?);
             for mut entry in crate::decode_file(reader)? {
                 normalize_entry(&mut entry);
                 if !entry.resources.is_empty() {

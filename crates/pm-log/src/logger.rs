@@ -3,9 +3,12 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
+
+const LOG_CHANNEL_CAPACITY: usize = 8192;
 
 use crate::format::{format_line, LineCounter, Timestamp};
 use crate::message::{strip_source_suffix, LogLine};
@@ -64,8 +67,10 @@ struct Shared {
 pub struct Logger {
     level: AtomicU32,
     running: AtomicBool,
-    tx: Mutex<Option<Sender<WriterEvent>>>,
+    tx: Mutex<Option<SyncSender<WriterEvent>>>,
     pending: Mutex<Vec<WriterEvent>>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
+    dropped_lines: AtomicU64,
     shared: Arc<Shared>,
 }
 
@@ -84,6 +89,8 @@ impl Logger {
             running: AtomicBool::new(false),
             tx: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
+            writer_thread: Mutex::new(None),
+            dropped_lines: AtomicU64::new(0),
             shared: Arc::new(Shared::default()),
         }
     }
@@ -101,31 +108,31 @@ impl Logger {
         if self.running.swap(true, Ordering::AcqRel) {
             return false;
         }
+        self.shared.shutdown.store(false, Ordering::Release);
         self.shared.stdout.store(sink.is_stdout(), Ordering::Relaxed);
         self.set_level(level);
 
-        let (tx, rx) = mpsc::channel::<WriterEvent>();
-        {
-            let mut guard = self.tx.lock().unwrap();
-            *guard = Some(tx);
-        }
-
+        let (tx, rx) = mpsc::sync_channel::<WriterEvent>(LOG_CHANNEL_CAPACITY);
         let shared = Arc::clone(&self.shared);
         let name = if sink.is_stdout() {
             "pm-log-writer-stdout"
         } else {
             "pm-log-writer-file"
         };
-        let _ = std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(name.to_owned())
-            .spawn(move || writer_loop(rx, sink, shared));
+            .spawn(move || writer_loop(rx, sink, shared))
+            .ok();
+        *self.writer_thread.lock().unwrap() = handle;
 
+        let mut tx_guard = self.tx.lock().unwrap();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-            for event in pending {
-                let _ = tx.send(event);
+        for event in pending {
+            if let Err(TrySendError::Full(_)) = tx.try_send(event) {
+                self.dropped_lines.fetch_add(1, Ordering::Relaxed);
             }
         }
+        *tx_guard = Some(tx);
         true
     }
 
@@ -195,7 +202,18 @@ impl Logger {
     pub fn shutdown(&self) {
         if self.running.swap(false, Ordering::AcqRel) {
             self.shared.shutdown.store(true, Ordering::Release);
+            *self.tx.lock().unwrap() = None;
+            if let Some(handle) = self.writer_thread.lock().unwrap().take() {
+                if std::thread::current().id() != handle.thread().id() {
+                    let _ = handle.join();
+                }
+            }
         }
+    }
+
+    /// Number of log lines dropped due to full bounded writer channel.
+    pub fn dropped_lines(&self) -> u64 {
+        self.dropped_lines.load(Ordering::Relaxed)
     }
 
     /// Whether this logger has been started.
@@ -219,16 +237,21 @@ impl Logger {
     }
 
     fn send(&self, event: WriterEvent) {
-        {
-            let guard = self.tx.lock().unwrap();
-            if let Some(tx) = guard.as_ref() {
-                if let Err(error) = tx.send(event) {
-                    drop(guard);
-                    self.buffer(error.0);
+        let guard = self.tx.lock().unwrap();
+        if let Some(tx) = guard.as_ref() {
+            match tx.try_send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.dropped_lines.fetch_add(1, Ordering::Relaxed);
                 }
-                return;
+                Err(TrySendError::Disconnected(ev)) => {
+                    drop(guard);
+                    self.buffer(ev);
+                }
             }
+            return;
         }
+        drop(guard);
         self.buffer(event);
     }
 

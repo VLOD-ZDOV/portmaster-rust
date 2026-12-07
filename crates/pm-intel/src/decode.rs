@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -108,11 +108,19 @@ pub fn decode_file(mut reader: impl Read) -> Result<Vec<ListEntry>, Error> {
         return Ok(Vec::new());
     }
 
+    const MAX_DSDL_BYTES: u64 = 128 * 1024 * 1024;
     let mut data = Vec::new();
-    if compressed {
-        GzDecoder::new(reader).read_to_end(&mut data)?;
+    let bytes_read = if compressed {
+        MultiGzDecoder::new(reader)
+            .take(MAX_DSDL_BYTES + 1)
+            .read_to_end(&mut data)?
     } else {
-        reader.read_to_end(&mut data)?;
+        reader.take(MAX_DSDL_BYTES + 1).read_to_end(&mut data)?
+    };
+    if bytes_read as u64 > MAX_DSDL_BYTES {
+        return Err(Error::Decode(format!(
+            "DSDL payload exceeds maximum allowed size of {MAX_DSDL_BYTES} bytes"
+        )));
     }
 
     let mut entries = Vec::new();
@@ -340,7 +348,7 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].entity, "example.com");
         assert_eq!(decoded[0].type_, "");
-        assert_eq!(decoded[0].whitelist, false);
+        assert!(!decoded[0].whitelist);
         assert!(decoded[0].resources.is_empty());
     }
 }

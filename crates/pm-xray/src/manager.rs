@@ -171,6 +171,7 @@ struct ManagerState {
     exit_country: Option<String>,
     exit_latitude: Option<f64>,
     exit_longitude: Option<f64>,
+    connect_generation: u64,
 }
 
 impl ManagerState {
@@ -269,6 +270,7 @@ impl XrayManager {
                 exit_country: None,
                 exit_latitude: None,
                 exit_longitude: None,
+                connect_generation: 0,
             }),
             connect_lock: Mutex::new(()),
             adapter,
@@ -436,6 +438,7 @@ impl XrayManager {
         {
             let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             state.stop_child();
+            state.connect_generation = state.connect_generation.wrapping_add(1);
             state.state = ProcessState::Starting;
             state.node = Some(node.clone());
             state.error = None;
@@ -510,6 +513,7 @@ impl XrayManager {
         let _connect_guard = self.connect_lock.lock().unwrap_or_else(|error| error.into_inner());
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         state.stop_child();
+        state.connect_generation = state.connect_generation.wrapping_add(1);
         state.state = ProcessState::Stopped;
         state.node = None;
         state.error = None;
@@ -611,12 +615,12 @@ impl XrayManager {
     /// Probes the real external exit IP through Xray's local inbound proxy.
     /// Useful for cascading VPNs, Reality SNI masking, and CDN frontends where entry IP != exit IP.
     pub fn probe_exit_ip(&self, geoip: Option<&pm_geoip::GeoIp>) -> Option<String> {
-        let (inbound_port, inbound_proto) = {
+        let (inbound_port, inbound_proto, generation) = {
             let state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if state.state != ProcessState::Running {
                 return None;
             }
-            (state.inbound_port, state.inbound)
+            (state.inbound_port, state.inbound, state.connect_generation)
         };
         if inbound_proto != InboundProtocol::Socks {
             return None;
@@ -653,6 +657,9 @@ impl XrayManager {
         }
 
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if state.connect_generation != generation || state.state != ProcessState::Running {
+            return None;
+        }
         state.exit_ip = Some(exit_ip.clone());
         state.exit_country = exit_country;
         state.exit_latitude = exit_latitude;
@@ -759,7 +766,7 @@ fn probe_ip_via_socks5(inbound_port: u16) -> Option<String> {
     stream.write_all(http_req).ok()?;
 
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
+    let _ = std::io::Read::take(stream, 64 * 1024).read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
     let body = text.split("\r\n\r\n").nth(1)?;
     let ip_str = body.trim();

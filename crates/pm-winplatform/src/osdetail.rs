@@ -363,13 +363,17 @@ pub fn enable_color_support() -> bool {
 /// Runs a command and returns its trimmed stdout, like Go `RunCmd`.
 #[cfg(windows)]
 pub fn run_cmd(command: &[String]) -> Result<Vec<u8>> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let (program, args) = command
         .split_first()
         .ok_or_else(|| OsError::Command("no command supplied".into()))?;
     let output = Command::new(program)
         .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|err| OsError::Command(err.to_string()))?;
     if !output.status.success() {

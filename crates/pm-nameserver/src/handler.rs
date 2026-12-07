@@ -1,8 +1,9 @@
 //! Port of Go `nameserver.go` and `response.go`: the request flow.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, Record};
@@ -38,6 +39,7 @@ pub struct NameserverDeps {
 pub struct Nameserver {
     deps: NameserverDeps,
     failing: FailingQueries,
+    last_clean_secs: AtomicU64,
 }
 
 /// Mutable state of one request that the final bookkeeping needs.
@@ -47,11 +49,25 @@ struct Flow {
     cancel: CancellationToken,
 }
 
-struct CleanOnDrop<'a>(&'a FailingQueries);
+struct CleanOnDrop<'a> {
+    failing: &'a FailingQueries,
+    last_clean_secs: &'a AtomicU64,
+}
 
 impl Drop for CleanOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.clean(10, 3, Instant::now());
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let prev = self.last_clean_secs.load(Ordering::Relaxed);
+        if now_secs > prev
+            && self
+                .last_clean_secs
+                .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.failing.clean(10, 3, Instant::now());
+        }
     }
 }
 
@@ -142,6 +158,7 @@ impl Nameserver {
         Nameserver {
             deps,
             failing: FailingQueries::new(),
+            last_clean_secs: AtomicU64::new(0),
         }
     }
 
@@ -302,7 +319,10 @@ impl Nameserver {
         // Some software retries failing queries excessively. Handling a
         // request is expensive, so queries that fail with a high probability
         // are answered from the failing cache for some time.
-        let _clean = CleanOnDrop(&self.failing);
+        let _clean = CleanOnDrop {
+            failing: &self.failing,
+            last_clean_secs: &self.last_clean_secs,
+        };
         let network_changed = self.deps.env.take_network_changed();
         if let Some(failing) = self.failing.check(&id, network_changed, Instant::now()) {
             let remaining = failing.until.saturating_duration_since(Instant::now());
@@ -320,10 +340,11 @@ impl Nameserver {
                     .await;
             }
             tokio::time::sleep(FAILING_DELAY).await;
+            let after_sleep = remaining.saturating_sub(FAILING_DELAY);
             let cached = format!(
                 "error is cached for another {}",
                 crate::responder::format_go_duration_ms(
-                    (remaining.as_secs_f64() * 1000.0).round() as u64
+                    (after_sleep.as_secs_f64() * 1000.0).round() as u64
                 )
             );
             return self

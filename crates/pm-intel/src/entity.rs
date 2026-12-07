@@ -529,12 +529,13 @@ impl Entity {
     /// Updates [`Entity::blocked_by_lists`], [`Entity::blocked_entities`] and
     /// returns whether any list matched.
     pub fn match_lists(&mut self, lists: &[String]) -> bool {
+        self.blocked_by_lists.clear();
+        self.blocked_entities.clear();
+        self.lists_matched = true;
+
         if lists.is_empty() {
             return false;
         }
-
-        self.blocked_by_lists.clear();
-        self.blocked_entities.clear();
 
         let allowed: HashSet<&String> = lists.iter().collect();
         for (key, key_lists) in &self.list_occurences {
@@ -602,15 +603,34 @@ pub fn split_domain(domain: &str) -> Vec<String> {
         return vec![domain.to_string()];
     }
 
-    let prefix = &d[..d.len() - suffix.len()];
-    let labels: Vec<&str> = prefix
-        .split('.')
-        .filter(|label| !label.is_empty())
-        .collect();
+    let prefix = d[..d.len() - suffix.len()].trim_matches('.');
+    if prefix.is_empty() {
+        let mut domains = Vec::new();
+        if !icann {
+            domains.push(format!("{suffix}."));
+        }
+        return domains;
+    }
 
-    let mut domains = Vec::with_capacity(labels.len() + 1);
-    for index in 0..labels.len() {
-        domains.push(format!("{}.{}.", labels[index..].join("."), suffix));
+    let mut domains = Vec::with_capacity(4);
+    if !prefix.contains("..") {
+        let base_offset = prefix.as_ptr() as usize - d.as_ptr() as usize;
+        domains.push(format!("{}.", &d[base_offset..]));
+        for (i, b) in prefix.bytes().enumerate() {
+            if b == b'.' {
+                let start = base_offset + i + 1;
+                domains.push(format!("{}.", &d[start..]));
+            }
+        }
+    } else {
+        let labels: Vec<&str> = prefix
+            .split('.')
+            .filter(|label| !label.is_empty())
+            .collect();
+        domains.reserve(labels.len());
+        for index in 0..labels.len() {
+            domains.push(format!("{}.{}.", labels[index..].join("."), suffix));
+        }
     }
     // If the suffix is not a real TLD, but a public suffix, add it as well.
     if !icann {

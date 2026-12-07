@@ -74,8 +74,7 @@ impl Registry {
         prometheus_id: &str,
         labels: &mut BTreeMap<String, String>,
     ) -> String {
-        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
-        inner.first_metric_registered = true;
+        let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
 
         let mut metric_id = prometheus_id.trim().to_string();
         if !inner.namespace.is_empty() {
@@ -132,6 +131,9 @@ impl Registry {
 
     fn register(&self, metric: Arc<dyn Metric>) -> Result<()> {
         let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        if !inner.ready_to_register {
+            return Err(Error::TooEarly(metric.id().to_string()));
+        }
         for registered in inner.metrics.values() {
             if registered.labeled_id() == metric.labeled_id() {
                 return Err(Error::AlreadyRegistered);
@@ -148,9 +150,6 @@ impl Registry {
         inner
             .metrics
             .insert(metric.labeled_id().to_string(), Arc::clone(&metric));
-        if !inner.ready_to_register {
-            return Err(Error::TooEarly(metric.id().to_string()));
-        }
         inner.first_metric_registered = true;
         Ok(())
     }
@@ -236,25 +235,34 @@ impl Registry {
         permission: Permission,
         expertise_level: ExpertiseLevel,
     ) {
-        let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
-        for metric in inner.metrics.values() {
-            if permission >= metric.options().permission
-                && expertise_level >= metric.options().expertise_level
-            {
-                metric.write_prometheus(out);
-            }
+        let metrics: Vec<Arc<dyn Metric>> = {
+            let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
+            inner
+                .metrics
+                .values()
+                .filter(|metric| {
+                    permission >= metric.options().permission
+                        && expertise_level >= metric.options().expertise_level
+                })
+                .cloned()
+                .collect()
+        };
+        for metric in metrics {
+            metric.write_prometheus(out);
         }
     }
 
     /// Exports all metrics visible to the given permission with their values.
     pub fn export_metrics(&self, permission: Permission) -> Value {
-        let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
-        let metrics: Vec<Arc<dyn Metric>> = inner
-            .metrics
-            .values()
-            .filter(|metric| permission >= metric.options().permission)
-            .cloned()
-            .collect();
+        let metrics: Vec<Arc<dyn Metric>> = {
+            let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
+            inner
+                .metrics
+                .values()
+                .filter(|metric| permission >= metric.options().permission)
+                .cloned()
+                .collect()
+        };
         let mut export = Vec::with_capacity(metrics.len());
         for metric in metrics {
             export.push(json!({
@@ -272,13 +280,15 @@ impl Registry {
 
     /// Exports the values of all supported, visible metrics by ID.
     pub fn export_values(&self, permission: Permission, internal_only: bool) -> Value {
-        let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
-        let metrics: Vec<Arc<dyn Metric>> = inner
-            .metrics
-            .values()
-            .filter(|metric| permission >= metric.options().permission)
-            .cloned()
-            .collect();
+        let metrics: Vec<Arc<dyn Metric>> = {
+            let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
+            inner
+                .metrics
+                .values()
+                .filter(|metric| permission >= metric.options().permission)
+                .cloned()
+                .collect()
+        };
         let mut export = serde_json::Map::new();
         for metric in metrics {
             let Some(value) = metric.current_value() else {
@@ -308,10 +318,15 @@ impl Registry {
         let mut loaded = MetricsStorage::default();
         let mut found = false;
         match interface.get(key) {
-            Ok(record) => {
-                loaded = record.decode::<MetricsStorage>().unwrap_or_default();
-                found = true;
-            }
+            Ok(record) => match record.decode::<MetricsStorage>() {
+                Ok(decoded) => {
+                    loaded = decoded;
+                    found = true;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "metrics: failed to decode persisted metrics, ignoring");
+                }
+            },
             Err(pm_database::Error::NotFound) => {}
             Err(error) => {
                 tracing::warn!(%error, "metrics: failed to load persisted metrics");

@@ -29,7 +29,7 @@ impl Default for UdpProxyConfig {
     fn default() -> Self {
         Self {
             max_sessions: 10_000,
-            idle_timeout: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(300),
             cleanup_interval: Duration::from_secs(10),
         }
     }
@@ -215,12 +215,14 @@ impl UdpProxy {
 
         let mut buf = vec![0u8; 65535];
         let local_addr = self.listen_socket.local_addr()?;
+        let mut err_backoff = Duration::from_millis(5);
 
         loop {
             tokio::select! {
                 res = self.listen_socket.recv_from(&mut buf) => {
                     match res {
                         Ok((len, peer_addr)) => {
+                            err_backoff = Duration::from_millis(5);
                             let data = &buf[..len];
                             self.metrics.bytes_rx.fetch_add(len as u64, Ordering::Relaxed);
 
@@ -454,6 +456,8 @@ impl UdpProxy {
                                 break;
                             }
                             error!("udp_proxy: recv error: {}", e);
+                            tokio::time::sleep(err_backoff).await;
+                            err_backoff = (err_backoff * 2).min(Duration::from_secs(1));
                         }
                     }
                 }

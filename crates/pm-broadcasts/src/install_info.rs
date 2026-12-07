@@ -5,7 +5,7 @@ use pm_query::Query;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use pm_database::Interface;
-use pm_record::{Key, Meta, Record};
+use pm_record::{Key, Record};
 
 use crate::{Error, Result};
 
@@ -42,17 +42,17 @@ impl<'de> Deserialize<'de> for InstallInfo {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Fields {
-            #[serde(default)]
+            #[serde(default, alias = "Version")]
             version: String,
-            #[serde(default)]
+            #[serde(default, alias = "NumericVersion")]
             numeric_version: i64,
-            #[serde(default)]
+            #[serde(default, alias = "Time")]
             time: String,
-            #[serde(default)]
+            #[serde(default, alias = "NumericDate")]
             numeric_date: i64,
-            #[serde(default)]
+            #[serde(default, alias = "DaysSinceInstall")]
             days_since_install: i64,
-            #[serde(default)]
+            #[serde(default, alias = "UnixTimestamp")]
             unix_timestamp: i64,
         }
         let fields = Fields::deserialize(deserializer)?;
@@ -76,7 +76,14 @@ impl InstallInfo {
 
     /// Persists the install info, like Go `save`.
     pub fn save(&self, db: &Interface) -> Result<()> {
-        let record = Record::from_typed(Key::parse(INSTALL_INFO_DB_KEY), Meta::default(), self)?;
+        let mut meta = db
+            .get(INSTALL_INFO_DB_KEY)
+            .map(|existing| existing.meta)
+            .unwrap_or_default();
+        if meta.created == 0 && self.unix_timestamp > 0 {
+            meta.created = self.unix_timestamp;
+        }
+        let record = Record::from_typed(Key::parse(INSTALL_INFO_DB_KEY), meta, self)?;
         db.put(record)?;
         Ok(())
     }
@@ -91,9 +98,14 @@ impl InstallInfo {
         if !self.version.is_empty() && self.numeric_version > 0 {
             return;
         }
-        self.version = build_version.to_string();
         if !build_version.is_empty() {
+            self.version = build_version.to_string();
             match make_numeric_version(build_version) {
+                Ok(numeric) => self.numeric_version = numeric,
+                Err(error) => tracing::warn!(%error, "updates: failed to make numeric version"),
+            }
+        } else if !self.version.is_empty() && self.numeric_version <= 0 {
+            match make_numeric_version(&self.version) {
                 Ok(numeric) => self.numeric_version = numeric,
                 Err(error) => tracing::warn!(%error, "updates: failed to make numeric version"),
             }

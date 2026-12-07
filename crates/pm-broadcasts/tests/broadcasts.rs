@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use pm_api::{Api, AuthError, Authenticator, Request, PERMIT_ADMIN};
 use pm_broadcasts::{
-    make_numeric_version, parse_broadcast_source, BroadcastStates, BuildVersion, DirectoryFileSource,
-    LocationData, MatchingEnvironment, NoopAttachment, ResourceVersion, SimpleVersions, Broadcasts,
-    BROADCAST_NOTIFICATION_ID_PREFIX, BROADCAST_STATES_DB_KEY,
+    make_numeric_version, parse_broadcast_source, BroadcastFileSource, BroadcastStates, BuildVersion,
+    DirectoryFileSource, LocationData, MatchingEnvironment, NoopAttachment, ResourceVersion,
+    SimpleVersions, Broadcasts, BROADCAST_NOTIFICATION_ID_PREFIX, BROADCAST_STATES_DB_KEY,
 };
 use pm_database::{DatabaseInfo, Databases, Options};
 use pm_notifications::Notifications;
@@ -410,4 +410,65 @@ fn attach_to_module_is_recorded() {
         h.module.attached_notifications(),
         vec![format!("{BROADCAST_NOTIFICATION_ID_PREFIX}attached")]
     );
+}
+
+#[test]
+fn directory_file_source_rejects_path_traversal() {
+    let dir = std::env::temp_dir().join(format!(
+        "pm-broadcasts-traversal-{}-{}",
+        std::process::id(),
+        TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(dir.join("secret.txt"), b"secret").unwrap();
+    std::fs::write(sub.join("ok.txt"), b"ok").unwrap();
+
+    let source = DirectoryFileSource::new(&sub);
+    assert!(source.get_file("ok.txt").is_some());
+    assert!(source.get_file("../secret.txt").is_none());
+    assert!(source.get_file("/etc/passwd").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn install_info_preserves_created_and_non_empty_version() {
+    let databases = Arc::new(Databases::without_disk());
+    databases.register_injected("core", "core test").unwrap();
+    databases
+        .inject("core", Box::new(pm_database::MemoryStorage::new()))
+        .unwrap();
+    let db = databases.internal_interface();
+
+    let mut info = pm_broadcasts::InstallInfo {
+        version: "1.2.3".to_string(),
+        numeric_version: 0,
+        time: 1_700_000_000,
+        numeric_date: 20_231_114,
+        days_since_install: 1,
+        unix_timestamp: 1_700_000_000,
+    };
+    info.save(&db).unwrap();
+
+    // Preserves meta.created across subsequent saves and keeps version if build_version is empty.
+    info.check_all(&db, "", 1_700_086_400);
+    assert_eq!(info.version, "1.2.3");
+    assert_eq!(info.numeric_version, 1_002_003);
+    info.unix_timestamp = 1_700_086_400;
+    info.save(&db).unwrap();
+
+    let stored = db.get(pm_broadcasts::INSTALL_INFO_DB_KEY).unwrap();
+    assert_eq!(stored.meta.created, 1_700_000_000);
+
+    // Supports both PascalCase and snake_case JSON on deserialize.
+    let snake: pm_broadcasts::InstallInfo =
+        serde_json::from_str(r#"{"version":"2.0.0","numeric_version":2000000,"unix_timestamp":42}"#)
+            .unwrap();
+    assert_eq!(snake.version, "2.0.0");
+    assert_eq!(snake.numeric_version, 2_000_000);
+    let pascal: pm_broadcasts::InstallInfo =
+        serde_json::from_str(r#"{"Version":"2.0.1","NumericVersion":2000001,"UnixTimestamp":43}"#)
+            .unwrap();
+    assert_eq!(pascal.version, "2.0.1");
+    assert_eq!(pascal.numeric_version, 2_000_001);
 }

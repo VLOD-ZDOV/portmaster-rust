@@ -301,8 +301,12 @@ pub fn extract_from_exe(_bin_path: &Path) -> Result<(Option<Vec<u8>>, String)> {
 /// are directories such as `C:\Program Files\WindowsApps\`.
 pub fn winstore_app_dir(path: &str, store_paths: &[String]) -> Option<String> {
     for store_path in store_paths {
-        if let Some(rest) = path.strip_prefix(store_path) {
-            let app_dir = rest.split('\\').next().unwrap_or(rest);
+        if path
+            .get(..store_path.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(store_path))
+        {
+            let rest = &path[store_path.len()..];
+            let app_dir = rest.split(['\\', '/']).next().unwrap_or(rest);
             if !app_dir.is_empty() {
                 return Some(app_dir.to_string());
             }
@@ -521,6 +525,12 @@ mod tests {
         );
         assert_eq!(parse_winstore_app_dir("Bad_Format"), None);
         assert_eq!(winstore_app_dir(r"C:\Tools\app.exe", &paths), None);
+
+        let mixed = r"c:\program files\windowsapps\Microsoft.Office.OneNote_17.6769.57631.0_x64__8wekyb3d8bbwe\ONENOTE.EXE";
+        assert_eq!(
+            winstore_app_dir(mixed, &paths).as_deref(),
+            Some("Microsoft.Office.OneNote_17.6769.57631.0_x64__8wekyb3d8bbwe")
+        );
     }
 
     #[test]

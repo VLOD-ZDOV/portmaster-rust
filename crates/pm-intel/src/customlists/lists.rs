@@ -256,11 +256,12 @@ fn parse_line(line: &str, data: &mut ListsData) -> bool {
 
     // Try to parse an IP address.
     if let Ok(ip) = field.parse::<IpAddr>() {
-        // Zero IPs are almost always a sign of a broken list.
-        if ip.is_unspecified() {
+        let canonical = ip.to_canonical();
+        // Zero IPs (including IPv4-mapped `::ffff:0.0.0.0`) indicate a broken list.
+        if canonical.is_unspecified() {
             return false;
         }
-        data.ips.insert(ip.to_canonical());
+        data.ips.insert(canonical);
         return true;
     }
 

@@ -97,6 +97,9 @@ pub fn convert_entries(
 
         let directory = identifier.rsplit_once('/').map_or("", |(dir, _)| dir);
         let filename = identifier.rsplit_once('/').map_or(identifier.as_str(), |(_, name)| name);
+        if filename.is_empty() || filename == "." || filename == ".." || filename.contains('\\') {
+            return Err(format!("invalid artifact filename in identifier: {identifier:?}"));
+        }
         let mut platform = directory.split('/').next().unwrap_or("");
         if platform == "all" {
             platform = "";

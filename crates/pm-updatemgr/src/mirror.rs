@@ -100,12 +100,10 @@ pub fn mirror(
         let Some(url) = artifact.urls.first() else {
             return Err(format!("get artifact {}: no URLS defined", artifact.filename));
         };
-        let artifact_url = url::Url::parse(url)
-            .map_err(|error| format!("get artifact {}: invalid URL: {error}", artifact.filename))?;
-        let location = artifact_url.path().trim_start_matches('/');
+        let location = safe_mirror_location(url, &artifact.filename, "get")?;
         println!("getting {location}...");
 
-        let destination = target_dir.join(location);
+        let destination = target_dir.join(&location);
         if !artifact.sha256.is_empty() && destination.exists() {
             match pm_updates::check_sha256_sum_file_unpacked(
                 &destination,
@@ -144,21 +142,25 @@ pub fn mirror(
             .map_err(|error| format!("save artifact {location}: {error}"))?;
 
         if options.sigs {
-            let signature = fetch(client.as_ref(), &format!("{url}.sig")).ok();
-            if let Some(signature) = signature {
-                let path = match destination.extension().and_then(|ext| ext.to_str()) {
-                    Some(ext) if !ext.is_empty() => destination.with_extension(format!("{ext}.sig")),
-                    _ => {
-                        let mut name = destination.as_os_str().to_os_string();
-                        name.push(".sig");
-                        std::path::PathBuf::from(name)
+            match fetch(client.as_ref(), &format!("{url}.sig")) {
+                Ok(signature) => {
+                    let path = match destination.extension().and_then(|ext| ext.to_str()) {
+                        Some(ext) if !ext.is_empty() => {
+                            destination.with_extension(format!("{ext}.sig"))
+                        }
+                        _ => {
+                            let mut name = destination.as_os_str().to_os_string();
+                            name.push(".sig");
+                            std::path::PathBuf::from(name)
+                        }
+                    };
+                    if let Err(error) = std::fs::write(&path, &signature) {
+                        println!("    failed to write sig: {error}");
+                    } else {
+                        println!("    sig written to {}", path.display());
                     }
-                };
-                if let Err(error) = std::fs::write(&path, &signature) {
-                    println!("    failed to write sig: {error}");
-                } else {
-                    println!("    sig written to {}", path.display());
                 }
+                Err(error) => println!("    failed to fetch sig for {location}: {error}"),
             }
         }
     }
@@ -171,8 +173,27 @@ pub fn mirror(
     Ok(())
 }
 
+fn safe_mirror_location(url: &str, filename: &str, verb: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(url).map_err(|error| {
+        format!("{verb} artifact {filename}: invalid URL (required for path): {error}")
+    })?;
+    let location = parsed.path().trim_start_matches('/');
+    let rel = std::path::Path::new(location);
+    if location.is_empty()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!(
+            "{verb} artifact {filename}: unsafe location path {location:?}"
+        ));
+    }
+    Ok(location.to_string())
+}
+
 /// Verifies all artifacts of an index against local files, like Go `checkMirror`.
 pub fn check_mirror(index: &Index, target_dir: &std::path::Path) -> Result<(), String> {
+    let mut failures = Vec::new();
     for artifact in &index.artifacts {
         let Some(url) = artifact.urls.first() else {
             return Err(format!(
@@ -180,19 +201,13 @@ pub fn check_mirror(index: &Index, target_dir: &std::path::Path) -> Result<(), S
                 artifact.filename
             ));
         };
-        let parsed = url::Url::parse(url).map_err(|error| {
-            format!(
-                "check artifact {}: invalid URL (required for path): {error}",
-                artifact.filename
-            )
-        })?;
-        let location = parsed.path().trim_start_matches('/');
+        let location = safe_mirror_location(url, &artifact.filename, "check")?;
         if artifact.sha256.is_empty() {
             return Err(format!(
                 "check artifact {location}: no checksum defined, please be sure you are using v3 index"
             ));
         }
-        let destination = target_dir.join(location);
+        let destination = target_dir.join(&location);
         // Index checksums describe the unpacked bytes, just like the normal
         // download path; mirrored files stay compressed, so verify the
         // decompressed stream instead of the raw file.
@@ -202,10 +217,21 @@ pub fn check_mirror(index: &Index, target_dir: &std::path::Path) -> Result<(), S
             &artifact.sha256,
         ) {
             Ok(()) => println!("verified: {location}"),
-            Err(error) => println!("failed to verify {location}: {error}"),
+            Err(error) => {
+                println!("failed to verify {location}: {error}");
+                failures.push(format!("{location}: {error}"));
+            }
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "mirror verification failed for {} artifact(s): {}",
+            failures.len(),
+            failures.join("; ")
+        ))
+    }
 }
 
 #[cfg(test)]

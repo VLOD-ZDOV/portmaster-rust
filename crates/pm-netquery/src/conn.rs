@@ -118,7 +118,13 @@ impl Serialize for Conn {
         let extra: Option<serde_json::Value> = if self.extra_data.is_empty() {
             None
         } else {
-            Some(serde_json::from_slice(&self.extra_data).map_err(serde::ser::Error::custom)?)
+            match serde_json::from_slice(&self.extra_data) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    tracing::warn!(%error, id = %self.id, "netquery: invalid extra_data JSON, omitting");
+                    None
+                }
+            }
         };
         let ended = self.ended.map(format_rfc3339);
         let mut s = serializer.serialize_struct("Conn", 35)?;

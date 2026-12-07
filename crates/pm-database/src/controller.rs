@@ -46,6 +46,7 @@ pub trait Hook: Send + Sync {
     }
 }
 
+#[derive(Clone)]
 struct RegisteredHook {
     id: u64,
     query: Query,
@@ -276,34 +277,53 @@ impl Controller {
     }
 
     fn notify_subscribers(&self, record: &Record) {
-        let subscriptions = self.subscriptions.read().unwrap_or_else(|error| error.into_inner());
-        for subscription in subscriptions.iter() {
-            if record
-                .meta
-                .check_permission(subscription.local, subscription.internal)
-                && subscription.query.matches(record)
-            {
-                // Drop the update when the feed is full or closed, like Go's
-                // non-blocking send on the buffered subscription channel.
-                let _ = subscription.sender.try_send(record.clone());
-            }
+        let senders: Vec<_> = {
+            let subscriptions = self
+                .subscriptions
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            subscriptions
+                .iter()
+                .filter(|subscription| {
+                    record
+                        .meta
+                        .check_permission(subscription.local, subscription.internal)
+                        && subscription.query.matches(record)
+                })
+                .map(|subscription| subscription.sender.clone())
+                .collect()
+        };
+        for sender in senders {
+            // Drop the update when the feed is full or closed, like Go's
+            // non-blocking send on the buffered subscription channel.
+            let _ = sender.try_send(record.clone());
         }
     }
 
     fn run_pre_get_hooks(&self, db_key: &str) -> Result<()> {
-        let hooks = self.hooks.read().unwrap_or_else(|error| error.into_inner());
-        for registered in hooks.iter() {
-            if !registered.hook.uses_pre_get() || !registered.query.matches_key(db_key) {
-                continue;
-            }
-            registered.hook.pre_get(db_key)?;
+        let matching: Vec<_> = {
+            let hooks = self.hooks.read().unwrap_or_else(|error| error.into_inner());
+            hooks
+                .iter()
+                .filter(|registered| {
+                    registered.hook.uses_pre_get() && registered.query.matches_key(db_key)
+                })
+                .map(|registered| Arc::clone(&registered.hook))
+                .collect()
+        };
+        for hook in matching {
+            hook.pre_get(db_key)?;
         }
         Ok(())
     }
 
     fn run_post_get_hooks(&self, mut record: Record) -> Result<Record> {
-        let hooks = self.hooks.read().unwrap_or_else(|error| error.into_inner());
-        for registered in hooks.iter() {
+        let hooks = self
+            .hooks
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        for registered in hooks {
             if !registered.hook.uses_post_get() || !registered.query.matches(&record) {
                 continue;
             }
@@ -313,8 +333,12 @@ impl Controller {
     }
 
     fn run_pre_put_hooks(&self, mut record: Record) -> Result<Record> {
-        let hooks = self.hooks.read().unwrap_or_else(|error| error.into_inner());
-        for registered in hooks.iter() {
+        let hooks = self
+            .hooks
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        for registered in hooks {
             if !registered.hook.uses_pre_put() || !registered.query.matches(&record) {
                 continue;
             }

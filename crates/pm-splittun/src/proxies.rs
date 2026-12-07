@@ -28,6 +28,13 @@ pub struct Proxies {
     udp6: Mutex<Option<Arc<UdpProxy>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     ready: AtomicBool,
+    lifecycle_lock: tokio::sync::Mutex<()>,
+}
+
+impl Drop for Proxies {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl Proxies {
@@ -70,6 +77,7 @@ impl Proxies {
         queue: Arc<RequestQueue>,
         env: &dyn InterfaceEnv,
     ) -> Result<(), String> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         self.stop();
 
         let tcp_queue = Arc::clone(&queue);

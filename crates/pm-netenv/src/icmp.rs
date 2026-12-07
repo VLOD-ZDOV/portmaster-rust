@@ -145,20 +145,33 @@ pub trait IcmpSocket: Send + Sync {
 #[cfg(unix)]
 pub struct SystemIcmpSocket {
     fd: std::os::fd::OwnedFd,
+    raw: bool,
 }
 
 #[cfg(unix)]
 impl SystemIcmpSocket {
-    /// Opens a non-blocking ICMP datagram socket.
+    /// Opens a non-blocking IPv4 ICMP socket (raw first like Go `ip4:icmp`,
+    /// falling back to unprivileged ping datagram socket on EPERM/EACCES).
     pub fn new() -> Result<SystemIcmpSocket, String> {
-        let fd = socket(
+        match socket(
             AddressFamily::Inet,
-            SockType::Datagram,
+            SockType::Raw,
             SockFlag::SOCK_NONBLOCK,
             SockProtocol::Icmp,
-        )
-        .map_err(|error| format!("failed to open icmp conn: {error}"))?;
-        Ok(SystemIcmpSocket { fd })
+        ) {
+            Ok(fd) => Ok(SystemIcmpSocket { fd, raw: true }),
+            Err(nix::errno::Errno::EPERM | nix::errno::Errno::EACCES) => {
+                let fd = socket(
+                    AddressFamily::Inet,
+                    SockType::Datagram,
+                    SockFlag::SOCK_NONBLOCK,
+                    SockProtocol::Icmp,
+                )
+                .map_err(|error| format!("failed to open icmp conn: {error}"))?;
+                Ok(SystemIcmpSocket { fd, raw: false })
+            }
+            Err(error) => Err(format!("failed to open icmp conn: {error}")),
+        }
     }
 
     /// Returns the raw file descriptor for tests and diagnostics.
@@ -198,7 +211,19 @@ impl IcmpSocket for SystemIcmpSocket {
                     let remote = address
                         .map(|address| IpAddr::V4(address.ip()))
                         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-                    let Some(packet) = parse_icmp_v4(&buffer[..len]) else {
+                    let payload = if self.raw {
+                        if len < 20 {
+                            continue;
+                        }
+                        let ihl = usize::from(buffer[0] & 0x0f) * 4;
+                        if ihl < 20 || len <= ihl {
+                            continue;
+                        }
+                        &buffer[ihl..len]
+                    } else {
+                        &buffer[..len]
+                    };
+                    let Some(packet) = parse_icmp_v4(payload) else {
                         continue;
                     };
                     return Ok(Some(IcmpReply {
@@ -518,8 +543,9 @@ pub fn run_probe(
     id: u16,
     classify: impl Fn(IpAddr) -> bool,
 ) -> Result<ProbeOutcome, String> {
+    const MAX_HOPS: usize = 255;
     let mut sequence = 0u16;
-    let mut max_hops = ICMP_INITIAL_MAX_HOPS;
+    let mut max_hops = ICMP_INITIAL_MAX_HOPS.min(MAX_HOPS);
     let mut hop = 1usize;
 
     while hop <= max_hops {
@@ -571,7 +597,7 @@ pub fn run_probe(
                         if classify(reply.remote_ip) {
                             return Ok(ProbeOutcome::FoundRouter(reply.remote_ip));
                         }
-                        max_hops += 1;
+                        max_hops = (max_hops + 1).min(MAX_HOPS);
                         break;
                     }
                     IcmpV4Type::Other => continue,

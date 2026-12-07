@@ -59,8 +59,64 @@ pub enum MissingResolversState {
     NoServers,
 }
 
+const MDNS_CACHE_MAX_ENTRIES: usize = 512;
+const MDNS_CACHE_MAX_TTL_SECS: u32 = 120;
+const MDNS_CACHE_DEFAULT_TTL_SECS: u32 = 60;
+
 /// Connection of mDNS resolvers, querying local multicast DNS on 224.0.0.251:5353 (RFC 6762).
-pub struct MdnsResolverConn;
+#[derive(Default)]
+pub struct MdnsResolverConn {
+    cache: Mutex<HashMap<(String, hickory_proto::rr::RecordType), (hickory_proto::op::Message, std::time::Instant)>>,
+}
+
+impl MdnsResolverConn {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record_passive(&self, fqdn: &str, qtype: hickory_proto::rr::RecordType, msg: &hickory_proto::op::Message) {
+        if msg.answers.is_empty() {
+            return;
+        }
+        let min_ttl = msg
+            .answers
+            .iter()
+            .map(|r| r.ttl)
+            .filter(|&ttl| ttl > 0)
+            .min()
+            .unwrap_or(MDNS_CACHE_DEFAULT_TTL_SECS)
+            .min(MDNS_CACHE_MAX_TTL_SECS);
+        let expires = std::time::Instant::now() + std::time::Duration::from_secs(u64::from(min_ttl));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if cache.len() >= MDNS_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (_, exp)| *exp > now);
+            if cache.len() >= MDNS_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+        }
+        cache.insert((fqdn.to_ascii_lowercase(), qtype), (msg.clone(), expires));
+    }
+
+    fn get_cached(&self, fqdn: &str, qtype: hickory_proto::rr::RecordType) -> Option<hickory_proto::op::Message> {
+        let key = (fqdn.to_ascii_lowercase(), qtype);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if let Some((msg, expires)) = cache.get(&key) {
+            if *expires > now {
+                return Some(msg.clone());
+            }
+            cache.remove(&key);
+        }
+        None
+    }
+}
 
 /// Returns whether an mDNS reply actually belongs to the query.
 ///
@@ -111,7 +167,7 @@ fn mdns_reply_matches(
 impl ResolverConn for MdnsResolverConn {
     async fn query(&self, q: Query) -> Result<hickory_proto::op::Message, ResolveError> {
         use hickory_proto::op::Message;
-        use std::net::SocketAddr;
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
         use std::time::Duration;
         use tokio::net::UdpSocket;
         use tokio::time::timeout;
@@ -121,10 +177,25 @@ impl ResolverConn for MdnsResolverConn {
         query_msg.metadata.recursion_desired = false;
         let wire_bytes = query_msg.to_vec()?;
 
-        let v4_socket = UdpSocket::bind("0.0.0.0:0").await.ok();
-        let v6_socket = UdpSocket::bind("[::]:0").await.ok();
+        let v4_socket = match UdpSocket::bind("0.0.0.0:5353").await {
+            Ok(s) => Some(s),
+            Err(_) => UdpSocket::bind("0.0.0.0:0").await.ok(),
+        };
+        if let Some(ref s4) = v4_socket {
+            let _ = s4.join_multicast_v4(Ipv4Addr::new(224, 0, 0, 251), Ipv4Addr::UNSPECIFIED);
+        }
+        let v6_socket = match UdpSocket::bind("[::]:5353").await {
+            Ok(s) => Some(s),
+            Err(_) => UdpSocket::bind("[::]:0").await.ok(),
+        };
+        if let Some(ref s6) = v6_socket {
+            let _ = s6.join_multicast_v6(&Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb), 0);
+        }
 
         if v4_socket.is_none() && v6_socket.is_none() {
+            if let Some(cached) = self.get_cached(&q.fqdn, q.qtype) {
+                return Ok(cached);
+            }
             return Err(ResolveError::NotFound);
         }
 
@@ -143,6 +214,9 @@ impl ResolverConn for MdnsResolverConn {
         }
 
         if !any_sent {
+            if let Some(cached) = self.get_cached(&q.fqdn, q.qtype) {
+                return Ok(cached);
+            }
             return Err(ResolveError::NotFound);
         }
 
@@ -153,6 +227,9 @@ impl ResolverConn for MdnsResolverConn {
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
+                if let Some(cached) = self.get_cached(&q.fqdn, q.qtype) {
+                    return Ok(cached);
+                }
                 return Err(ResolveError::NotFound);
             }
             let remaining = deadline - now;
@@ -180,11 +257,17 @@ impl ResolverConn for MdnsResolverConn {
                     let bytes = if which == 4 { &buf4[..n] } else { &buf6[..n] };
                     if let Ok(reply) = Message::from_vec(bytes) {
                         if mdns_reply_matches(&reply, &q.fqdn, q.qtype, query_id) {
+                            self.record_passive(&q.fqdn, q.qtype, &reply);
                             return Ok(reply);
                         }
                     }
                 }
-                _ => return Err(ResolveError::NotFound),
+                _ => {
+                    if let Some(cached) = self.get_cached(&q.fqdn, q.qtype) {
+                        return Ok(cached);
+                    }
+                    return Err(ResolveError::NotFound);
+                }
             }
         }
     }
@@ -209,6 +292,25 @@ pub struct EnvResolverConn {
     env: Arc<dyn Environment>,
 }
 
+fn internal_special_use_soa() -> hickory_proto::rr::Record {
+    use hickory_proto::rr::{rdata::SOA, Name, RData, Record};
+    use std::str::FromStr;
+
+    Record::from_rdata(
+        Name::from_str(INTERNAL_SPECIAL_USE_DOMAIN).expect("valid internal special-use TLD"),
+        17,
+        RData::SOA(SOA::new(
+            Name::from_str("localhost.").expect("valid mname"),
+            Name::from_str("none.localhost.").expect("valid rname"),
+            0,
+            0,
+            0,
+            0,
+            0,
+        )),
+    )
+}
+
 #[async_trait]
 impl ResolverConn for EnvResolverConn {
     async fn query(&self, q: Query) -> Result<hickory_proto::op::Message, ResolveError> {
@@ -222,18 +324,34 @@ impl ResolverConn for EnvResolverConn {
         let mut msg = hickory_proto::op::Message::new(0, MessageType::Response, OpCode::Query);
         msg.metadata.authoritative = true;
 
+        if q.qtype == RecordType::SOA && fqdn == INTERNAL_SPECIAL_USE_DOMAIN {
+            msg.add_answer(internal_special_use_soa());
+            msg.metadata.response_code = ResponseCode::NoError;
+            return Ok(msg);
+        }
+
         if fqdn == ROUTER_DOMAIN || fqdn == CAPTIVE_PORTAL_DOMAIN {
-            let nameservers = self.env.nameservers();
-            let mut ips: Vec<IpAddr> = nameservers.into_iter().map(|ns| ns.ip).collect();
+            let ips: Vec<IpAddr> = if fqdn == ROUTER_DOMAIN {
+                self.env.gateways()
+            } else {
+                vec![self
+                    .env
+                    .captive_portal_ip()
+                    .unwrap_or_else(|| IpAddr::V4(pm_netenv::PORTAL_TEST_IP))]
+            };
             if ips.is_empty() {
-                ips.push(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1)));
+                msg.metadata.response_code = ResponseCode::NXDomain;
+                msg.add_authority(internal_special_use_soa());
+                return Ok(msg);
             }
             let Ok(name) = Name::from_str(&q.fqdn) else {
-                return Err(ResolveError::NotFound);
+                msg.metadata.response_code = ResponseCode::NXDomain;
+                msg.add_authority(internal_special_use_soa());
+                return Ok(msg);
             };
             let mut answers = Vec::new();
             for ip in ips {
-                match ip {
+                match ip.to_canonical() {
                     IpAddr::V4(v4) if q.qtype == RecordType::A || q.qtype == RecordType::ANY => {
                         answers.push(hickory_proto::rr::Record::from_rdata(
                             name.clone(),
@@ -258,13 +376,12 @@ impl ResolverConn for EnvResolverConn {
                 msg.metadata.response_code = ResponseCode::NoError;
                 return Ok(msg);
             }
-            // The name exists but has no record of the requested type: reply
-            // NODATA, not NXDOMAIN. NXDOMAIN would let dual-stack clients
-            // negatively cache the whole name (RFC 2308) and skip the A lookup
-            // after an empty AAAA answer.
             msg.metadata.response_code = match q.qtype {
                 RecordType::A | RecordType::AAAA | RecordType::ANY => ResponseCode::NoError,
-                _ => ResponseCode::NXDomain,
+                _ => {
+                    msg.add_authority(internal_special_use_soa());
+                    ResponseCode::NXDomain
+                }
             };
             return Ok(msg);
         }
@@ -275,6 +392,7 @@ impl ResolverConn for EnvResolverConn {
             || fqdn.ends_with(INTERNAL_SPECIAL_USE_SUBDOMAIN_SUFFIX)
         {
             msg.metadata.response_code = ResponseCode::NXDomain;
+            msg.add_authority(internal_special_use_soa());
             return Ok(msg);
         }
 
@@ -383,7 +501,7 @@ impl ResolverService {
         let env_conn: Arc<dyn ResolverConn> = Arc::new(EnvResolverConn {
             env: Arc::clone(&env),
         });
-        let mdns_conn: Arc<dyn ResolverConn> = Arc::new(MdnsResolverConn);
+        let mdns_conn: Arc<dyn ResolverConn> = Arc::new(MdnsResolverConn::new());
         ResolverService {
             inner: Arc::new(Inner {
                 settings,

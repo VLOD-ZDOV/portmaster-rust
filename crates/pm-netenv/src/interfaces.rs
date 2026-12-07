@@ -164,7 +164,6 @@ impl InterfaceCache {
             return Ok(());
         }
 
-        self.flag.refresh();
         let interfaces = match self.source.interfaces() {
             Ok(interfaces) => interfaces,
             Err(error) => {
@@ -173,6 +172,7 @@ impl InterfaceCache {
                 return Err(format!("failed to enumerate network interfaces: {error}"));
             }
         };
+        self.flag.refresh();
 
         let mut entries = Vec::with_capacity(interfaces.len());
         for interface in interfaces {
@@ -215,7 +215,7 @@ impl InterfaceCache {
     /// Returns whether the cache is populated and current.
     fn is_ready(&self) -> bool {
         let state = self.cache.read().unwrap_or_else(|error| error.into_inner());
-        state.entries.is_some() && !self.needs_refresh()
+        state.entries.is_some() && state.last_error.is_none() && !self.needs_refresh()
     }
 
     fn needs_refresh(&self) -> bool {
@@ -315,14 +315,14 @@ impl InterfaceCache {
         }
 
         self.ensure()?;
-        physical.last_refresh = Some(Instant::now());
-        self.flag.refresh();
 
         let ipv4_routes = self
             .source
             .ipv4_default_routes()
             .map_err(|error| format!("reading IPv4 routing table: {error}"))?;
         let ipv6_routes = self.source.ipv6_default_routes();
+        physical.last_refresh = Some(Instant::now());
+        self.flag.refresh();
         let entries = self.snapshot();
 
         let for_ipv4 = pick_route(

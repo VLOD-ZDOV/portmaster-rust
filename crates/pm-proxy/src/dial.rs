@@ -26,16 +26,18 @@ pub(crate) fn local_ip_for(
     let Some(binding) = binding else {
         return Ok(None);
     };
-    let Some(ip) = binding.ip else {
-        return Ok(None);
-    };
-    if same_ip_version(ip, remote_ip) {
-        return Ok(Some(ip));
+    if let Some(ip) = binding.ip {
+        if same_ip_version(ip, remote_ip) {
+            return Ok(Some(ip));
+        }
     }
     if let Some(alt) = binding.alt_ip {
         if same_ip_version(alt, remote_ip) {
             return Ok(Some(alt));
         }
+    }
+    if binding.ip.is_none() && binding.alt_ip.is_none() {
+        return Ok(None);
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -73,8 +75,25 @@ pub(crate) async fn connect_tcp(
     // The Go port is a no-op on non-Linux platforms.
     #[cfg(target_os = "linux")]
     {
-        if let Some(iface) = binding.and_then(|b| b.interface.as_deref()) {
+        if let Some(iface) = binding
+            .and_then(|b| b.interface.as_deref())
+            .filter(|iface| !iface.is_empty())
+        {
             socket2::SockRef::from(&socket).bind_device(Some(iface.as_bytes()))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        if let Some(if_index) = binding
+            .and_then(|b| b.interface_index)
+            .filter(|&idx| idx != 0)
+        {
+            pm_winplatform::iphelper::bind_socket_to_interface(
+                socket.as_raw_socket() as usize,
+                remote.ip().is_ipv6(),
+                if_index,
+            )?;
         }
     }
 
@@ -123,8 +142,25 @@ pub(crate) async fn connect_udp(
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(iface) = binding.and_then(|b| b.interface.as_deref()) {
+        if let Some(iface) = binding
+            .and_then(|b| b.interface.as_deref())
+            .filter(|iface| !iface.is_empty())
+        {
             socket.bind_device(Some(iface.as_bytes()))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        if let Some(if_index) = binding
+            .and_then(|b| b.interface_index)
+            .filter(|&idx| idx != 0)
+        {
+            pm_winplatform::iphelper::bind_socket_to_interface(
+                socket.as_raw_socket() as usize,
+                remote.ip().is_ipv6(),
+                if_index,
+            )?;
         }
     }
 

@@ -35,23 +35,24 @@ fn feed(mut file: File, mut update: impl FnMut(&[u8])) -> io::Result<()> {
 /// lowercase hex encoding of the digest, exactly like Go's
 /// `hex.EncodeToString`.
 pub fn hash_file(path: &str, algorithm: &str) -> Result<String, HashError> {
-    let file = File::open(path)?;
-
     match algorithm {
         "md5" => {
             use md5::{Digest, Md5};
+            let file = File::open(path)?;
             let mut hasher = Md5::new();
             feed(file, |chunk| hasher.update(chunk))?;
             Ok(hex::encode(hasher.finalize()))
         }
         "sha1" => {
             use sha1::{Digest, Sha1};
+            let file = File::open(path)?;
             let mut hasher = Sha1::new();
             feed(file, |chunk| hasher.update(chunk))?;
             Ok(hex::encode(hasher.finalize()))
         }
         "sha256" => {
             use sha2::{Digest, Sha256};
+            let file = File::open(path)?;
             let mut hasher = Sha256::new();
             feed(file, |chunk| hasher.update(chunk))?;
             Ok(hex::encode(hasher.finalize()))

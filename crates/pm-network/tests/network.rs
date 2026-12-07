@@ -759,7 +759,7 @@ fn concurrent_active_and_save_no_ab_ba_deadlock() {
                 for shared in conns_c.iter() {
                     let mut conn = shared.lock().unwrap();
                     conn.ended = if count % 2 == 0 { 12345 } else { 0 };
-                    net_c.save_locked(&shared, &mut conn);
+                    net_c.save_locked(shared, &mut conn);
                 }
                 count += 1;
             }
@@ -794,4 +794,19 @@ fn cleaner_keeps_in_flight_dns_connections_with_ended_zero() {
     setup.clock.advance(20 * 60);
     setup.network.clean_connections();
     assert!(setup.network.get_dns_connection("dns-pending").is_some());
+}
+
+#[test]
+fn cleaner_keeps_active_inbound_connection_alive() {
+    let (setup, _) = with_network();
+    let info = packet(6, "198.51.100.10", 55555, "192.168.1.5", 8080, true);
+    setup.resolver.pids.lock().unwrap().insert(8080, 4242);
+    let shared = setup.network.new_connection_from_first_packet(&info);
+    setup.network.save(&shared);
+
+    setup.resolver.alive.lock().unwrap().insert(8080, true);
+    setup.clock.advance(30);
+    let active = setup.network.clean_connections();
+    assert!(active.contains(&4242));
+    assert_eq!(shared.lock().unwrap().ended, 0);
 }

@@ -57,10 +57,19 @@ pub fn notify_network_change() {
 }
 
 /// A flag that observes a [`NetworkChangeSource`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct NetworkChangeFlag {
     generation: Arc<AtomicU64>,
     seen: Arc<AtomicU64>,
+}
+
+impl Clone for NetworkChangeFlag {
+    fn clone(&self) -> Self {
+        NetworkChangeFlag {
+            generation: Arc::clone(&self.generation),
+            seen: Arc::new(AtomicU64::new(self.seen.load(Ordering::SeqCst))),
+        }
+    }
 }
 
 impl NetworkChangeFlag {
@@ -82,10 +91,16 @@ impl NetworkChangeFlag {
 }
 
 /// A source with one flag, for tests.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FlagPair {
     source: NetworkChangeSource,
     flag: NetworkChangeFlag,
+}
+
+impl Default for FlagPair {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FlagPair {

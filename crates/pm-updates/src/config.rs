@@ -52,6 +52,9 @@ pub struct UpdaterConfig {
     pub post_upgrade_commands: Vec<UpdateCommandConfig>,
     /// Optional GitHub repository (`owner/repo`) to check for releases instead of index files.
     pub github_repo: Option<String>,
+    /// Explicitly allow unverified indexes when no trust store is configured
+    /// (used by standalone download tools like `updatemgr download`).
+    pub allow_unverified: bool,
 }
 
 /// An obvious configuration error.

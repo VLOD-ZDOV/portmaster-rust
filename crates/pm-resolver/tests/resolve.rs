@@ -640,7 +640,9 @@ async fn special_domains_follow_rfc6761_and_settings() {
     assert_eq!(err.error, QueryError::Invalid);
     assert!(err.error.is_not_found());
 
-    // The environment resolver synthesizes the router address.
+    // The environment resolver synthesizes the router address from gateways.
+    h.env
+        .update(|s| s.gateways = vec![std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))]);
     let ok = h
         .service
         .resolve(q("router.local.portmaster.home.arpa"))
@@ -842,4 +844,25 @@ async fn nameserver_helpers() {
         search: vec![],
     };
     h.service.force_resolver_reconnect().await;
+}
+
+#[tokio::test]
+async fn env_resolver_answers_are_not_cached() {
+    let h = Harness::new(&[A_URL]);
+    h.env
+        .update(|s| s.gateways = vec![std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))]);
+    let rr = h
+        .service
+        .resolve(q("router.local.portmaster.home.arpa"))
+        .await
+        .unwrap();
+    assert_eq!(rr.domain, "router.local.portmaster.home.arpa.");
+    assert!(!rr.answer.is_empty());
+    assert!(
+        h.service
+            .store()
+            .get("router.local.portmaster.home.arpa.", "A")
+            .is_err(),
+        "environment answers must not be cached in rr cache"
+    );
 }

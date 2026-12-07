@@ -90,6 +90,13 @@ fn special_profile_id_for(process: &Process) -> Option<&'static str> {
     if RESOLVER_PATHS.contains(&process.path.as_str()) {
         return Some(SYSTEM_RESOLVER_PROFILE_ID);
     }
+    if process
+        .tags
+        .iter()
+        .any(|t| t.key == "svchost" && t.value.eq_ignore_ascii_case("Dnscache"))
+    {
+        return Some(SYSTEM_RESOLVER_PROFILE_ID);
+    }
     None
 }
 
@@ -98,7 +105,43 @@ fn special_profile_id_for(process: &Process) -> Option<&'static str> {
 /// the process carries no profile-defining tag.
 fn tag_profile_for(process: &Process) -> Option<Profile> {
     let md = process.matching_data();
-    // Order mirrors Go's tag registry: appimage, flatpak, interpreter, snap.
+    let path = md.path().to_string();
+
+    if let Some(app_name_tag) = md.tags().iter().find(|tag| tag.key == "winstore-app-name") {
+        let name = if app_name_tag.value.is_empty() {
+            pm_profile::binmeta::generate_binary_name_from_path(&path)
+        } else {
+            app_name_tag.value.clone()
+        };
+        let mut fingerprints = vec![Fingerprint::new(
+            FINGERPRINT_TYPE_TAG,
+            "winstore-app-name",
+            FINGERPRINT_OPERATION_EQUALS,
+            &app_name_tag.value,
+        )];
+        if let Some(pub_tag) = md
+            .tags()
+            .iter()
+            .find(|tag| tag.key == "winstore-publisher-id")
+        {
+            fingerprints.push(Fingerprint::new(
+                FINGERPRINT_TYPE_TAG,
+                "winstore-publisher-id",
+                FINGERPRINT_OPERATION_EQUALS,
+                &pub_tag.value,
+            ));
+        }
+        return Some(Profile::new(Profile {
+            source: SOURCE_LOCAL.to_string(),
+            name,
+            presentation_path: path.clone(),
+            use_presentation_path: !path.is_empty(),
+            fingerprints,
+            ..Profile::default()
+        }));
+    }
+
+    // Order mirrors Go's tag registry: appimage, flatpak, interpreter, snap, svchost.
     let (key, value) = [
         "app-image-path",
         "app-image-mount-id",
@@ -109,11 +152,11 @@ fn tag_profile_for(process: &Process) -> Option<Profile> {
         "ruby-script",
         "nodejs-script",
         "snap-name",
+        "svchost",
         "ip",
     ]
     .into_iter()
     .find_map(|key| md.tags().iter().find(|tag| tag.key == key).map(|t| (key, t.value.clone())))?;
-    let path = md.path().to_string();
     let name = if value.is_empty() {
         pm_profile::binmeta::generate_binary_name_from_path(&path)
     } else {
@@ -146,7 +189,40 @@ pub struct CoreProfiles {
     zapret_pids: Arc<RwLock<std::collections::HashSet<u32>>>,
 }
 
+/// Maximum cached layered profile entries before evicting exited/stale entries.
+const MAX_LAYERED_CACHE: usize = 2048;
+
 impl CoreProfiles {
+    fn insert_layered_cached(&self, key: String, layered: Arc<LayeredProfile>) {
+        let process_cache = self
+            .process_cache
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let mut cache = self
+            .layered
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= MAX_LAYERED_CACHE && !cache.contains_key(&key) {
+            if let Some(ref pcache) = process_cache {
+                let alive_keys: std::collections::HashSet<String> = pcache
+                    .all()
+                    .into_values()
+                    .map(|p| p.key().to_string())
+                    .collect();
+                cache.retain(|k, _| alive_keys.contains(k));
+            }
+            if cache.len() >= MAX_LAYERED_CACHE {
+                let target_drop = cache.len() / 2;
+                let drop_keys: Vec<String> = cache.keys().take(target_drop).cloned().collect();
+                for k in drop_keys {
+                    cache.remove(&k);
+                }
+            }
+        }
+        cache.insert(key, layered);
+    }
+
     /// Loads all local profiles from the `core` database.
     pub fn new(
         config: Arc<Config>,
@@ -287,10 +363,7 @@ impl CoreProfiles {
                     &self.config,
                     &self.global,
                 ));
-                self.layered
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(key, Arc::clone(&layered));
+                self.insert_layered_cached(key, Arc::clone(&layered));
                 return Some(layered);
             }
         }
@@ -366,10 +439,7 @@ impl CoreProfiles {
             &self.config,
             &self.global,
         ));
-        self.layered
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key, Arc::clone(&layered));
+        self.insert_layered_cached(key, Arc::clone(&layered));
         Some(layered)
     }
 
@@ -1693,19 +1763,32 @@ impl Firewall {
 
         let (tx, mut rx) = mpsc::channel::<pm_interception::queue::QueuedPacket>(16384);
         let mut queues = Vec::new();
-        for (number, inbound) in [
-            (iptables::QUEUE_V4_OUT, false),
-            (iptables::QUEUE_V4_IN, true),
-        ] {
-            queues.push(pm_interception::queue::start(number, inbound, tx.clone())?);
-        }
-        if self.env.ipv6_enabled() {
-            for (number, inbound) in [
-                (iptables::QUEUE_V6_OUT, false),
-                (iptables::QUEUE_V6_IN, true),
-            ] {
-                queues.push(pm_interception::queue::start(number, inbound, tx.clone())?);
+        let mut start_queue = |number: u16, inbound: bool| -> anyhow::Result<()> {
+            match pm_interception::queue::start(number, inbound, tx.clone()) {
+                Ok(handle) => {
+                    queues.push(handle);
+                    Ok(())
+                }
+                Err(error) => Err(anyhow::anyhow!("start nfqueue {number}: {error}")),
             }
+        };
+        let queue_res = (|| -> anyhow::Result<()> {
+            start_queue(iptables::QUEUE_V4_OUT, false)?;
+            start_queue(iptables::QUEUE_V4_IN, true)?;
+            if ipv6 {
+                start_queue(iptables::QUEUE_V6_OUT, false)?;
+                start_queue(iptables::QUEUE_V6_IN, true)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = queue_res {
+            drop(queues);
+            if ipv6 {
+                let _ = iptables::deactivate(&Cmd::v6(), iptables::ONCE, iptables::V6_CHAINS);
+            }
+            let _ = iptables::deactivate(&Cmd::v4(), iptables::ONCE, iptables::V4_CHAINS);
+            self.started.store(false, Ordering::SeqCst);
+            return Err(error);
         }
         drop(tx);
 
@@ -2055,13 +2138,18 @@ impl Firewall {
 }
 
 #[cfg(target_os = "linux")]
+type ConntrackKey = (u8, IpAddr, u16, IpAddr, u16);
+#[cfg(target_os = "linux")]
+type ConntrackBytes = (u64, u64);
+
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct BandwidthPoller {
     ct: Option<pm_interception::conntrack::Conntrack>,
     diag: Option<pm_interception::sockdiag::SockDiag>,
     ct_entries: Vec<pm_interception::conntrack::CounterEntry>,
     sock_entries: Vec<pm_interception::sockdiag::TcpCounter>,
-    ct_table: std::collections::HashMap<(u8, IpAddr, u16, IpAddr, u16), (u64, u64)>,
+    ct_table: std::collections::HashMap<ConntrackKey, ConntrackBytes>,
     sock_table: std::collections::HashMap<(IpAddr, u16, IpAddr, u16), (u64, u64)>,
     updates: Vec<BandwidthUpdate>,
     dirty: Vec<pm_network::SharedConnection>,
@@ -2672,5 +2760,83 @@ mod tests {
             *guard = CancellationToken::new();
         }
         assert!(!cancel.lock().unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn core_profiles_layered_cache_is_bounded() {
+        let config = Config::new();
+        pm_profile::options::register_options(&config).unwrap();
+        let global = Arc::new(GlobalProfileConfig::new(&config));
+        let databases = Arc::new(pm_database::Databases::without_disk());
+        databases.register_injected("core", "core").unwrap();
+        databases
+            .inject("core", Box::new(pm_database::MemoryStorage::new()))
+            .unwrap();
+        let store = ProfileStore::new(databases.internal_interface());
+        let profiles = CoreProfiles::new(
+            config.clone(),
+            global.clone(),
+            store,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(RwLock::new(std::collections::HashSet::new())),
+        )
+        .unwrap();
+
+        let dummy_profile = Arc::new(Profile::new(Profile {
+            source: pm_profile::SOURCE_LOCAL.to_string(),
+            name: "test".to_string(),
+            ..Profile::default()
+        }));
+        let lp = Arc::new(LayeredProfile::new(dummy_profile, &config, &global));
+        for idx in 0..(MAX_LAYERED_CACHE + 250) {
+            profiles.insert_layered_cached(format!("proc-{idx}"), Arc::clone(&lp));
+        }
+        assert!(profiles.layered.read().unwrap().len() <= MAX_LAYERED_CACHE);
+    }
+
+    #[test]
+    fn windows_svchost_and_winstore_tag_profiles() {
+        let mut dns_proc = Process::empty("dns-1");
+        dns_proc.pid = 4242;
+        dns_proc.path = r"C:\Windows\System32\svchost.exe".to_string();
+        dns_proc.tags.push(pm_process::Tag {
+            key: "svchost".to_string(),
+            value: "dnscache".to_string(),
+        });
+        assert_eq!(
+            special_profile_id_for(&dns_proc),
+            Some(SYSTEM_RESOLVER_PROFILE_ID)
+        );
+
+        let mut bits_proc = Process::empty("bits-1");
+        bits_proc.pid = 4243;
+        bits_proc.path = r"C:\Windows\System32\svchost.exe".to_string();
+        bits_proc.tags.push(pm_process::Tag {
+            key: "svchost".to_string(),
+            value: "BITS".to_string(),
+        });
+        let bits_profile = tag_profile_for(&bits_proc).expect("svchost tag profile");
+        assert_eq!(bits_profile.name, "BITS");
+        assert_eq!(bits_profile.fingerprints.len(), 1);
+        assert_eq!(bits_profile.fingerprints[0].key, "svchost");
+        assert_eq!(bits_profile.fingerprints[0].value, "BITS");
+
+        let mut uwp_proc = Process::empty("uwp-1");
+        uwp_proc.pid = 4244;
+        uwp_proc.path = r"C:\Program Files\WindowsApps\App_1.0\app.exe".to_string();
+        uwp_proc.tags.push(pm_process::Tag {
+            key: "winstore-app-name".to_string(),
+            value: "Microsoft.WindowsStore".to_string(),
+        });
+        uwp_proc.tags.push(pm_process::Tag {
+            key: "winstore-publisher-id".to_string(),
+            value: "8wekyb3d8bbwe".to_string(),
+        });
+        let uwp_profile = tag_profile_for(&uwp_proc).expect("winstore tag profile");
+        assert_eq!(uwp_profile.name, "Microsoft.WindowsStore");
+        assert_eq!(uwp_profile.fingerprints.len(), 2);
+        assert_eq!(uwp_profile.fingerprints[0].key, "winstore-app-name");
+        assert_eq!(uwp_profile.fingerprints[1].key, "winstore-publisher-id");
+        assert_eq!(uwp_profile.fingerprints[1].value, "8wekyb3d8bbwe");
     }
 }

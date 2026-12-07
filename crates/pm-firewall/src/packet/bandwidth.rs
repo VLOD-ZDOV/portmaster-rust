@@ -24,7 +24,10 @@ pub struct BandwidthUpdate {
 
 impl HandlerCore {
     fn apply_bandwidth_update(&self, update: &BandwidthUpdate) -> Option<(bool, String, String, String, u64, u64)> {
-        if update.bytes_received == 0 && update.bytes_sent == 0 {
+        if update.method == BandwidthMethod::Additive
+            && update.bytes_received == 0
+            && update.bytes_sent == 0
+        {
             return None;
         }
         let shared = self.network.get_connection(&update.conn_id)?;

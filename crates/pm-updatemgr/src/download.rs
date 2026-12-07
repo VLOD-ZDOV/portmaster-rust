@@ -7,16 +7,27 @@ use pm_updates::{HttpClient, HttpsClient, Updater, UpdaterConfig};
 
 /// Current platform in Go's `GOOS_GOARCH` form.
 pub fn current_platform() -> String {
-    format!("{}_{}", std::env::consts::OS, std::env::consts::ARCH)
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        "arm" => "arm",
+        other => other,
+    };
+    format!("{}_{arch}", std::env::consts::OS)
 }
 
+static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> {
+    let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "portmaster-updatemgr-{prefix}-{}-{}",
+        "portmaster-updatemgr-{prefix}-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.subsec_nanos())
+            .map_or(0, |elapsed| elapsed.subsec_nanos()),
+        seq
     ));
     std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
     Ok(path)
@@ -46,6 +57,7 @@ pub fn download(index_url: &str, target_dir: &std::path::Path, platform: &str) -
         auto_apply: false,
         needs_restart: false,
         notify: false,
+        allow_unverified: true,
         ..UpdaterConfig::default()
     };
 
@@ -67,7 +79,7 @@ mod tests {
     fn platform_has_go_shape() {
         let platform = current_platform();
         assert!(platform.contains('_'), "{platform}");
-        assert!(platform.contains('_'), "{platform}");
+        assert!(!platform.contains("x86_64"), "{platform}");
     }
 
     #[test]

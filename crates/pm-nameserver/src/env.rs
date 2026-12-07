@@ -55,8 +55,8 @@ impl ServerEnv for SystemEnv {
         self.hostname.clone()
     }
 
-    /// An IP is this device's if a socket can be bound to it. Loopback is
-    /// always local and multicast never is, like in Go.
+    /// Checks assigned host interfaces first, falling back to `UdpSocket::bind`
+    /// only if interface enumeration fails.
     fn is_my_ip(&self, ip: IpAddr) -> Result<bool, String> {
         let ip = ip.to_canonical();
         if ip.is_loopback() {
@@ -64,6 +64,9 @@ impl ServerEnv for SystemEnv {
         }
         if ip.is_multicast() {
             return Ok(false);
+        }
+        if let Ok(mine) = pm_netenv::network().addresses.is_my_ip(ip) {
+            return Ok(mine);
         }
         Ok(UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok())
     }

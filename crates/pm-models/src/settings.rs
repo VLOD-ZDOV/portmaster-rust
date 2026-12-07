@@ -1,26 +1,72 @@
 //! Configuration setting and quick-setting data models.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::protocol::RecordMeta;
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Type of a configuration option value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
-#[derive(Default)]
 pub enum OptionType {
-    #[serde(rename = "any")]
     Any = 0,
-    #[serde(rename = "string")]
     #[default]
     String = 1,
-    #[serde(rename = "[]string")]
     StringArray = 2,
-    #[serde(rename = "int")]
     Int = 3,
-    #[serde(rename = "bool")]
     Bool = 4,
+}
+
+impl Serialize for OptionType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for OptionType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptionTypeVisitor;
+        impl<'de> serde::de::Visitor<'de> for OptionTypeVisitor {
+            type Value = OptionType;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an option type integer (0..=4) or string")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match v {
+                    0 => Ok(OptionType::Any),
+                    1 => Ok(OptionType::String),
+                    2 => Ok(OptionType::StringArray),
+                    3 => Ok(OptionType::Int),
+                    4 => Ok(OptionType::Bool),
+                    _ => Err(E::custom(format!("unknown OptionType: {v}"))),
+                }
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map_err(|_| E::custom(format!("unknown OptionType: {v}")))
+                    .and_then(|u| self.visit_u64(u))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "any" => Ok(OptionType::Any),
+                    "string" => Ok(OptionType::String),
+                    "[]string" => Ok(OptionType::StringArray),
+                    "int" => Ok(OptionType::Int),
+                    "bool" => Ok(OptionType::Bool),
+                    _ => Err(E::custom(format!("unknown OptionType: {v}"))),
+                }
+            }
+        }
+        deserializer.deserialize_any(OptionTypeVisitor)
+    }
 }
 
 
@@ -110,9 +156,9 @@ pub struct Setting {
     pub expertise_level: u8,
     #[serde(rename = "ReleaseLevel", default)]
     pub release_level: u8,
-    #[serde(rename = "Annotations", default)]
+    #[serde(rename = "Annotations", default, deserialize_with = "deserialize_null_default")]
     pub annotations: SettingAnnotations,
-    #[serde(rename = "PossibleValues", default)]
+    #[serde(rename = "PossibleValues", default, deserialize_with = "deserialize_null_default")]
     pub possible_values: Vec<PossibleValue>,
     #[serde(rename = "RequiresRestart", default)]
     pub requires_restart: bool,

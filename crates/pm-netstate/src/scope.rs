@@ -59,7 +59,7 @@ impl<'de> Deserialize<'de> for IpScope {
 
 /// Returns the network scope of the given IP address.
 pub fn ip_scope(ip: IpAddr) -> IpScope {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(ip) => scope_v4(ip),
         IpAddr::V6(ip) => scope_v6(ip),
     }
@@ -171,5 +171,13 @@ mod tests {
         assert_eq!(scope("ff05::1"), IpScope::LocalMulticast);
         assert_eq!(scope("ff0e::1"), IpScope::GlobalMulticast);
         assert_eq!(scope("2001:db8::1"), IpScope::Global);
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_uses_v4_scope() {
+        let scope = |ip: &str| ip_scope(ip.parse().unwrap());
+        assert_eq!(scope("::ffff:127.0.0.1"), IpScope::HostLocal);
+        assert_eq!(scope("::ffff:192.168.1.1"), IpScope::SiteLocal);
+        assert_eq!(scope("::ffff:0.0.0.0"), IpScope::LocalMulticast);
     }
 }

@@ -41,8 +41,17 @@ pub fn load<T: DeserializeOwned>(data: &[u8]) -> Result<(T, u8)> {
     if format != GZIP {
         return Err(Error::IncompatibleFormat);
     }
+    const MAX_GZIP_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
     let mut buf = Vec::new();
-    flate2::read::MultiGzDecoder::new(payload).read_to_end(&mut buf)?;
+    flate2::read::MultiGzDecoder::new(payload)
+        .take((MAX_GZIP_DECOMPRESS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_GZIP_DECOMPRESS_BYTES {
+        return Err(Error::Gzip(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompressed DSD payload exceeds size limit",
+        )));
+    }
     let (inner, inner_payload) = split_format(&buf)?;
     Ok((load_as_format(inner_payload, inner)?, inner))
 }

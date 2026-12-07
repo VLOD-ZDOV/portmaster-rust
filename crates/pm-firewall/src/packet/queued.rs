@@ -161,8 +161,10 @@ impl QueuedPacket for NfqPacket {
     }
 
     fn set_verdict(&self, verdict: Verdict) -> Result<(), VerdictError> {
-        let mut guard = self.verdict.lock();
-        let handle = guard.take().ok_or(VerdictError::AlreadySet)?;
+        let handle = {
+            let mut guard = self.verdict.lock();
+            guard.take().ok_or(VerdictError::AlreadySet)?
+        };
         self.set.store(true, Ordering::Release);
         handle.set(verdict.mark(&self.facts));
         if let Some(recorder) = &self.metrics {

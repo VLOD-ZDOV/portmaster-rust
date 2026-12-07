@@ -97,6 +97,8 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
         }),
     )?;
 
+    static NEXT_CUSTOM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     let profs = Arc::clone(zapret);
     api.register_endpoint(
         Endpoint::new(
@@ -108,10 +110,11 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
         .with_write(PERMIT_ADMIN)
         .with_write_method("POST")
         .with_struct(move |req| {
-            if req.method.eq_ignore_ascii_case("POST") {
+            if req.effective_method.eq_ignore_ascii_case("POST") {
                 let mut profile: ZapretProfile = req.body_json()?;
                 if profile.id.trim().is_empty() {
-                    profile.id = format!("custom-{}", crate::now_unix());
+                    let seq = NEXT_CUSTOM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    profile.id = format!("custom-{}-{seq}", crate::now_unix());
                 }
                 let saved = profs.save_custom_profile(profile).map_err(crate::Error::api)?;
                 return serde_json::to_value(saved).map_err(pm_api::ApiError::Json);
@@ -128,20 +131,26 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
             "Updates or deletes a custom Zapret strategy profile.",
         )
         .with_write(PERMIT_ADMIN)
-        .with_write_method("PUT")
-        .with_write_method("DELETE")
         .with_struct(move |req| {
             let id = req.param("id").unwrap_or_default().to_string();
-            if req.method.eq_ignore_ascii_case("DELETE") {
-                prof_item.delete_custom_profile(&id).map_err(crate::Error::api)?;
-                return Ok(json!({ "deleted": id }));
+            match req.effective_method.as_str() {
+                "DELETE" => {
+                    prof_item.delete_custom_profile(&id).map_err(crate::Error::api)?;
+                    Ok(json!({ "deleted": id }))
+                }
+                "PUT" => {
+                    let mut profile: ZapretProfile = req.body_json()?;
+                    profile.id = id;
+                    let saved = prof_item
+                        .save_custom_profile(profile)
+                        .map_err(crate::Error::api)?;
+                    serde_json::to_value(saved).map_err(pm_api::ApiError::Json)
+                }
+                method => Err(pm_api::ApiError::WithStatus {
+                    status: 405,
+                    message: format!("method {method} is not supported"),
+                }),
             }
-            let mut profile: ZapretProfile = req.body_json()?;
-            profile.id = id;
-            let saved = prof_item
-                .save_custom_profile(profile)
-                .map_err(crate::Error::api)?;
-            serde_json::to_value(saved).map_err(pm_api::ApiError::Json)
         }),
     )?;
 
