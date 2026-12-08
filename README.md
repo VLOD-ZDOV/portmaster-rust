@@ -6,7 +6,7 @@
 
 An advanced, privacy-first application firewall and traffic controller for Linux and Windows.
 
-This fork modernizes Portmaster by introducing a high-performance **Rust Core** (`pm-core`), unlocking all features locally with zero external account dependencies, and integrating the **Xray proxy engine** for application-level split tunneling and circumvention.
+This fork modernizes Portmaster by introducing a high-performance **Rust Core** (`pm-core`), unlocking all features locally with zero external account dependencies, and integrating the **Xray proxy engine** and **Zapret 2** for application-level split tunneling and circumvention.
 
 ---
 
