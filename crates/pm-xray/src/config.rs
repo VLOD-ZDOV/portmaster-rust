@@ -929,12 +929,36 @@ pub fn write_config_with_extras(
         }
     }
     let text = serde_json::to_string_pretty(&config).map_err(|error| Error::Config(error.to_string()))?;
-    std::fs::write(&path, text).map_err(|error| Error::Config(error.to_string()))?;
+    let tmp_path = directory.join(format!("config.json.tmp.{}", std::process::id()));
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Config(error.to_string()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| Error::Config(error.to_string()))?;
+        if let Err(error) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Config(error.to_string()));
+        }
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Config(error.to_string()));
     }
     Ok(path)
 }

@@ -47,6 +47,27 @@ impl ProxyMetrics {
         self.total_sessions.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn try_start_session(&self, max_sessions: usize) -> bool {
+        let mut current = self.active_sessions.load(Ordering::Relaxed);
+        loop {
+            if max_sessions > 0 && current >= max_sessions {
+                return false;
+            }
+            match self.active_sessions.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.total_sessions.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     pub fn session_finished(&self) {
         self.active_sessions.fetch_sub(1, Ordering::Relaxed);
     }

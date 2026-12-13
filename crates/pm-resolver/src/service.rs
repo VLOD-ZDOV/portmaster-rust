@@ -182,14 +182,18 @@ impl ResolverConn for MdnsResolverConn {
             Err(_) => UdpSocket::bind("0.0.0.0:0").await.ok(),
         };
         if let Some(ref s4) = v4_socket {
-            let _ = s4.join_multicast_v4(Ipv4Addr::new(224, 0, 0, 251), Ipv4Addr::UNSPECIFIED);
+            if let Err(error) = s4.join_multicast_v4(Ipv4Addr::new(224, 0, 0, 251), Ipv4Addr::UNSPECIFIED) {
+                tracing::warn!(%error, "mdns: failed to join IPv4 multicast group");
+            }
         }
         let v6_socket = match UdpSocket::bind("[::]:5353").await {
             Ok(s) => Some(s),
             Err(_) => UdpSocket::bind("[::]:0").await.ok(),
         };
         if let Some(ref s6) = v6_socket {
-            let _ = s6.join_multicast_v6(&Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb), 0);
+            if let Err(error) = s6.join_multicast_v6(&Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb), 0) {
+                tracing::warn!(%error, "mdns: failed to join IPv6 multicast group");
+            }
         }
 
         if v4_socket.is_none() && v6_socket.is_none() {

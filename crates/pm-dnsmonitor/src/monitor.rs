@@ -375,7 +375,9 @@ impl RunningDnsMonitor {
             shutdown();
         }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                tracing::warn!("dnsmonitor: monitor thread panicked during stop");
+            }
         }
     }
 

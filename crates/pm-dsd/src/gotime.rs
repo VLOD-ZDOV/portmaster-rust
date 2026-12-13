@@ -4,7 +4,7 @@
 ///
 /// The zero timestamp renders as `0001-01-01T00:00:00Z`, like Go's zero time.
 pub fn format_rfc3339(seconds: i64) -> String {
-    if seconds <= 0 {
+    if seconds == 0 {
         return "0001-01-01T00:00:00Z".to_string();
     }
     let days = seconds.div_euclid(86_400);
@@ -20,8 +20,11 @@ pub fn format_rfc3339(seconds: i64) -> String {
 
 /// Parses an RFC3339 timestamp into Unix seconds, returning `None` if invalid.
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
-    if text == "0001-01-01T00:00:00Z" || text.is_empty() {
+    if text == "0001-01-01T00:00:00Z" {
         return Some(0);
+    }
+    if text.is_empty() {
+        return None;
     }
     let (date, clock_with_offset) = text.split_once('T')?;
 
@@ -33,9 +36,15 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
         let sign = if clock.as_bytes()[pos] == b'-' { -1 } else { 1 };
         let offset = &clock[pos + 1..];
         let (hours, minutes) = offset.split_once(':')?;
-        offset_seconds = sign
-            * (hours.parse::<i64>().ok()? * 3_600 + minutes.parse::<i64>().ok()? * 60);
+        let off_h: i64 = hours.parse().ok()?;
+        let off_m: i64 = minutes.parse().ok()?;
+        if !(0..=23).contains(&off_h) || !(0..=59).contains(&off_m) {
+            return None;
+        }
+        offset_seconds = sign * (off_h * 3_600 + off_m * 60);
         clock = &clock[..pos];
+    } else {
+        return None;
     }
 
     let mut date_parts = date.split('-');
@@ -43,6 +52,13 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let month: u32 = date_parts.next()?.parse().ok()?;
     let day: u32 = date_parts.next()?.parse().ok()?;
     if date_parts.next().is_some() {
+        return None;
+    }
+    if !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+    {
         return None;
     }
 
@@ -55,9 +71,25 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     }
     // Drop fractional seconds; malformed short fields must not panic.
     let second: i64 = seconds_part.split('.').next()?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
 
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset_seconds)
+}
+
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if is_leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Converts days since the Unix epoch to a civil date (Howard Hinnant).
@@ -120,5 +152,9 @@ mod tests {
         );
         assert_eq!(parse_rfc3339("2026-11-17T12:00:Z"), None);
         assert_eq!(parse_rfc3339("2026-11-17T12:00:00+bad"), None);
+        assert_eq!(parse_rfc3339(""), None);
+        assert_eq!(parse_rfc3339("2026-13-40T99:99:99Z"), None);
+        assert_eq!(parse_rfc3339("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-01-01T25:00:00Z"), None);
     }
 }

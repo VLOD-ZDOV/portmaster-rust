@@ -399,6 +399,7 @@ impl ApiPortController {
         mut initial_listener: Option<tokio::net::TcpListener>,
         stop: CancellationToken,
     ) -> std::io::Result<()> {
+        let mut bind_backoff = Duration::from_secs(1);
         loop {
             if stop.is_cancelled() {
                 self.listening.store(false, Ordering::Release);
@@ -425,14 +426,18 @@ impl ApiPortController {
                 None => {
                     let addr = self.listen_addr();
                     match bind_tcp_listener(addr) {
-                        Ok(l) => l,
+                        Ok(l) => {
+                            bind_backoff = Duration::from_secs(1);
+                            l
+                        }
                         Err(error) => {
-                            tracing::warn!(%error, %addr, "api: failed to re-bind tcp listener");
+                            tracing::warn!(%error, %addr, backoff_secs = bind_backoff.as_secs(), "api: failed to re-bind tcp listener");
                             self.listening.store(false, Ordering::Release);
                             tokio::select! {
                                 _ = stop.cancelled() => return Ok(()),
-                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                _ = tokio::time::sleep(bind_backoff) => {}
                             }
+                            bind_backoff = (bind_backoff * 2).min(Duration::from_secs(30));
                             continue;
                         }
                     }
@@ -515,8 +520,6 @@ pub fn bind_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::n
     socket.set_nonblocking(true)?;
     #[cfg(not(windows))]
     let _ = socket.set_reuse_address(true);
-    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-    let _ = socket.set_reuse_port(true);
     if addr.is_ipv6() {
         let _ = socket.set_only_v6(true);
     }
@@ -531,6 +534,7 @@ pub fn bind_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::n
 struct UnixListenerAdapter {
     inner: tokio::net::UnixListener,
     local_path: PathBuf,
+    err_backoff: Duration,
 }
 
 #[cfg(unix)]
@@ -542,6 +546,7 @@ impl axum::serve::Listener for UnixListenerAdapter {
         loop {
             match self.inner.accept().await {
                 Ok((stream, _addr)) => {
+                    self.err_backoff = Duration::from_millis(50);
                     let peer_str = match stream.peer_cred() {
                         Ok(cred) => {
                             let pid = cred.pid().unwrap_or(0);
@@ -558,8 +563,9 @@ impl axum::serve::Listener for UnixListenerAdapter {
                     return (stream, peer_str);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "api: unix socket accept error");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tracing::warn!(%error, backoff_ms = self.err_backoff.as_millis(), "api: unix socket accept error");
+                    tokio::time::sleep(self.err_backoff).await;
+                    self.err_backoff = (self.err_backoff * 2).min(Duration::from_secs(5));
                 }
             }
         }
@@ -626,6 +632,7 @@ pub async fn serve_unix_socket(
             UnixListenerAdapter {
                 inner: listener,
                 local_path: socket_path.clone(),
+                err_backoff: Duration::from_millis(50),
             },
             unix_app.into_make_service_with_connect_info::<UnixPeerAddr>(),
         )
@@ -640,7 +647,11 @@ pub async fn serve_unix_socket(
             tokio::time::sleep(Duration::from_millis(200)).await;
         } => Ok(()),
     };
-    let _ = std::fs::remove_file(&socket_path);
+    if let Err(error) = std::fs::remove_file(&socket_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, path = %socket_path.display(), "api: failed to remove unix socket");
+        }
+    }
     result
 }
 

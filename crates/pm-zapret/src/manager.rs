@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
@@ -22,20 +23,31 @@ struct RunningChild {
 
 impl RunningChild {
     fn kill_and_wait(&mut self) {
-        let _ = self.child.kill();
+        if let Err(error) = self.child.kill() {
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                tracing::debug!(pid = self.pid, %error, "zapret: failed to kill child process");
+            }
+        }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let pid = self.pid;
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if matches!(self.child.try_wait(), Ok(None)) {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let pid = self.pid;
+                if let Err(error) = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                {
+                    tracing::debug!(pid, %error, "zapret: taskkill failed");
+                }
+            }
         }
-        let _ = self.child.wait();
+        if let Err(error) = self.child.wait() {
+            tracing::debug!(pid = self.pid, %error, "zapret: failed to wait for child process");
+        }
     }
 }
 
@@ -82,6 +94,8 @@ struct ManagerInner {
     running: bool,
     children: Vec<RunningChild>,
     slots: Vec<ActiveSlotInfo>,
+    /// `(slot, tcp_ports, udp_ports)` of the applied Linux iptables rules.
+    ipt_slots: Vec<(u8, String, String)>,
     error: Option<String>,
 }
 
@@ -90,6 +104,7 @@ pub struct ZapretManager {
     bin_dir: PathBuf,
     data_dir: PathBuf,
     active_pids: Arc<RwLock<HashSet<u32>>>,
+    running: AtomicBool,
     inner: Mutex<ManagerInner>,
 }
 
@@ -103,12 +118,27 @@ impl ZapretManager {
             bin_dir,
             data_dir,
             active_pids,
+            running: AtomicBool::new(false),
             inner: Mutex::new(ManagerInner {
                 running: false,
                 children: Vec::new(),
                 slots: Vec::new(),
+                ipt_slots: Vec::new(),
                 error: None,
             }),
+        }
+    }
+
+    /// Re-installs the iptables rules of the running slots. Portmaster flushes its
+    /// own chains when interception (re)starts, which removes the Zapret rules
+    /// placed inside them while `nfqws2` keeps running.
+    pub fn reapply_iptables(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.running && !guard.ipt_slots.is_empty() {
+                apply_slot_rules(&guard.ipt_slots);
+            }
         }
     }
 
@@ -117,10 +147,7 @@ impl ZapretManager {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.running)
-            .unwrap_or(false)
+        self.running.load(Ordering::Acquire)
     }
 
     pub fn pids(&self) -> Vec<u32> {
@@ -155,7 +182,9 @@ impl ZapretManager {
             ch.kill_and_wait();
         }
         guard.running = false;
+        self.running.store(false, Ordering::Release);
         guard.slots.clear();
+        guard.ipt_slots.clear();
         if let Ok(mut pids) = self.active_pids.write() {
             pids.clear();
         }
@@ -197,6 +226,12 @@ impl ZapretManager {
                 if let Some((blob_name, target)) = rest.split_once(":@") {
                     let clean_target = target.trim_matches('"');
                     if !Path::new(clean_target).is_file() {
+                        tracing::warn!(
+                            profile = %profile.id,
+                            blob = blob_name,
+                            path = clean_target,
+                            "zapret: blob file missing; falling back to built-in fake blob"
+                        );
                         missing_blobs.insert(blob_name.to_string());
                         continue;
                     }
@@ -206,6 +241,11 @@ impl ZapretManager {
             if let Some(target) = arg.strip_prefix("--lua-init=@") {
                 let clean_target = target.trim_matches('"');
                 if !Path::new(clean_target).is_file() {
+                    tracing::warn!(
+                        profile = %profile.id,
+                        path = clean_target,
+                        "zapret: lua init script missing; omitting --lua-init"
+                    );
                     continue;
                 }
             }
@@ -223,6 +263,12 @@ impl ZapretManager {
                         } else {
                             "blob=fake_default_tls"
                         };
+                        tracing::warn!(
+                            profile = %profile.id,
+                            blob = %blob,
+                            replacement,
+                            "zapret: substituting missing blob in strategy argument"
+                        );
                         *arg = arg.replace(&needle, replacement);
                     }
                     let pat_needle = format!("seqovl_pattern={blob}");
@@ -235,7 +281,13 @@ impl ZapretManager {
 
         // Persist per-profile hostlist + global include/exclude hostlists to disk.
         let runtime_dir = self.data_dir.join("zapret").join("runtime");
-        let _ = std::fs::create_dir_all(&runtime_dir);
+        let runtime_dir_ready = match std::fs::create_dir_all(&runtime_dir) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, path = %runtime_dir.display(), "zapret: failed to create runtime dir for hostlists");
+                false
+            }
+        };
 
         let mut merged_hosts: Vec<String> = profile.hostlist.clone();
         for h in custom_hostlist {
@@ -244,15 +296,20 @@ impl ZapretManager {
                 merged_hosts.push(t.to_string());
             }
         }
-        let hostlist_file = if !merged_hosts.is_empty() {
+        let hostlist_file = if runtime_dir_ready && !merged_hosts.is_empty() {
             let p = runtime_dir.join(format!("hostlist-{}.txt", sanitize_id(&profile.id)));
-            let _ = std::fs::write(&p, format!("{}\n", merged_hosts.join("\n")));
-            Some(p)
+            match std::fs::write(&p, format!("{}\n", merged_hosts.join("\n"))) {
+                Ok(()) => Some(p),
+                Err(error) => {
+                    tracing::warn!(%error, path = %p.display(), "zapret: failed to write hostlist file");
+                    None
+                }
+            }
         } else {
             None
         };
 
-        let exclude_file = if !exclude_hostlist.is_empty() {
+        let exclude_file = if runtime_dir_ready && !exclude_hostlist.is_empty() {
             let clean: Vec<&str> = exclude_hostlist
                 .iter()
                 .map(|s| s.trim())
@@ -260,8 +317,13 @@ impl ZapretManager {
                 .collect();
             if !clean.is_empty() {
                 let p = runtime_dir.join("hostlist-exclude-custom.txt");
-                let _ = std::fs::write(&p, format!("{}\n", clean.join("\n")));
-                Some(p)
+                match std::fs::write(&p, format!("{}\n", clean.join("\n"))) {
+                    Ok(()) => Some(p),
+                    Err(error) => {
+                        tracing::warn!(%error, path = %p.display(), "zapret: failed to write exclude hostlist file");
+                        None
+                    }
+                }
             } else {
                 None
             }
@@ -459,7 +521,9 @@ impl ZapretManager {
                     pids.clear();
                 }
                 guard.running = false;
+                self.running.store(false, Ordering::Release);
                 guard.slots.clear();
+                guard.ipt_slots.clear();
                 guard.error = Some(err_msg.clone());
                 drop(guard);
                 cleanup_iptables();
@@ -468,7 +532,9 @@ impl ZapretManager {
 
             guard.children = spawned_children;
             guard.slots = slot_infos;
+            guard.ipt_slots = ipt_slots;
             guard.running = true;
+            self.running.store(true, Ordering::Release);
             Ok(())
         }
 
@@ -521,6 +587,7 @@ impl ZapretManager {
                             pids.clear();
                         }
                         guard.running = false;
+                        self.running.store(false, Ordering::Release);
                         guard.slots.clear();
                         guard.error = Some(msg.clone());
                         return Err(Error::Process(msg));
@@ -536,6 +603,7 @@ impl ZapretManager {
                         apps_count: primary.apps_count,
                     }];
                     guard.running = true;
+                    self.running.store(true, Ordering::Release);
                     Ok(())
                 }
                 Err(e) => {
@@ -621,23 +689,43 @@ impl ZapretManager {
                     if let Ok(mut pids) = self.active_pids.write() {
                         pids.remove(&ch.pid);
                     }
+                    if let Some(pos) = guard.slots.iter().position(|s| s.pid == Some(ch.pid)) {
+                        let dead_slot = guard.slots.remove(pos).slot;
+                        guard.ipt_slots.retain(|(slot, _, _)| *slot != dead_slot);
+                    }
                 }
                 _ => idx += 1,
             }
         }
+        if !exited.is_empty() {
+            guard.error = last_exit_msg.clone();
+        }
         let need_cleanup = if guard.running && guard.children.is_empty() {
             guard.running = false;
+            self.running.store(false, Ordering::Release);
             guard.error = Some(
                 last_exit_msg.unwrap_or_else(|| "zapret process exited unexpectedly".to_string()),
             );
             guard.slots.clear();
+            guard.ipt_slots.clear();
             true
         } else {
             false
         };
+        #[cfg(target_os = "linux")]
+        let remaining_ipt_slots = if !need_cleanup && !exited.is_empty() {
+            Some(guard.ipt_slots.clone())
+        } else {
+            None
+        };
         drop(guard);
         if need_cleanup {
             cleanup_iptables();
+        } else {
+            #[cfg(target_os = "linux")]
+            if let Some(slots) = remaining_ipt_slots {
+                apply_slot_rules(&slots);
+            }
         }
         exited
     }

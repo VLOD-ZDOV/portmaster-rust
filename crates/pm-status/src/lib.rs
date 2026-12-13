@@ -157,13 +157,14 @@ impl Status {
 
     /// Builds the current system status record.
     pub fn system_status(&self) -> SystemStatusRecord {
-        let modules: Vec<StateUpdate> = self
+        let mut modules: Vec<StateUpdate> = self
             .states
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .values()
             .cloned()
             .collect();
+        modules.sort_by(|a, b| a.module.cmp(&b.module));
 
         let mut worst_state = WorstState::default();
         for update in &modules {
@@ -213,7 +214,11 @@ impl Status {
         let Some(push) = push else {
             return;
         };
-        push(&[self.system_status_record()]);
+        let record = self.system_status_record();
+        if record.data.is_empty() {
+            return;
+        }
+        push(&[record]);
     }
 
     /// Creates and deletes notifications for the states of an update, like Go

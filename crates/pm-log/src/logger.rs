@@ -119,14 +119,23 @@ impl Logger {
         } else {
             "pm-log-writer-file"
         };
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || writer_loop(rx, sink, shared))
-            .ok();
-        *self.writer_thread.lock().unwrap() = handle;
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("pm-log: failed to spawn writer thread: {error}");
+                self.running.store(false, Ordering::Release);
+                return false;
+            }
+        };
+        *self.writer_thread.lock().unwrap_or_else(|e| e.into_inner()) = handle;
 
-        let mut tx_guard = self.tx.lock().unwrap();
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let mut tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = std::mem::take(
+            &mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()),
+        );
         for event in pending {
             if let Err(TrySendError::Full(_)) = tx.try_send(event) {
                 self.dropped_lines.fetch_add(1, Ordering::Relaxed);
@@ -180,7 +189,13 @@ impl Logger {
 
     /// Returns a copy of the last unexpected log lines, oldest first.
     pub fn get_last_unexpected_logs(&self) -> Vec<String> {
-        self.shared.unexpected.lock().unwrap().iter().cloned().collect()
+        self.shared
+            .unexpected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Total number of warning lines logged since startup.
@@ -202,10 +217,15 @@ impl Logger {
     pub fn shutdown(&self) {
         if self.running.swap(false, Ordering::AcqRel) {
             self.shared.shutdown.store(true, Ordering::Release);
-            *self.tx.lock().unwrap() = None;
-            if let Some(handle) = self.writer_thread.lock().unwrap().take() {
-                if std::thread::current().id() != handle.thread().id() {
-                    let _ = handle.join();
+            *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(handle) = self
+                .writer_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                if std::thread::current().id() != handle.thread().id() && handle.join().is_err() {
+                    eprintln!("pm-log: writer thread panicked during shutdown");
                 }
             }
         }
@@ -237,7 +257,7 @@ impl Logger {
     }
 
     fn send(&self, event: WriterEvent) {
-        let guard = self.tx.lock().unwrap();
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.as_ref() {
             match tx.try_send(event) {
                 Ok(()) => {}
@@ -256,9 +276,11 @@ impl Logger {
     }
 
     fn buffer(&self, event: WriterEvent) {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.len() < 1024 {
             pending.push(event);
+        } else {
+            self.dropped_lines.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -512,7 +534,7 @@ fn record_unexpected(line: &LogLine, shared: &Shared) {
 
     let counter = shared.unexpected_counter.next();
     let text = format_line(line, 0, false, counter);
-    let mut guard = shared.unexpected.lock().unwrap();
+    let mut guard = shared.unexpected.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() == MAX_UNEXPECTED_LOGS {
         guard.pop_front();
     }

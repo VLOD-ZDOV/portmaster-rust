@@ -119,7 +119,11 @@ struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.conn.in_flight.lock().unwrap().remove(&self.id);
+        self.conn
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
         // A connection waiting to be recycled may have become idle.
         self.conn.wake.notify_one();
     }
@@ -176,7 +180,7 @@ impl TcpResolver {
 
     /// Replaces the default TLS configuration (webpki roots), e.g. to trust a test CA.
     pub fn with_tls_config(self, config: Arc<ClientConfig>) -> Self {
-        *self.tls_config.lock().unwrap() = Some(config);
+        *self.tls_config.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
         self
     }
 
@@ -184,13 +188,13 @@ impl TcpResolver {
     pub fn in_flight_count(&self) -> usize {
         self.active_conn
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map_or(0, |c| c.in_flight.lock().unwrap().len())
+            .map_or(0, |c| c.in_flight.lock().unwrap_or_else(|e| e.into_inner()).len())
     }
 
     fn tls_config(&self) -> Result<Arc<ClientConfig>, ResolveError> {
-        let mut guard = self.tls_config.lock().unwrap();
+        let mut guard = self.tls_config.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cfg) = guard.as_ref() {
             return Ok(cfg.clone());
         }
@@ -212,7 +216,7 @@ impl TcpResolver {
     /// across the heartbeat or the dial, like Go.
     async fn get_or_create_conn(&self) -> Result<ActiveTcpConn, ResolveError> {
         let (existing, seen_instance_id) = {
-            let guard = self.active_conn.lock().unwrap();
+            let guard = self.active_conn.lock().unwrap_or_else(|e| e.into_inner());
             let seen = guard.as_ref().map_or(0, |c| c.instance_id);
             let existing = guard
                 .as_ref()
@@ -230,7 +234,7 @@ impl TcpResolver {
         // Concurrent queries wait for one dial instead of each opening a connection.
         let _dial_guard = self.dial_lock.lock().await;
         {
-            let guard = self.active_conn.lock().unwrap();
+            let guard = self.active_conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(current) = guard.as_ref() {
                 if current.instance_id != seen_instance_id
                     && !current.abandoned.load(Ordering::Relaxed)
@@ -241,7 +245,7 @@ impl TcpResolver {
         }
 
         let new_conn = self.dial().await?;
-        *self.active_conn.lock().unwrap() = Some(new_conn.clone());
+        *self.active_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_conn.clone());
         Ok(new_conn)
     }
 
@@ -316,7 +320,7 @@ impl TcpResolver {
         qtype: hickory_proto::rr::RecordType,
         tx: oneshot::Sender<Reply>,
     ) -> Result<u16, ResolveError> {
-        let mut lock = conn.in_flight.lock().unwrap();
+        let mut lock = conn.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         let start = crate::conn::random_u16();
         let fqdn_lower = fqdn.to_ascii_lowercase();
         for offset in 0..=u16::MAX {
@@ -365,7 +369,7 @@ impl TcpResolver {
 }
 
 fn fail_all(in_flight: &InFlightMap, reason: &str) {
-    let mut lock = in_flight.lock().unwrap();
+    let mut lock = in_flight.lock().unwrap_or_else(|e| e.into_inner());
     for (_, (_, _, tx)) in lock.drain() {
         let _ = tx.send(Err(ResolveError::Failure(reason.to_string())));
     }
@@ -417,7 +421,9 @@ async fn writer_loop(mut ctx: WriterCtx) {
             },
         }
 
-        if ctx.abandoned.load(Ordering::Relaxed) && ctx.in_flight.lock().unwrap().is_empty() {
+        if ctx.abandoned.load(Ordering::Relaxed)
+            && ctx.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
             break;
         }
     }
@@ -464,7 +470,7 @@ async fn reader_loop(
         };
 
         let target_tx = {
-            let mut lock = in_flight.lock().unwrap();
+            let mut lock = in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let matches = lock.get(&message.id).is_some_and(|(fqdn_lower, qtype, _)| {
                 match message.queries.first() {
                     Some(question) => {
@@ -519,7 +525,7 @@ impl ResolverConn for TcpResolver {
 
     async fn force_reconnect(&self) {
         // The old connection finishes its in-flight queries, then closes.
-        if let Some(conn) = self.active_conn.lock().unwrap().as_ref() {
+        if let Some(conn) = self.active_conn.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             conn.abandon();
         }
     }

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -97,8 +97,8 @@ pub struct TcpIvpnClient {
     protocol_secret: Mutex<String>,
     write_half: AsyncMutex<Option<OwnedWriteHalf>>,
     events_tx: broadcast::Sender<ClientEvent>,
-    waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<Value>>>>,
-    next_idx: AtomicU32,
+    waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    next_idx: AtomicU64,
     reader_cancel: Mutex<Option<CancellationToken>>,
     disconnect_emitted: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -115,18 +115,18 @@ impl TcpIvpnClient {
             write_half: AsyncMutex::new(None),
             events_tx,
             waiters: Arc::new(Mutex::new(HashMap::new())),
-            next_idx: AtomicU32::new(1),
+            next_idx: AtomicU64::new(1),
             reader_cancel: Mutex::new(None),
             disconnect_emitted: Mutex::new(None),
         }
     }
 
-    fn next_message_idx(&self) -> u32 {
+    fn next_message_idx(&self) -> u64 {
         // Zero is reserved as "no index"; allocate with CAS so two callers
         // can never observe the same index on wraparound.
         loop {
             let current = self.next_idx.load(Ordering::Relaxed);
-            let next = if current == u32::MAX { 1 } else { current + 1 };
+            let next = if current == u64::MAX { 1 } else { current + 1 };
             if self
                 .next_idx
                 .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
@@ -314,7 +314,7 @@ impl IvpnClient for TcpIvpnClient {
 async fn read_loop(
     read_half: tokio::net::tcp::OwnedReadHalf,
     events_tx: broadcast::Sender<ClientEvent>,
-    waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<Value>>>>,
+    waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     cancel: CancellationToken,
     disconnect_emitted: Arc<AtomicBool>,
 ) {
@@ -342,7 +342,7 @@ async fn read_loop(
                 let idx = value
                     .get("Idx")
                     .and_then(Value::as_u64)
-                    .unwrap_or_default() as u32;
+                    .unwrap_or_default();
                 if let Some(sender) = waiters.lock().unwrap_or_else(|error| error.into_inner()).remove(&idx) {
                     let _ = sender.send(value);
                 }

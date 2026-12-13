@@ -258,7 +258,10 @@ pub fn parse_duration(input: &str) -> std::result::Result<Duration, String> {
         return Err(invalid());
     }
     let total_ns = if negative { -total_ns } else { total_ns };
-    Ok(Duration::from_nanos(total_ns.max(0.0) as u64))
+    if !total_ns.is_finite() || total_ns < 0.0 || total_ns > u64::MAX as f64 {
+        return Err(invalid());
+    }
+    Ok(Duration::from_nanos(total_ns as u64))
 }
 
 #[cfg(test)]

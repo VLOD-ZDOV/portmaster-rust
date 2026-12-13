@@ -8,7 +8,7 @@
 //! [`Proxies::is_proxied_connection_info`] always returns `false`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pm_network::{protocol, Connection};
@@ -28,6 +28,7 @@ pub struct Proxies {
     udp6: Mutex<Option<Arc<UdpProxy>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     ready: AtomicBool,
+    generation: AtomicU64,
     lifecycle_lock: tokio::sync::Mutex<()>,
 }
 
@@ -79,6 +80,7 @@ impl Proxies {
     ) -> Result<(), String> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         self.stop();
+        let start_gen = self.generation.load(Ordering::SeqCst);
 
         let tcp_queue = Arc::clone(&queue);
         let tcp_decider: SharedDecider = Arc::new(move |_local: SocketAddr, peer: SocketAddr| {
@@ -156,7 +158,7 @@ impl Proxies {
                 (None, None)
             };
 
-            self.install(tcp4, udp4, tcp6, udp6);
+            self.install(tcp4, udp4, tcp6, udp6, start_gen);
             Ok(())
         }
         .await;
@@ -168,7 +170,14 @@ impl Proxies {
     }
 
     /// Stores the proxies and spawns their accept loops.
-    fn install(&self, tcp4: TcpProxy, udp4: UdpProxy, tcp6: Option<TcpProxy>, udp6: Option<UdpProxy>) {
+    fn install(
+        &self,
+        tcp4: TcpProxy,
+        udp4: UdpProxy,
+        tcp6: Option<TcpProxy>,
+        udp6: Option<UdpProxy>,
+        start_gen: u64,
+    ) {
         let mut tasks = Vec::new();
 
         let tcp4 = Arc::new(tcp4);
@@ -212,12 +221,17 @@ impl Proxies {
         }
 
         *self.tasks.lock().unwrap_or_else(|error| error.into_inner()) = tasks;
+        if self.generation.load(Ordering::SeqCst) != start_gen {
+            self.stop();
+            return;
+        }
         self.ready.store(true, Ordering::SeqCst);
         tracing::info!("splittun: proxies started");
     }
 
     /// Stops all proxies, like Go `stopProxies`.
     pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.ready.store(false, Ordering::SeqCst);
 
         let tcp4 = self

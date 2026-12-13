@@ -177,10 +177,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn random_hex(bytes_len: usize) -> String {
+fn random_hex(bytes_len: usize) -> std::result::Result<String, String> {
     let mut buf = vec![0u8; bytes_len];
-    let _ = pm_rng::read(&mut buf);
-    hex::encode(buf)
+    pm_rng::read(&mut buf).map_err(|error| format!("rng unavailable: {error}"))?;
+    Ok(hex::encode(buf))
 }
 
 fn parse_peer_uid(peer: Option<&str>) -> Option<u32> {
@@ -331,7 +331,7 @@ impl AdminLock {
         })
     }
 
-    pub fn unlock(&self, password: &str, peer: Option<&str>) -> std::result::Result<(String, u64), &'static str> {
+    pub fn unlock(&self, password: &str, peer: Option<&str>) -> std::result::Result<(String, u64), String> {
         let now = now_secs();
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired(&mut state, now);
@@ -343,8 +343,9 @@ impl AdminLock {
             now,
             password,
             "Неверный пароль администратора",
-        )?;
-        let token = random_hex(24);
+        )
+        .map_err(str::to_string)?;
+        let token = random_hex(24)?;
         let ttl = state.config.session_ttl_secs.clamp(60, 86_400);
         let expires_at = now.saturating_add(ttl);
         state.sessions.insert(
@@ -471,10 +472,10 @@ impl AdminLock {
                             "sessionTtlSecs": ttl,
                         }))
                     }
-                    Err(msg) => Err(ApiError::WithStatus {
-                        status: 403,
-                        message: msg.to_string(),
-                    }),
+                    Err(msg) => {
+                        let status = if msg.starts_with("rng unavailable:") { 500 } else { 403 };
+                        Err(ApiError::WithStatus { status, message: msg })
+                    }
                 }
             }),
         )?;
@@ -547,7 +548,10 @@ impl AdminLock {
                         state.config.hash_hex.clear();
                         state.sessions.clear();
                     } else {
-                        let salt = random_hex(16);
+                        let salt = random_hex(16).map_err(|message| ApiError::WithStatus {
+                            status: 500,
+                            message,
+                        })?;
                         let hash = hash_password(&salt, &new_pw);
                         state.config.salt_hex = salt;
                         state.config.hash_hex = hash;
@@ -595,7 +599,10 @@ impl AdminLock {
                 let mut issued_token = String::new();
                 let mut expires_at = 0u64;
                 if state.config.enabled {
-                    issued_token = random_hex(24);
+                    issued_token = random_hex(24).map_err(|message| ApiError::WithStatus {
+                        status: 500,
+                        message,
+                    })?;
                     expires_at = now.saturating_add(state.config.session_ttl_secs);
                     state.sessions.insert(
                         issued_token.clone(),

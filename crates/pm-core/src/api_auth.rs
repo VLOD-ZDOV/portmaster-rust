@@ -362,7 +362,7 @@ impl SystemLookup {
     pub fn new() -> SystemLookup {
         SystemLookup {
             cache: ProcessCache::with_default_tag_handlers(ProcReader::new(ProcFs::default())),
-            state: NetState::new(ProcFs::default()),
+            state: NetState::system(),
             last_cleanup_secs: std::sync::atomic::AtomicU64::new(0),
         }
     }

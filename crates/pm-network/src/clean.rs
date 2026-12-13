@@ -82,9 +82,7 @@ impl Network {
                 if !active {
                     conn.ended = now;
                     self.save_locked(&shared, &mut conn);
-                }
-
-                if let Some(process) = &conn.process {
+                } else if let Some(process) = &conn.process {
                     active_pids.insert(process.pid);
                 }
             } else if conn.ended < delete_older_than {

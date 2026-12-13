@@ -8,13 +8,14 @@
 //! prompt, generate a random API key on "Authorize" and append it to
 //! `core/apiKeys`. The waiting is done on a blocking API worker, like Go.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_PENDING_AUTH_REQUESTS: usize = 4;
 const MAX_AUTH_TTL_SECONDS: i64 = 10 * 365 * 24 * 60 * 60;
 static PENDING_AUTH_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_AUTH_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 static API_KEYS_LOCK: Mutex<()> = Mutex::new(());
 
 struct PendingAuthGuard;
@@ -192,7 +193,8 @@ fn auth_app(
             .clamp(1, MAX_AUTH_TTL_SECONDS)
     };
     let valid_until = now().saturating_add(ttl_seconds);
-    let event_id = format!("core:authorize-app-{}", now());
+    let seq = NEXT_AUTH_EVENT_ID.fetch_add(1, Ordering::Relaxed);
+    let event_id = format!("core:authorize-app-{}-{seq}", now());
 
     let mut notification = Notification::prompt(
         &event_id,
@@ -276,7 +278,7 @@ fn auth_app(
 /// Parses Go durations with an hour/day suffix, or a plain number of seconds.
 fn parse_duration_seconds(value: &str) -> Option<i64> {
     if let Ok(seconds) = value.parse::<i64>() {
-        return Some(seconds);
+        return (seconds > 0).then_some(seconds);
     }
     let (number, multiplier) = if let Some(number) = value.strip_suffix("ms") {
         (number, 0.001)
@@ -290,7 +292,14 @@ fn parse_duration_seconds(value: &str) -> Option<i64> {
         return None;
     };
     let number = number.parse::<f64>().ok()?;
-    Some((number * multiplier) as i64)
+    if !number.is_finite() || number <= 0.0 {
+        return None;
+    }
+    let secs = number * multiplier;
+    if secs > i64::MAX as f64 {
+        return None;
+    }
+    Some(secs as i64)
 }
 
 fn format_rfc3339(seconds: i64) -> String {

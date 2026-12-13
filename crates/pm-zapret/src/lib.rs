@@ -55,6 +55,36 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn extract_ports_from_args(args: &[String]) -> (String, String) {
+    let mut tcp = Vec::new();
+    let mut udp = Vec::new();
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if let Some(ports) = arg.strip_prefix("--filter-tcp=") {
+            if !ports.trim().is_empty() {
+                tcp.push(ports.trim().to_string());
+            }
+        } else if arg == "--filter-tcp" {
+            if let Some(next) = iter.next() {
+                if !next.trim().is_empty() {
+                    tcp.push(next.trim().to_string());
+                }
+            }
+        } else if let Some(ports) = arg.strip_prefix("--filter-udp=") {
+            if !ports.trim().is_empty() {
+                udp.push(ports.trim().to_string());
+            }
+        } else if arg == "--filter-udp" {
+            if let Some(next) = iter.next() {
+                if !next.trim().is_empty() {
+                    udp.push(next.trim().to_string());
+                }
+            }
+        }
+    }
+    (tcp.join(","), udp.join(","))
+}
+
 /// Registers global Zapret configuration options.
 pub fn register_options(config: &Config) -> pm_config::Result<()> {
     config.register(
@@ -381,6 +411,13 @@ impl Zapret {
                         custom_str.split_whitespace().map(str::to_string).collect()
                     });
                     if !parsed_args.is_empty() {
+                        let (custom_tcp, custom_udp) = extract_ports_from_args(&parsed_args);
+                        if !custom_tcp.is_empty() {
+                            prof.tcp_ports = custom_tcp;
+                        }
+                        if !custom_udp.is_empty() {
+                            prof.udp_ports = custom_udp;
+                        }
                         prof.args = parsed_args;
                         prof.name = format!("{} (Custom)", prof.name);
                     }
@@ -421,7 +458,8 @@ impl Zapret {
     }
 
     /// Updates per-app overrides and reconciles Zapret if active or per-app overrides demand it.
-    pub fn sync_app_overrides(&self, overrides: Vec<AppZapretOverride>) {
+    /// Returns `true` when the override list changed.
+    pub fn sync_app_overrides(&self, overrides: Vec<AppZapretOverride>) -> bool {
         let changed = {
             let mut guard = self.app_overrides.write().unwrap_or_else(|e| e.into_inner());
             if *guard == overrides {
@@ -433,12 +471,15 @@ impl Zapret {
         };
         if changed && self.runtime_ready.load(Ordering::Acquire) {
             if self.should_run() {
-                let _ = self.restart();
+                if let Err(error) = self.restart() {
+                    tracing::warn!(%error, "zapret: failed to restart after override change");
+                }
             } else if self.manager.is_running() {
                 self.manager.stop();
                 self.global_slot_active.store(false, Ordering::Release);
             }
         }
+        changed
     }
 
     pub fn start_if_enabled(&self) {
@@ -465,9 +506,12 @@ impl Zapret {
             .config
             .get_as_string_array(CFG_ZAPRET_EXCLUDE_HOSTLIST, &[])();
 
-        let _ = self
+        if let Err(error) = self
             .config
-            .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(true));
+            .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(true))
+        {
+            tracing::warn!(%error, "zapret: failed to persist zapret/enable=true");
+        }
         self.manager
             .start_slots(flavor, &specs, &custom_hosts, &exclude_hosts)
     }
@@ -475,9 +519,12 @@ impl Zapret {
     pub fn stop(&self) {
         self.global_slot_active.store(false, Ordering::Release);
         self.manager.stop();
-        let _ = self
+        if let Err(error) = self
             .config
-            .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(false));
+            .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(false))
+        {
+            tracing::warn!(%error, "zapret: failed to persist zapret/enable=false");
+        }
     }
 
     /// Stops Zapret processes and iptables rules during core shutdown without altering `zapret/enable`.
@@ -546,7 +593,9 @@ impl Zapret {
         }
         let saved = self.store.upsert_profile(profile)?;
         if self.manager.is_running() {
-            let _ = self.restart();
+            if let Err(error) = self.restart() {
+                tracing::warn!(%error, "zapret: failed to restart after saving custom profile");
+            }
         }
         Ok(saved)
     }
@@ -554,7 +603,9 @@ impl Zapret {
     pub fn delete_custom_profile(&self, id: &str) -> Result<()> {
         self.store.delete_profile(id)?;
         if self.manager.is_running() {
-            let _ = self.restart();
+            if let Err(error) = self.restart() {
+                tracing::warn!(%error, "zapret: failed to restart after deleting custom profile");
+            }
         }
         Ok(())
     }
@@ -572,7 +623,9 @@ impl Zapret {
             Ok(tag) => tag,
             Err(err) => {
                 if was_running {
-                    let _ = self.start();
+                    if let Err(error) = self.start() {
+                        tracing::warn!(%error, "zapret: failed to restore running state after download failure");
+                    }
                 }
                 return Err(err);
             }
@@ -581,7 +634,9 @@ impl Zapret {
             *cache = None;
         }
         if was_running {
-            let _ = self.start();
+            if let Err(error) = self.start() {
+                tracing::warn!(%error, "zapret: failed to restart after binary install");
+            }
         }
         Ok(tag)
     }

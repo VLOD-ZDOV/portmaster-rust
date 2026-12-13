@@ -182,6 +182,7 @@ impl Controller {
         }
 
         record = self.run_pre_put_hooks(record)?;
+        self.check_running()?;
 
         if !self.shadow_delete && record.meta.is_deleted() {
             self.storage.delete(&record.key.key)?;
@@ -296,7 +297,11 @@ impl Controller {
         for sender in senders {
             // Drop the update when the feed is full or closed, like Go's
             // non-blocking send on the buffered subscription channel.
-            let _ = sender.try_send(record.clone());
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                sender.try_send(record.clone())
+            {
+                tracing::debug!(key = %record.key.key, "database: subscriber channel full; dropping update");
+            }
         }
     }
 

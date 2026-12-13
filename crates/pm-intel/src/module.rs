@@ -82,7 +82,7 @@ impl FilterListsModule {
                     return Ok(());
                 }
                 Err(error) => {
-                    tracing::debug!(
+                    tracing::warn!(
                         "intel/filterlists: failed to load bloom filters from cache: {error}"
                     );
                 }

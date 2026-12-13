@@ -55,13 +55,13 @@ impl DoqResolver {
 
     /// Replaces the default TLS configuration (webpki roots), e.g. to trust a test CA.
     pub fn with_tls_config(self, config: Arc<ClientConfig>) -> Self {
-        *self.tls_config.lock().unwrap() = Some(config);
+        *self.tls_config.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
         self
     }
 
     fn client_tls_config(&self) -> Result<ClientConfig, ResolveError> {
         let base = {
-            let mut guard = self.tls_config.lock().unwrap();
+            let mut guard = self.tls_config.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cfg) = guard.as_ref() {
                 (**cfg).clone()
             } else {
@@ -183,11 +183,11 @@ impl DoqResolver {
         let wire_bytes = query_msg.to_vec()?;
 
         for attempt in 0..2 {
-            let (conn, conn_id, was_cached) = {
+            let (conn, conn_id, was_cached) = timeout(self.request_timeout, async {
                 let mut guard = self.active.lock().await;
                 if let Some(existing) = guard.as_ref() {
                     if existing.conn.close_reason().is_none() {
-                        (existing.conn.clone(), existing.conn.stable_id(), true)
+                        Ok::<_, ResolveError>((existing.conn.clone(), existing.conn.stable_id(), true))
                     } else {
                         existing.endpoint.close(0u32.into(), b"reconnect");
                         *guard = None;
@@ -195,16 +195,18 @@ impl DoqResolver {
                         let conn = fresh.conn.clone();
                         let id = conn.stable_id();
                         *guard = Some(fresh);
-                        (conn, id, false)
+                        Ok((conn, id, false))
                     }
                 } else {
                     let fresh = self.dial().await?;
                     let conn = fresh.conn.clone();
                     let id = conn.stable_id();
                     *guard = Some(fresh);
-                    (conn, id, false)
+                    Ok((conn, id, false))
                 }
-            };
+            })
+            .await
+            .map_err(|_| ResolveError::Timeout)??;
 
             match timeout(self.request_timeout, Self::send_on_conn(&conn, &wire_bytes)).await {
                 Ok(Ok(reply)) => {

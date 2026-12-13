@@ -46,10 +46,12 @@ impl ZapretStore {
 
     pub fn list_custom_profiles(&self) -> Result<Vec<ZapretProfile>> {
         let full_key = format!("{ZAPRET_DB}:{PROFILES_KEY}");
-        let Ok(record) = self.db.get(&full_key) else {
-            return Ok(Vec::new());
+        let record = match self.db.get(&full_key) {
+            Ok(record) => record,
+            Err(pm_database::Error::NotFound) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
         };
-        let parsed = record.decode::<StoredProfiles>().unwrap_or_default();
+        let parsed = record.decode::<StoredProfiles>()?;
         Ok(parsed.profiles)
     }
 

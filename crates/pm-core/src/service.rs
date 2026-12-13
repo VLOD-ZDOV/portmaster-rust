@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.53";
+pub const PORTMASTER_VERSION: &str = "2.2.54";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -134,7 +134,9 @@ impl Service {
         #[cfg(windows)]
         {
             let xray_dir = data_dir.join("xray");
-            let _ = pm_database::ensure_directory(&xray_dir);
+            if let Err(error) = pm_database::ensure_directory(&xray_dir) {
+                tracing::warn!(%error, path = %xray_dir.display(), "xray: failed to create xray data directory");
+            }
             for (dir, admin_only) in [
                 (&data_dir, false),
                 (&databases_dir, true),
@@ -644,7 +646,9 @@ impl Service {
         )
         .map_err(|error| anyhow::anyhow!("load local profiles: {error}"))?);
 
-        let _ = profiles_for_updates.set(Arc::clone(&profiles));
+        if profiles_for_updates.set(Arc::clone(&profiles)).is_err() {
+            tracing::warn!("updates: profiles handle was already initialized");
+        }
         cleanup_legacy_splittun_xray_coupling(&config, &profiles);
 
         // Save initial global configuration profile (profiles/special/global-config)
@@ -764,12 +768,14 @@ impl Service {
 
         // DNS firewall filtering and rogue-DNS detection, wired after the
         // firewall owns the shared pieces.
-        let _ = dns.set_firewall_dns_hook(
+        if let Err(error) = dns.set_firewall_dns_hook(
             Arc::clone(&firewall.env) as Arc<dyn pm_firewall::packet::PacketEnv>,
             Arc::clone(&firewall.profiles) as Arc<dyn pm_firewall::packet::LayeredProfileLookup>,
             dns_ip_info,
             Some(Arc::clone(&firewall.network)),
-        );
+        ) {
+            tracing::warn!(%error, "dns: firewall DNS hook was already set");
+        }
         let matcher_handler = Arc::clone(&firewall);
         dns.set_matcher_sink(Arc::new(move |matcher| {
             matcher_handler
@@ -781,7 +787,9 @@ impl Service {
                 .handler
                 .set_nameserver_ip_matcher(Box::new(move |ip| matcher.matches_ip(ip)));
         }
-        let _ = online_monitor.set_dns_check(dns.resolver().dns_check());
+        if let Err(error) = online_monitor.set_dns_check(dns.resolver().dns_check()) {
+            tracing::warn!(%error, "netenv: online monitor dns check was already set");
+        }
 
         // Go service/control: pause/resume with automatic resume.
         let control = Arc::new(pm_control::Control::new(
@@ -894,7 +902,9 @@ impl Service {
             tracing::warn!(%error, "xray: failed to apply initial per-app node overrides");
         }
         xray.start();
-        let _ = xray_for_updates.set(Arc::clone(&xray));
+        if xray_for_updates.set(Arc::clone(&xray)).is_err() {
+            tracing::warn!("updates: xray handle was already initialized");
+        }
         crate::account_api::register_spn_and_user_profile(&runtime, &databases, Arc::clone(&xray));
 
         zapret
@@ -948,10 +958,12 @@ impl Service {
                                     "Xray VPN отключён",
                                     "Процесс Xray завершился с ошибкой. Проверьте выбранный сервер и бинарник Xray.",
                                 ));
-                                let _ = config_watcher.set_config_option(
+                                if let Err(error) = config_watcher.set_config_option(
                                     "spn/enable",
                                     serde_json::Value::Bool(false),
-                                );
+                                ) {
+                                    tracing::warn!(%error, "xray: failed to clear spn/enable after repeated failures");
+                                }
                                 last_state = false;
                                 recovery_failures = 0;
                             } else {
@@ -997,10 +1009,12 @@ impl Service {
                             // must not leave spn/enable=true, or the firewall
                             // would reroute traffic to a non-existent proxy.
                             if config_watcher.get_as_bool("spn/enable", false)() {
-                                let _ = config_watcher.set_config_option(
+                                if let Err(error) = config_watcher.set_config_option(
                                     "spn/enable",
                                     serde_json::Value::Bool(false),
-                                );
+                                ) {
+                                    tracing::warn!(%error, "xray: failed to clear spn/enable when xray/enable is false");
+                                }
                             }
                             continue;
                         }
@@ -1024,10 +1038,12 @@ impl Service {
                                             "Не удалось подключить Xray VPN",
                                             "Процесс Xray не запустился. Проверьте сервер или переустановите Xray.",
                                         ));
-                                        let _ = config_watcher.set_config_option(
+                                        if let Err(error) = config_watcher.set_config_option(
                                             "spn/enable",
                                             serde_json::Value::Bool(false),
-                                        );
+                                        ) {
+                                            tracing::warn!(%error, "xray: failed to clear spn/enable after failed connect");
+                                        }
                                     }
                                     Err(err) => {
                                         tracing::warn!(%err, "failed to connect Xray on spn/enable=true");
@@ -1036,7 +1052,9 @@ impl Service {
                                             "Не удалось подключить Xray VPN",
                                             &err.to_string(),
                                         ));
-                                        let _ = config_watcher.set_config_option("spn/enable", serde_json::Value::Bool(false));
+                                        if let Err(error) = config_watcher.set_config_option("spn/enable", serde_json::Value::Bool(false)) {
+                                            tracing::warn!(%error, "xray: failed to clear spn/enable after connect error");
+                                        }
                                     }
                                 }
                             } else if !desired && xray_watcher.is_connected() {
@@ -1063,10 +1081,12 @@ impl Service {
                                 last_rules = wanted_rules;
                                 if let Err(err) = xray_watcher.connect_last() {
                                     tracing::warn!(%err, "failed to reconnect Xray after config change");
-                                    let _ = config_watcher.set_config_option(
+                                    if let Err(error) = config_watcher.set_config_option(
                                         "spn/enable",
                                         serde_json::Value::Bool(false),
-                                    );
+                                    ) {
+                                        tracing::warn!(%error, "xray: failed to clear spn/enable after reconnect error");
+                                    }
                                 }
                             }
                         } else {
@@ -1690,18 +1710,25 @@ impl Service {
                             let xray_sync = Arc::clone(&xray_db_watch);
                             let zapret_sync = Arc::clone(&zapret_db_watch);
                             match tokio::task::spawn_blocking(move || {
-                                zapret_sync.sync_app_overrides(zapret_overrides);
-                                xray_sync.set_app_node_ids(app_node_ids)
+                                let zapret_changed = zapret_sync.sync_app_overrides(zapret_overrides);
+                                (zapret_changed, xray_sync.set_app_node_ids(app_node_ids))
                             })
                             .await
                             {
-                                Ok(Err(error)) => {
+                                Ok((zapret_changed, Ok(()))) => {
+                                    if zapret_changed {
+                                        firewall_db_watch.reset_routing_flows(false);
+                                    }
+                                }
+                                Ok((zapret_changed, Err(error))) => {
+                                    if zapret_changed {
+                                        firewall_db_watch.reset_routing_flows(false);
+                                    }
                                     tracing::warn!(%error, %id, "xray: failed to sync per-app node overrides");
                                 }
                                 Err(error) => {
                                     tracing::warn!(%error, %id, "xray: per-app node sync task failed");
                                 }
-                                Ok(Ok(())) => {}
                             }
                             firewall_db_watch.reset_profile_verdicts(pm_profile::SOURCE_LOCAL, id);
                         }
@@ -1854,6 +1881,7 @@ impl Service {
     /// Shuts the service down.
     pub fn shutdown(&self) -> anyhow::Result<()> {
         self.api.set_ready(false);
+        self.firewall.stop_sync();
         self.tunnel_proxies.stop();
         self.split_proxies.stop();
         self.compat.stop();
@@ -1895,7 +1923,9 @@ fn cleanup_legacy_splittun_xray_coupling(
     }
 
     tracing::info!(proxy = %proxy, "splittun: clearing stale legacy Xray proxy setting");
-    let _ = config.set_config_option("splittun/proxy", Value::String(String::new()));
+    if let Err(error) = config.set_config_option("splittun/proxy", Value::String(String::new())) {
+        tracing::warn!(%error, "splittun: failed to clear stale legacy Xray proxy setting");
+    }
 
     let splittun_enabled = config.get_as_bool("splittun/enable", false)();
     let splittun_use = config.get_as_bool("splittun/use", false)();
@@ -1922,7 +1952,9 @@ fn cleanup_legacy_splittun_xray_coupling(
             .unwrap_or(true);
         if !any_app_uses_split {
             tracing::info!("splittun: disabling stale legacy splittun/enable left by older Xray integration");
-            let _ = config.set_config_option("splittun/enable", Value::Bool(false));
+            if let Err(error) = config.set_config_option("splittun/enable", Value::Bool(false)) {
+                tracing::warn!(%error, "splittun: failed to disable stale legacy splittun/enable");
+            }
         }
     }
 }
@@ -2129,7 +2161,7 @@ fn register_options(config: &Config, options: &Options) -> anyhow::Result<()> {
         .with_expertise_level(pm_config::EXPERTISE_LEVEL_DEVELOPER)
         .with_requires_restart(true)
         .with_validation_regex(
-            "^([0-9]{1,3}.[0-9]{1,3}.[0-9]{1,3}.[0-9]{1,3}:[0-9]{1,5}|\\[[:0-9A-Fa-f]+\\]:[0-9]{1,5})$",
+            r"^(((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|\[[:0-9A-Fa-f]+\]):(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
         )
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(513))
         .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("Development")),

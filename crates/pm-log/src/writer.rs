@@ -127,7 +127,9 @@ impl LogWriter {
         self.current_size = 0;
         self.path = Some(path);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
-            let _ = clean_old_logs(dir, self.rotation.max_age, self.current_file_name());
+            if let Err(error) = clean_old_logs(dir, self.rotation.max_age, self.current_file_name()) {
+                eprintln!("pm-log: failed to clean old logs in {}: {error}", dir.display());
+            }
             if let Some(max_total) = self.rotation.max_total_size {
                 clean_total_size(dir, max_total, self.current_file_name().as_deref());
             }
@@ -273,14 +275,19 @@ fn open_tmp_mirror_at(path: &Path) -> Option<(fs::File, u64)> {
     let mut initial_len = 0u64;
     if let Ok(m) = file.metadata() {
         if m.len() > 10 * 1024 * 1024 {
-            let _ = file.set_len(0);
+            if let Err(error) = file.set_len(0) {
+                eprintln!("pm-log: failed to truncate mirror log {}: {error}", path.display());
+                initial_len = m.len();
+            }
         } else {
             initial_len = m.len();
         }
     }
 
     // Safely set permissions on the open descriptor (fchmod).
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o644));
+    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o644)) {
+        eprintln!("pm-log: failed to set permissions on mirror log {}: {error}", path.display());
+    }
     Some((file, initial_len))
 }
 

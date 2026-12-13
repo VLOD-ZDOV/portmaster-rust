@@ -23,16 +23,18 @@ mod windows_impl {
     const MAX_CONNECTION_STATS: usize = 100;
     /// `ERROR_IO_PENDING` — the overlapped operation is still in flight.
     const ERROR_IO_PENDING: i32 = 997;
+    const RECV_VERDICT_TIMEOUT_MS: u32 = 5_000;
+    const DEFAULT_IOCTL_TIMEOUT_MS: u32 = 30_000;
 
     /// Sends `IOCTL_SHUTDOWN_REQUEST`.
     pub fn shutdown(handle: Handle) -> Result<()> {
-        io_control(handle, IOCTL_SHUTDOWN_REQUEST, None, None)?;
+        io_control(handle, IOCTL_SHUTDOWN_REQUEST, None, None, DEFAULT_IOCTL_TIMEOUT_MS)?;
         Ok(())
     }
 
     /// Sends `IOCTL_CLEAR_CACHE`.
     pub fn clear_cache(handle: Handle) -> Result<()> {
-        io_control(handle, IOCTL_CLEAR_CACHE, None, None)?;
+        io_control(handle, IOCTL_CLEAR_CACHE, None, None, DEFAULT_IOCTL_TIMEOUT_MS)?;
         Ok(())
     }
 
@@ -47,6 +49,7 @@ mod windows_impl {
             IOCTL_SET_VERDICT,
             Some(&info.to_bytes()),
             None,
+            DEFAULT_IOCTL_TIMEOUT_MS,
         )?;
         Ok(())
     }
@@ -71,12 +74,18 @@ mod windows_impl {
             protocol,
             verdict: verdict as u8,
         };
-        io_control(handle, IOCTL_UPDATE_VERDICT, Some(&info.to_bytes()), None)?;
+        io_control(
+            handle,
+            IOCTL_UPDATE_VERDICT,
+            Some(&info.to_bytes()),
+            None,
+            DEFAULT_IOCTL_TIMEOUT_MS,
+        )?;
         Ok(())
     }
 
     /// Blocks until the next verdict request arrives. `Ok(None)` means the
-    /// driver returned zero bytes.
+    /// driver returned zero bytes or the wait timed out cleanly.
     pub fn recv_verdict_request(handle: Handle) -> Result<Option<VerdictRequest>> {
         let mut request = VerdictRequest {
             id: 0,
@@ -103,7 +112,17 @@ mod windows_impl {
                 size_of::<VerdictRequest>(),
             )
         };
-        let count = io_control(handle, IOCTL_RECV_VERDICT_REQ, None, Some(bytes))?;
+        let count = match io_control(
+            handle,
+            IOCTL_RECV_VERDICT_REQ,
+            None,
+            Some(bytes),
+            RECV_VERDICT_TIMEOUT_MS,
+        ) {
+            Ok(n) => n,
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
+            Err(e) => return Err(e),
+        };
         if count == 0 {
             return Ok(None);
         }
@@ -115,12 +134,23 @@ mod windows_impl {
         if id == 0 {
             return Err(Error::NoPacketId);
         }
+        if size as usize > crate::protocol::MAX_INFO_SIZE {
+            return Err(Error::Command(format!(
+                "windows kext payload size {size} exceeds limit"
+            )));
+        }
         let mut payload = vec![0_u8; size as usize];
         let mut request = Vec::with_capacity(8);
         request.extend_from_slice(&id.to_le_bytes());
         request.extend_from_slice(&size.to_le_bytes());
 
-        let count = io_control(handle, IOCTL_GET_PAYLOAD, Some(&request), Some(&mut payload))?;
+        let count = io_control(
+            handle,
+            IOCTL_GET_PAYLOAD,
+            Some(&request),
+            Some(&mut payload),
+            DEFAULT_IOCTL_TIMEOUT_MS,
+        )?;
         if count == 0 {
             return Err(Error::Command(
                 "windows kext did not return any data".into(),
@@ -159,6 +189,7 @@ mod windows_impl {
             IOCTL_GET_CONNECTIONS_STAT,
             Some(&count.to_le_bytes()),
             Some(out),
+            DEFAULT_IOCTL_TIMEOUT_MS,
         )?;
         let entries = (bytes as usize) / size_of::<ConnectionStat>();
         stats.truncate(entries.min(MAX_CONNECTION_STATS));
@@ -166,12 +197,13 @@ mod windows_impl {
     }
 
     /// Sends an ioctl with optional input and output buffers and waits for the
-    /// overlapped operation, returning the number of bytes transferred.
+    /// overlapped operation up to `timeout_ms`, returning the number of bytes transferred.
     fn io_control(
         handle: Handle,
         code: u32,
         input: Option<&[u8]>,
         output: Option<&mut [u8]>,
+        timeout_ms: u32,
     ) -> Result<u32> {
         let mut ev = OverlappedEvent::new()?;
         let in_ptr = input.map_or(ptr::null_mut(), |bytes| bytes.as_ptr() as *mut c_void);
@@ -188,10 +220,32 @@ mod windows_impl {
                 handle, code, in_ptr, in_size, out_ptr, out_size, ptr::null_mut(), &mut ev.overlapped,
             )
         };
+        let mut pending = false;
         if result == 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(ERROR_IO_PENDING) {
                 return Err(error.into());
+            }
+            pending = true;
+        }
+
+        if pending {
+            let wait_res = unsafe { sys::WaitForSingleObject(ev.overlapped.h_event, timeout_ms) };
+            if wait_res == sys::WAIT_TIMEOUT {
+                unsafe {
+                    sys::CancelIoEx(handle, &mut ev.overlapped);
+                }
+                let mut cancelled_bytes = 0_u32;
+                unsafe {
+                    sys::GetOverlappedResult(handle, &mut ev.overlapped, &mut cancelled_bytes, 1);
+                }
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "windows kext ioctl timed out",
+                )));
+            }
+            if wait_res != sys::WAIT_OBJECT_0 {
+                return Err(sys::last_error());
             }
         }
 

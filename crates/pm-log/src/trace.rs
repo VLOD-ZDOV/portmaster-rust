@@ -23,7 +23,12 @@ pub struct ContextTracer {
 impl Clone for ContextTracer {
     fn clone(&self) -> ContextTracer {
         ContextTracer {
-            logs: Mutex::new(self.logs.lock().unwrap().clone()),
+            logs: Mutex::new(
+                self.logs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
             fields: self.fields.clone(),
             logger: Arc::clone(&self.logger),
         }
@@ -74,7 +79,7 @@ impl ContextTracer {
     /// Submits collected actions as a single log line, like Go
     /// `ContextTracer.Submit`.
     pub fn submit(&self) {
-        let mut logs = self.logs.lock().unwrap();
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         if logs.is_empty() {
             return;
         }
@@ -137,7 +142,7 @@ impl ContextTracer {
 
     /// Number of collected actions, like `len(tracer.logs)`.
     pub fn len(&self) -> usize {
-        self.logs.lock().unwrap().len()
+        self.logs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Whether no actions have been collected yet.
@@ -147,7 +152,10 @@ impl ContextTracer {
 
     /// Returns a copy of the collected actions.
     pub fn actions(&self) -> Vec<LogLine> {
-        self.logs.lock().unwrap().clone()
+        self.logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     #[track_caller]
@@ -160,7 +168,10 @@ impl ContextTracer {
             text.push('=');
             text.push_str(value);
         }
-        self.logs.lock().unwrap().push(LogLine {
+        self.logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(LogLine {
             msg: text,
             level,
             timestamp: Timestamp::now(),

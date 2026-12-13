@@ -250,8 +250,50 @@ fn failing_post_upgrade_command_fails_the_upgrade() {
         other => panic!("expected recovered error, got {other:?}"),
     }
 
-    // Go installs the new index before the commands and keeps it.
-    assert_eq!(upgrader.index().expect("index").version, "2.0.0");
+    // Recovery rolled back both the files and the in-memory index.
+    assert!(upgrader.index().is_none(), "index should roll back on recovery");
+}
+
+#[test]
+fn default_binary_index_name_triggers_signature_verification() {
+    let tree = TempTree::new("default-name-verify");
+    std::fs::create_dir_all(tree.path("bin")).expect("create bin");
+    prepare_download(&tree, &[("tool", b"new")]);
+
+    let index_file = tree.path("download/index.json");
+    std::fs::write(&index_file, b"{\"name\":\"Portmaster Binaries\",\"version\":\"2.0.0\"}").unwrap();
+
+    let mut config = config(&tree);
+    config.name = pm_updates::DEFAULT_BINARY_INDEX_NAME.to_string();
+    config.auto_download = true;
+    config.auto_apply = true;
+
+    let downloaded = index_with("2.0.0", vec![artifact("tool", b"new")]);
+    let res = Upgrader::new(config).upgrade(&downloaded, true);
+    let err_msg = format!("{:?}", res.unwrap_err());
+    assert!(
+        err_msg.contains("signature verification failed") || err_msg.contains("Verify"),
+        "expected signature failure, got {err_msg}"
+    );
+    assert!(!tree.path("bin/tool").exists());
+}
+
+#[test]
+fn allow_unverified_permits_upgrade_without_trust_store() {
+    let tree = TempTree::new("allow-unverified");
+    std::fs::create_dir_all(tree.path("bin")).expect("create bin");
+    prepare_download(&tree, &[("tool", b"new")]);
+
+    let mut config = config(&tree);
+    config.name = "Downloader".to_string();
+    config.index_urls = vec!["https://example.com/index.json".to_string()];
+    config.allow_unverified = true;
+
+    let downloaded = index_with("2.0.0", vec![artifact("tool", b"new")]);
+    Upgrader::new(config)
+        .upgrade(&downloaded, true)
+        .expect("allow_unverified upgrade");
+    assert_eq!(std::fs::read(tree.path("bin/tool")).unwrap(), b"new");
 }
 
 #[test]

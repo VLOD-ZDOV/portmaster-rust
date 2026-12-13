@@ -114,7 +114,10 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 let mut profile: ZapretProfile = req.body_json()?;
                 if profile.id.trim().is_empty() {
                     let seq = NEXT_CUSTOM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    profile.id = format!("custom-{}-{seq}", crate::now_unix());
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis());
+                    profile.id = format!("custom-{ms}-{seq}");
                 }
                 let saved = profs.save_custom_profile(profile).map_err(crate::Error::api)?;
                 return serde_json::to_value(saved).map_err(pm_api::ApiError::Json);

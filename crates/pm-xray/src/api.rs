@@ -20,24 +20,30 @@ impl Xray {
     }
 }
 
-/// Removes userinfo and query parameters from a subscription URL so that
-/// credentials never appear in an API reply or a UI tooltip.
+/// Removes userinfo, path, fragment and query parameters from a subscription URL
+/// so that credentials never appear in an API reply or a UI tooltip.
 fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        let head = url.split(['?', '/']).next().unwrap_or(url);
+        let head = url.split(['?', '#', '/']).next().unwrap_or(url);
         return if url.contains('/') {
             format!("{head}/<redacted>")
         } else {
             head.to_string()
         };
     };
+    let lower = scheme.to_ascii_lowercase();
     // These formats carry credentials inside a base64 payload, not in userinfo.
-    if matches!(scheme, "vmess" | "ss" | "ssr") {
-        return format!("{scheme}://<redacted>");
+    if matches!(lower.as_str(), "vmess" | "ss" | "ssr") {
+        return format!("{lower}://<redacted>");
     }
-    let host = rest.rsplit('@').next().unwrap_or(rest);
-    let host = host.split('?').next().unwrap_or(host);
-    format!("{scheme}://{host}")
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let after_userinfo = without_query.rsplit('@').next().unwrap_or(without_query);
+    match after_userinfo.split_once('/') {
+        Some((authority, path)) if !path.is_empty() => format!("{lower}://{authority}/<redacted>"),
+        Some((authority, _)) => format!("{lower}://{authority}"),
+        None => format!("{lower}://{after_userinfo}"),
+    }
 }
 
 /// Registers the Xray endpoints on `api`.
@@ -104,17 +110,19 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
                         id.to_string()
                     };
                     let active_sub_id = subscriptions.store.active_subscription_id();
-                    let all_subs_count = subscriptions
+                    subscriptions.store.remove(&id).map_err(crate::Error::api)?;
+                    let remaining_count = subscriptions
                         .store
                         .list()
-                        .map_err(crate::Error::api)?
-                        .len();
-                    if active_sub_id.as_deref() == Some(&id) || all_subs_count <= 1 {
-                        let _ = subscriptions.manager.disconnect();
+                        .map(|list| list.len())
+                        .unwrap_or(0);
+                    if active_sub_id.as_deref() == Some(&id) || remaining_count == 0 {
+                        if let Err(error) = subscriptions.manager.disconnect() {
+                            tracing::warn!(%error, "xray: failed to disconnect after subscription removal");
+                        }
                         subscriptions.store.clear_active();
                         subscriptions.reset_vpn_config();
                     }
-                    subscriptions.store.remove(&id).map_err(crate::Error::api)?;
                     serde_json::to_value(json!({ "removed": id })).map_err(pm_api::ApiError::Json)
                 }
                 method => Err(pm_api::ApiError::WithStatus {
@@ -172,16 +180,18 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
         .with_struct(move |request| {
             let id = request.param("id").unwrap_or_default();
             let active_sub_id = remove_by_path.store.active_subscription_id();
-            let all_subs_count = remove_by_path.store.list().map(|l| l.len()).unwrap_or(0);
-            if active_sub_id.as_deref() == Some(id) || all_subs_count <= 1 {
-                let _ = remove_by_path.manager.disconnect();
-                remove_by_path.store.clear_active();
-                remove_by_path.reset_vpn_config();
-            }
             remove_by_path
                 .store
                 .remove(id)
                 .map_err(crate::Error::api)?;
+            let remaining_count = remove_by_path.store.list().map(|l| l.len()).unwrap_or(0);
+            if active_sub_id.as_deref() == Some(id) || remaining_count == 0 {
+                if let Err(error) = remove_by_path.manager.disconnect() {
+                    tracing::warn!(%error, "xray: failed to disconnect after subscription removal");
+                }
+                remove_by_path.store.clear_active();
+                remove_by_path.reset_vpn_config();
+            }
             serde_json::to_value(json!({ "removed": id })).map_err(pm_api::ApiError::Json)
         }),
     )?;

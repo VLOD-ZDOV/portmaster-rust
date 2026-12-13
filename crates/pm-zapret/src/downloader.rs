@@ -173,11 +173,19 @@ fn write_file_atomic(dest: &Path, data: &[u8], executable: bool) -> Result<()> {
                             "{}.old",
                             dest.file_name().and_then(|s| s.to_str()).unwrap_or("file")
                         ));
-                        let _ = std::fs::remove_file(&old);
+                        if let Err(err) = std::fs::remove_file(&old) {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                tracing::warn!(%err, path = %old.display(), "zapret: failed to remove backup file");
+                            }
+                        }
                         if std::fs::rename(dest, &old).is_ok()
                             && std::fs::rename(&tmp, dest).is_ok()
                         {
-                            let _ = std::fs::remove_file(&old);
+                            if let Err(err) = std::fs::remove_file(&old) {
+                                if err.kind() != std::io::ErrorKind::NotFound {
+                                    tracing::warn!(%err, path = %old.display(), "zapret: failed to remove old backup file");
+                                }
+                            }
                             return Ok(());
                         }
                     }
@@ -192,7 +200,11 @@ fn write_file_atomic(dest: &Path, data: &[u8], executable: bool) -> Result<()> {
         Ok(()) => return Ok(()),
         Err(e) => Some(e),
     };
-    let _ = std::fs::remove_file(&tmp);
+    if let Err(err) = std::fs::remove_file(&tmp) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%err, path = %tmp.display(), "zapret: failed to remove temporary file");
+        }
+    }
     Err(Error::Process(format!(
         "install {}: {}",
         dest.display(),
@@ -343,10 +355,12 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         "digest": digest,
         "installedAt": now_unix(),
     });
-    let _ = std::fs::write(
+    if let Err(err) = std::fs::write(
         data_dir.join("zapret/.zapret2_meta.json"),
         serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-    );
+    ) {
+        tracing::warn!(%err, "zapret: failed to write .zapret2_meta.json");
+    }
     Ok(tag)
 }
 
@@ -388,7 +402,11 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     for exe_name in ["winws.exe", "winws2.exe"] {
         let old_exe = bin_dest.join(exe_name);
         if old_exe.exists() {
-            let _ = std::fs::remove_file(&old_exe);
+            if let Err(err) = std::fs::remove_file(&old_exe) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%err, path = %old_exe.display(), "zapret: failed to remove stale executable");
+                }
+            }
         }
     }
     if let Ok(existing) = std::fs::read_dir(&data_dest) {
@@ -396,7 +414,11 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             let fname = entry.file_name().to_string_lossy().into_owned();
             let low = fname.to_ascii_lowercase();
             if low.starts_with("general") && low.ends_with(".bat") && entry.path().is_file() {
-                let _ = std::fs::remove_file(entry.path());
+                if let Err(err) = std::fs::remove_file(entry.path()) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(%err, path = %entry.path().display(), "zapret: failed to remove stale bat profile");
+                    }
+                }
             }
         }
     }
@@ -465,7 +487,9 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     ] {
         let p = lists_dest.join(fname);
         if !p.exists() {
-            let _ = std::fs::write(p, default_body);
+            if let Err(err) = std::fs::write(&p, default_body) {
+                tracing::warn!(%err, path = %p.display(), "zapret: failed to write default user list");
+            }
         }
     }
 
@@ -482,10 +506,12 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         "digest": digest,
         "installedAt": now_unix(),
     });
-    let _ = std::fs::write(
+    if let Err(err) = std::fs::write(
         data_dir.join("zapret/.flowseal_meta.json"),
         serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-    );
+    ) {
+        tracing::warn!(%err, "zapret: failed to write .flowseal_meta.json");
+    }
     Ok(tag)
 }
 

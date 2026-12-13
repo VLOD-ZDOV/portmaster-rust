@@ -352,7 +352,7 @@ impl Dns {
             })),
             notifications: Arc::clone(notifications),
             lookup: Arc::new(NetstateLookup {
-                state: Arc::new(NetState::new(ProcFs::default())),
+                state: Arc::new(NetState::system()),
                 procs: Arc::new(ProcReader::new(ProcFs::default())),
             }),
         });
@@ -549,7 +549,9 @@ impl Dns {
         self.cancel.cancel();
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()));
         for task in tasks {
-            let _ = task.await;
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "dns: worker task exited with error during shutdown");
+            }
         }
         if let Some(running) = self.running.lock().await.take() {
             running.shutdown().await;
@@ -568,6 +570,8 @@ impl Dns {
             handle.spawn(async move {
                 running.lock().await.take();
             });
+        } else {
+            self.running.blocking_lock().take();
         }
         self.resolver.shutdown();
     }

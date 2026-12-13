@@ -9,7 +9,7 @@ fn map_verdict(v: i64) -> String {
         3 => "block".to_string(),
         4 => "drop".to_string(),
         7 => "failed".to_string(),
-        _ => "permit".to_string(),
+        _ => "unknown".to_string(),
     }
 }
 

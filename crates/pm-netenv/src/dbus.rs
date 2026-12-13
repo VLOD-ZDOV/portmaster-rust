@@ -95,8 +95,7 @@ impl DbusClient for SystemDbus {
                 Ok(Some(_)) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_and_reap_bounded(&mut child);
                         return Err(format!(
                             "busctl get-property {interface}.{property} timed out"
                         ));
@@ -104,8 +103,7 @@ impl DbusClient for SystemDbus {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap_bounded(&mut child);
                     return Err(format!("failed while waiting for busctl: {error}"));
                 }
             }
@@ -121,6 +119,17 @@ impl DbusClient for SystemDbus {
             ));
         }
         Ok(parse_busctl_value(&String::from_utf8_lossy(&output.stdout)))
+    }
+}
+
+fn kill_and_reap_bounded(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
     }
 }
 

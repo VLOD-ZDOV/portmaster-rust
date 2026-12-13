@@ -372,7 +372,7 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
     )?;
 
     if config.option("spn/enable").is_err() {
-        let _ = config.register(
+        if let Err(error) = config.register(
             ConfigOption::new(
                 "Состояние VPN (Xray)",
                 "spn/enable",
@@ -382,11 +382,13 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
             )
             .with_expertise_level(pm_config::EXPERTISE_LEVEL_DEVELOPER)
             .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
-        );
+        ) {
+            tracing::warn!(%error, "xray: failed to register fallback spn/enable option");
+        }
     }
 
     if config.option("xray/rules").is_err() {
-        let _ = config.register(
+        if let Err(error) = config.register(
             ConfigOption::new(
                 "Правила маршрутизации Xray",
                 "xray/rules",
@@ -397,7 +399,9 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
             .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
             .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(25))
             .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
-        );
+        ) {
+            tracing::warn!(%error, "xray: failed to register fallback xray/rules option");
+        }
     }
 
     Ok(())
@@ -1002,10 +1006,12 @@ impl Xray {
                     );
                     let fallback = resolve_binary("", &data_dir, &bin_dir);
                     if fallback.is_some() {
-                        let _ = config.set_config_option(
+                        if let Err(error) = config.set_config_option(
                             CFG_XRAY_BINARY_NAMESPACED,
                             serde_json::Value::String(String::new()),
-                        );
+                        ) {
+                            tracing::warn!(%error, "xray: failed to reset xray/binary option on fallback");
+                        }
                     }
                     fallback
                 }
@@ -1303,11 +1309,19 @@ impl Xray {
                         // Windows Defender or lingering child handles can briefly lock the target exe.
                         if attempt == 2 && final_path.exists() {
                             let backup_old = final_path.with_extension("exe.old");
-                            let _ = std::fs::remove_file(&backup_old);
+                            if let Err(err) = std::fs::remove_file(&backup_old) {
+                                if err.kind() != std::io::ErrorKind::NotFound {
+                                    tracing::warn!(%err, path = %backup_old.display(), "xray: failed to remove previous backup binary");
+                                }
+                            }
                             if std::fs::rename(final_path, &backup_old).is_ok()
                                 && std::fs::rename(tmp_path, final_path).is_ok()
                             {
-                                let _ = std::fs::remove_file(&backup_old);
+                                if let Err(err) = std::fs::remove_file(&backup_old) {
+                                    if err.kind() != std::io::ErrorKind::NotFound {
+                                        tracing::warn!(%err, path = %backup_old.display(), "xray: failed to remove backup binary");
+                                    }
+                                }
                                 return Ok(());
                             }
                         }
@@ -1322,7 +1336,11 @@ impl Xray {
             Ok(()) => return Ok(()),
             Err(err) => Some(err),
         };
-        let _ = std::fs::remove_file(tmp_path);
+        if let Err(err) = std::fs::remove_file(tmp_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%err, path = %tmp_path.display(), "xray: failed to clean up temporary binary");
+            }
+        }
         Err(Error::Process(format!(
             "failed to install binary {}: {}",
             final_path.display(),
@@ -1498,10 +1516,16 @@ impl Xray {
         }
 
         if let Some(geoip) = geoip_bytes {
-            let _ = std::fs::write(xray_dir.join("geoip.dat"), geoip);
+            let p = xray_dir.join("geoip.dat");
+            if let Err(err) = std::fs::write(&p, geoip) {
+                tracing::warn!(%err, path = %p.display(), "xray: failed to write bundled geoip.dat");
+            }
         }
         if let Some(geosite) = geosite_bytes {
-            let _ = std::fs::write(xray_dir.join("geosite.dat"), geosite);
+            let p = xray_dir.join("geosite.dat");
+            if let Err(err) = std::fs::write(&p, geosite) {
+                tracing::warn!(%err, path = %p.display(), "xray: failed to write bundled geosite.dat");
+            }
         }
 
         let path_str = final_path.to_string_lossy().into_owned();
@@ -1518,10 +1542,13 @@ impl Xray {
             "isZip": is_zip,
             "installedAt": now(),
         });
-        let _ = std::fs::write(
-            self.data_dir.join("xray/.binary_meta.json"),
+        let meta_path = self.data_dir.join("xray/.binary_meta.json");
+        if let Err(err) = std::fs::write(
+            &meta_path,
             serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-        );
+        ) {
+            tracing::warn!(%err, path = %meta_path.display(), "xray: failed to write binary metadata");
+        }
 
         self.manager.set_binary(path_str.clone());
         // Persist "" (auto-detect, which always resolves bin_dir/xray-rust first and is valid in possible_values).
@@ -1532,9 +1559,12 @@ impl Xray {
             tracing::warn!(%err, "xray: failed to persist xray/binary auto-detect option");
         }
         if !self.config.get_as_string(CFG_XRAY_BINARY, "")().is_empty() {
-            let _ = self
+            if let Err(err) = self
                 .config
-                .set_config_option(CFG_XRAY_BINARY, serde_json::Value::String(String::new()));
+                .set_config_option(CFG_XRAY_BINARY, serde_json::Value::String(String::new()))
+            {
+                tracing::warn!(%err, "xray: failed to clear legacy xray binary option");
+            }
         }
         if let Err(err) = self
             .config
@@ -1711,7 +1741,10 @@ impl Xray {
         }
 
         let ts = now().to_string();
-        let _ = std::fs::write(xray_dir.join(".geodata_updated_at"), ts.as_bytes());
+        let geodata_stamp = xray_dir.join(".geodata_updated_at");
+        if let Err(err) = std::fs::write(&geodata_stamp, ts.as_bytes()) {
+            tracing::warn!(%err, path = %geodata_stamp.display(), "xray: failed to write geodata update timestamp");
+        }
         let meta = json!({
             "source": source,
             "repo": repo_label,
@@ -1722,10 +1755,13 @@ impl Xray {
             "geositeDigest": geosite_digest,
             "updatedAt": now(),
         });
-        let _ = std::fs::write(
-            xray_dir.join(".geodata_meta.json"),
+        let geodata_meta = xray_dir.join(".geodata_meta.json");
+        if let Err(err) = std::fs::write(
+            &geodata_meta,
             serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-        );
+        ) {
+            tracing::warn!(%err, path = %geodata_meta.display(), "xray: failed to write geodata metadata");
+        }
         if let Ok(mut cache) = self.update_cache.lock() {
             *cache = None;
         }
@@ -2088,8 +2124,13 @@ impl Xray {
         if now().saturating_sub(last) < 6 * 3600 {
             return;
         }
-        let _ = std::fs::create_dir_all(self.data_dir.join("xray"));
-        let _ = std::fs::write(&stamp_path, now().to_string().as_bytes());
+        let xray_dir = self.data_dir.join("xray");
+        if let Err(err) = std::fs::create_dir_all(&xray_dir) {
+            tracing::warn!(%err, path = %xray_dir.display(), "xray: failed to create xray dir for auto-update stamp");
+        }
+        if let Err(err) = std::fs::write(&stamp_path, now().to_string().as_bytes()) {
+            tracing::warn!(%err, path = %stamp_path.display(), "xray: failed to write auto-update stamp");
+        }
 
         let updates = self.check_updates(true);
         let binary_update = updates
@@ -2520,7 +2561,9 @@ impl Xray {
             .unwrap_or(false);
         if (is_active || is_extra) && self.is_connected() {
             if let Some(active_id) = self.store.active_node_id() {
-                let _ = self.connect_node(&active_id, None);
+                if let Err(error) = self.connect_node(&active_id, None) {
+                    tracing::warn!(%error, node_id = %active_id, "xray: failed to reconnect active node after node update");
+                }
             }
         }
         Ok(updated)
@@ -2540,7 +2583,9 @@ impl Xray {
         let res = self.store.remove_node(id);
         if res.is_ok() && !is_active && is_extra && self.is_connected() {
             if let Some(active_id) = self.store.active_node_id() {
-                let _ = self.connect_node(&active_id, None);
+                if let Err(error) = self.connect_node(&active_id, None) {
+                    tracing::warn!(%error, node_id = %active_id, "xray: failed to reconnect active node after extra node deletion");
+                }
             }
         }
         res
@@ -2616,7 +2661,9 @@ impl Xray {
                 // keeping a stale connection with no selectable node.
                 if self.is_connected() && self.store.active_node_id().is_none() {
                     tracing::warn!("xray: active node disappeared during subscription refresh");
-                    let _ = self.manager.disconnect();
+                    if let Err(error) = self.manager.disconnect() {
+                        tracing::warn!(%error, "xray: failed to disconnect after active node disappeared");
+                    }
                     self.reset_vpn_config();
                 }
                 count
@@ -2655,17 +2702,21 @@ impl Xray {
     fn clear_stale_splittun_proxy(&self, port: u16) {
         let xray_proxy = self.stale_xray_proxy_url(port);
         if self.config.get_as_string("splittun/proxy", "")() == xray_proxy {
-            let _ = self.config.set_config_option(
+            if let Err(error) = self.config.set_config_option(
                 "splittun/proxy",
                 serde_json::Value::String(String::new()),
-            );
+            ) {
+                tracing::warn!(%error, "xray: failed to clear stale splittun/proxy");
+            }
         }
     }
 
     /// Clears VPN state only. Split Tunnel settings are intentionally left
     /// untouched, so disconnecting Xray does not disable Split Tunnel.
     pub(crate) fn reset_vpn_config(&self) {
-        let _ = self.config.set_config_option("spn/enable", serde_json::Value::Bool(false));
+        if let Err(error) = self.config.set_config_option("spn/enable", serde_json::Value::Bool(false)) {
+            tracing::warn!(%error, "xray: failed to clear spn/enable in reset_vpn_config");
+        }
         let port = self.configured_inbound_port();
         self.clear_stale_splittun_proxy(port);
     }
@@ -2805,12 +2856,16 @@ impl Xray {
 
         self.store.set_active(&node.subscription_id, &node.id)?;
         if inbound_port_override.is_some() {
-            let _ = self.config.set_config_option(
+            if let Err(error) = self.config.set_config_option(
                 CFG_XRAY_INBOUND_PORT,
                 serde_json::Value::Number(u64::from(inbound_port).into()),
-            );
+            ) {
+                tracing::warn!(%error, inbound_port, "xray: failed to persist inbound port override");
+            }
         }
-        let _ = self.config.set_config_option("spn/enable", serde_json::Value::Bool(true));
+        if let Err(error) = self.config.set_config_option("spn/enable", serde_json::Value::Bool(true)) {
+            tracing::warn!(%error, "xray: failed to persist spn/enable=true");
+        }
         self.clear_stale_splittun_proxy(inbound_port);
 
         let probe = Arc::clone(self);
@@ -2856,7 +2911,9 @@ impl Xray {
             .connect_op_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _ = self.manager.disconnect();
+        if let Err(error) = self.manager.disconnect() {
+            tracing::warn!(%error, "xray: manager disconnect failed");
+        }
         self.store.clear_active();
         self.reset_vpn_config();
         self.manager.status()

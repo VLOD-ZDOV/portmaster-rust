@@ -161,16 +161,21 @@ pub fn check_connection_type(
 ) -> bool {
     let inbound = conn.inbound;
     let conn_type = conn.conn_type;
-    let Some(entity) = conn.entity.as_mut() else {
+    let Some(is_localhost) = conn.entity.as_ref().map(|e| e.ip_scope.is_localhost()) else {
         return false;
     };
 
-    // Block incoming connections, if not from localhost.
-    if p.block_inbound() && inbound && !entity.ip_scope.is_localhost() {
+    // Block incoming connections, if not from localhost. Unlike Go, an explicit
+    // incoming rule (e.g. `+ 192.168.1.5`) in the app's own profile wins.
+    if p.block_inbound() && inbound && !is_localhost && !local_binary_permits_connection(conn, p)
+    {
         conn.drop_conn("inbound connections blocked", CFG_OPTION_BLOCK_INBOUND_KEY);
         return true;
     }
 
+    let Some(entity) = conn.entity.as_mut() else {
+        return false;
+    };
     // Check for P2P and related connections.
     if p.block_p2p() && !inbound {
         // Block anything that is in the P2P filter list.

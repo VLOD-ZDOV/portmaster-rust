@@ -126,7 +126,7 @@ impl BasicResolverConn {
             return false;
         }
 
-        let mut state = self.fail_state.lock().unwrap();
+        let mut state = self.fail_state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
 
         if let Some(started) = state.failing_started {
@@ -150,7 +150,7 @@ impl BasicResolverConn {
 
     pub fn reset_failure(&self) {
         self.failing.store(false, Ordering::Relaxed);
-        let mut state = self.fail_state.lock().unwrap();
+        let mut state = self.fail_state.lock().unwrap_or_else(|e| e.into_inner());
         state.fails = 0;
         state.failing_started = None;
     }

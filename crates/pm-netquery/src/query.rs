@@ -410,7 +410,7 @@ impl Builder {
         if let Some(col) = column(field) {
             return Ok(col.name.to_string());
         }
-        if self.whitelisted.iter().any(|f| f == field) || self.selected.iter().any(|f| f == field) {
+        if self.whitelisted.iter().any(|f| f == field) {
             return Ok(field.to_string());
         }
         Err(invalid(format!("column name {field:?} not allowed")))
@@ -548,10 +548,12 @@ impl Builder {
                 // Validate what is emitted: with another key set (e.g. `$count`), Go
                 // validates that field instead and interpolates `$field` unchecked.
                 let f = self.validate_column(f)?;
+                check_as(alias, "$field")?;
                 let alias = if alias.is_empty() { f.clone() } else { alias.clone() };
                 self.selected.push(format!("{f} AS {alias}"));
                 self.whitelisted.push(alias);
             } else if let Some(c) = &s.count {
+                check_as(&c.as_, "$count")?;
                 let alias = if c.as_.is_empty() { format!("{col}_count") } else { c.as_.clone() };
                 let distinct = if c.distinct { "DISTINCT " } else { "" };
                 self.selected.push(format!("COUNT({distinct}{col}) AS {alias}"));
@@ -574,6 +576,7 @@ impl Builder {
         if a.as_.is_empty() {
             return Err(invalid(format!("missing 'as' for {what}")));
         }
+        check_as(&a.as_, what)?;
         let clause = if !a.field.is_empty() {
             field.to_string()
         } else {

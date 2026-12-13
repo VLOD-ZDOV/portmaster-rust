@@ -103,10 +103,11 @@ impl Upgrader {
             }
         }
 
+        let previous_index = current.clone();
         let upgrade_error = match self.upgrade_move_files(downloaded) {
             Ok(()) => {
                 // Go installs the new index before running the post-upgrade
-                // commands and keeps it even if they fail.
+                // commands, and recovery rolls back both files and index.
                 *current = Some(downloaded.clone());
                 self.apply_post_upgrade_commands(downloaded)
             }
@@ -118,7 +119,10 @@ impl Upgrader {
         };
 
         match self.recover_from_failed_upgrade() {
-            Ok(()) => Err(UpgradeError::Recovered(upgrade_error.to_string())),
+            Ok(()) => {
+                *current = previous_index;
+                Err(UpgradeError::Recovered(upgrade_error.to_string()))
+            }
             Err(_) => Err(UpgradeError::UpgradeFailed(upgrade_error.to_string())),
         }
     }
@@ -129,9 +133,13 @@ impl Upgrader {
         let trust_store = match &self.config.verify {
             Some(ts) => Some(ts.clone()),
             None => {
-                if self.config.name == "portmaster" {
+                if self.config.name == crate::configure::DEFAULT_BINARY_INDEX_NAME
+                    || self.config.name == "portmaster"
+                {
                     Some(pm_jess::binary_trust_store())
-                } else if self.config.name == "intel" {
+                } else if self.config.name == crate::configure::DEFAULT_INTEL_INDEX_NAME
+                    || self.config.name == "intel"
+                {
                     Some(pm_jess::intel_trust_store())
                 } else {
                     None
@@ -150,7 +158,8 @@ impl Upgrader {
                 .map_err(|error| UpgradeError::MoveIndexFile(index_path.display().to_string(), error.to_string()))?;
             pm_jess::verify_json_signature(&content, ts)
                 .map_err(|error| UpgradeError::Verify(format!("index signature verification failed: {error}")))?;
-        } else if (self.config.auto_download || self.config.auto_apply || !self.config.index_urls.is_empty())
+        } else if !self.config.allow_unverified
+            && (self.config.auto_download || self.config.auto_apply || !self.config.index_urls.is_empty())
             && self.config.name != "test"
         {
             return Err(UpgradeError::Verify(
@@ -159,7 +168,11 @@ impl Upgrader {
         }
 
         // Reset the purge directory, so a clean rollback is possible.
-        let _ = std::fs::remove_dir_all(&self.config.purge_directory);
+        if let Err(error) = std::fs::remove_dir_all(&self.config.purge_directory) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(UpgradeError::CreatePurgeDirectory(error.to_string()));
+            }
+        }
         ensure_directory(Path::new(&self.config.purge_directory), PUBLIC_READ_EXEC_PERMISSION)
             .map_err(|error| UpgradeError::CreatePurgeDirectory(error.to_string()))?;
 
@@ -407,7 +420,9 @@ fn set_file_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+            tracing::warn!(%error, path = %path.display(), mode, "updates: failed to set file permissions");
+        }
     }
     #[cfg(not(unix))]
     {

@@ -927,7 +927,13 @@ impl SubscriptionStore {
             .db
             .query(&query)?
             .into_iter()
-            .filter_map(|record| record.decode::<Subscription>().ok())
+            .filter_map(|record| match record.decode::<Subscription>() {
+                Ok(sub) => Some(sub),
+                Err(error) => {
+                    tracing::warn!(%error, key = %record.key.key, "xray: failed to decode subscription record");
+                    None
+                }
+            })
             .collect();
         subscriptions.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(subscriptions)

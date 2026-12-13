@@ -275,11 +275,11 @@ fn split_endpoint(authority: &str, default_port: u16) -> Result<(String, u16), P
             return Err(ParseError::Syntax("invalid IPv6 authority".into()));
         };
         (host, port)
+    } else if authority.matches(':').count() == 1 {
+        let (host, port) = authority.split_once(':').expect("single colon");
+        (host, port)
     } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) if !port.contains(':') => (host, port),
-            _ => (authority, ""),
-        }
+        (authority, "")
     };
     if host.is_empty() {
         return Err(ParseError::Syntax("missing server address".into()));
@@ -628,6 +628,9 @@ fn parse_vmess(body: &str, fragment: Option<&str>) -> Result<ParsedProfile, Pars
     if matches!(field("mux").to_ascii_lowercase().as_str(), "1" | "true") {
         profile.mux_enabled = true;
     }
+    if let Ok(hb) = field("heartbeat").parse::<u16>() {
+        profile.ws_heartbeat_period = hb;
+    }
     if matches!(field("frag").to_ascii_lowercase().as_str(), "1" | "true") {
         profile.fragment_enabled = true;
     }
@@ -960,13 +963,23 @@ fn wg_list(fields: &WgFields, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn parse_optional_u16(raw: &str, field: &'static str) -> Result<u16, ParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    trimmed
+        .parse::<u16>()
+        .map_err(|error| ParseError::Field(field, error.to_string()))
+}
+
 fn wireguard_profile_from_ini(
     interface: &WgFields,
     peer: &WgFields,
     secret_key: String,
     public_key: String,
     endpoint: String,
-) -> WireGuardProfile {
+) -> Result<WireGuardProfile, ParseError> {
     let mtu = wg_one(interface, "mtu").parse::<u16>().unwrap_or(1420);
     let keep_alive = match wg_one(peer, "persistentkeepalive").to_ascii_lowercase().as_str() {
         "off" => 0,
@@ -982,7 +995,7 @@ fn wireguard_profile_from_ini(
             vec!["0.0.0.0/0".to_string()]
         };
     }
-    WireGuardProfile {
+    Ok(WireGuardProfile {
         secret_key,
         public_key,
         pre_shared_key: wg_one(peer, "presharedkey"),
@@ -992,13 +1005,13 @@ fn wireguard_profile_from_ini(
         dns: wg_list(interface, "dns"),
         mtu,
         keep_alive,
-        jc: wg_one(interface, "jc").parse::<u16>().unwrap_or(0),
-        jmin: wg_one(interface, "jmin").parse::<u16>().unwrap_or(0),
-        jmax: wg_one(interface, "jmax").parse::<u16>().unwrap_or(0),
-        s1: wg_one(interface, "s1").parse::<u16>().unwrap_or(0),
-        s2: wg_one(interface, "s2").parse::<u16>().unwrap_or(0),
-        s3: wg_one(interface, "s3").parse::<u16>().unwrap_or(0),
-        s4: wg_one(interface, "s4").parse::<u16>().unwrap_or(0),
+        jc: parse_optional_u16(&wg_one(interface, "jc"), "jc")?,
+        jmin: parse_optional_u16(&wg_one(interface, "jmin"), "jmin")?,
+        jmax: parse_optional_u16(&wg_one(interface, "jmax"), "jmax")?,
+        s1: parse_optional_u16(&wg_one(interface, "s1"), "s1")?,
+        s2: parse_optional_u16(&wg_one(interface, "s2"), "s2")?,
+        s3: parse_optional_u16(&wg_one(interface, "s3"), "s3")?,
+        s4: parse_optional_u16(&wg_one(interface, "s4"), "s4")?,
         h1: wg_one(interface, "h1"),
         h2: wg_one(interface, "h2"),
         h3: wg_one(interface, "h3"),
@@ -1008,7 +1021,7 @@ fn wireguard_profile_from_ini(
         i3: wg_one(interface, "i3"),
         i4: wg_one(interface, "i4"),
         i5: wg_one(interface, "i5"),
-    }
+    })
 }
 
 fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, ParseError> {
@@ -1064,7 +1077,12 @@ fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, Pa
             .or_else(|| params.get("keep_alive"))
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(25);
-        let param_u16 = |k: &str| params.get(k).and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+        let param_u16 = |k: &'static str| -> Result<u16, ParseError> {
+            match params.get(k) {
+                Some(v) => parse_optional_u16(v, k),
+                None => Ok(0),
+            }
+        };
         let param_str = |k: &str| params.get(k).cloned().unwrap_or_default();
 
         let mut profile = default_profile(
@@ -1083,13 +1101,13 @@ fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, Pa
             dns,
             mtu,
             keep_alive,
-            jc: param_u16("jc"),
-            jmin: param_u16("jmin"),
-            jmax: param_u16("jmax"),
-            s1: param_u16("s1"),
-            s2: param_u16("s2"),
-            s3: param_u16("s3"),
-            s4: param_u16("s4"),
+            jc: param_u16("jc")?,
+            jmin: param_u16("jmin")?,
+            jmax: param_u16("jmax")?,
+            s1: param_u16("s1")?,
+            s2: param_u16("s2")?,
+            s3: param_u16("s3")?,
+            s4: param_u16("s4")?,
             h1: param_str("h1"),
             h2: param_str("h2"),
             h3: param_str("h3"),
@@ -1131,7 +1149,7 @@ fn parse_wireguard(body: &str, name: Option<String>) -> Result<ParsedProfile, Pa
         secret_key,
         public_key,
         endpoint,
-    ));
+    )?);
     Ok(profile)
 }
 
@@ -1163,7 +1181,7 @@ pub fn parse_link(raw: &str) -> Result<ParsedProfile, ParseError> {
             secret_key,
             public_key,
             endpoint,
-        ));
+        )?);
         return Ok(profile);
     }
     let (scheme, body) = raw
@@ -1593,6 +1611,12 @@ pub fn encode_share_link(p: &ParsedProfile) -> String {
                 }
                 if p.fragment_enabled { m.insert("frag".into(), serde_json::Value::String("1".into())); }
                 if p.tcp_fast_open { m.insert("tfo".into(), serde_json::Value::String("1".into())); }
+                if p.ws_heartbeat_period > 0 {
+                    m.insert(
+                        "heartbeat".into(),
+                        serde_json::Value::String(p.ws_heartbeat_period.to_string()),
+                    );
+                }
             }
             format!("vmess://{}", STANDARD.encode(obj.to_string().as_bytes()))
         }

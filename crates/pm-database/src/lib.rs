@@ -124,7 +124,9 @@ pub fn ensure_directory(path: impl AsRef<Path>) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+            tracing::warn!(%error, path = %path.display(), "database: failed to set 0700 permissions on directory");
+        }
     }
 
     Ok(())
@@ -311,27 +313,54 @@ impl Databases {
 
     /// Runs light maintenance on all open databases.
     pub fn maintain(&self) -> Result<()> {
+        let mut first_err: Option<Error> = None;
         for controller in self.snapshot() {
-            controller.maintain()?;
+            if let Err(err) = controller.maintain() {
+                tracing::warn!(%err, "database: maintain failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Runs thorough maintenance on all open databases.
     pub fn maintain_thorough(&self) -> Result<()> {
+        let mut first_err: Option<Error> = None;
         for controller in self.snapshot() {
-            controller.maintain_thorough()?;
+            if let Err(err) = controller.maintain_thorough() {
+                tracing::warn!(%err, "database: maintain_thorough failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Maintains record states on all open databases.
     pub fn maintain_record_states(&self) -> Result<()> {
         let purge_deleted_before = now();
+        let mut first_err: Option<Error> = None;
         for controller in self.snapshot() {
-            controller.maintain_record_states(purge_deleted_before)?;
+            if let Err(err) = controller.maintain_record_states(purge_deleted_before) {
+                tracing::warn!(%err, "database: maintain_record_states failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Shuts down all open databases.
@@ -339,10 +368,19 @@ impl Databases {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        let mut first_err: Option<Error> = None;
         for controller in self.snapshot() {
-            controller.shutdown()?;
+            if let Err(err) = controller.shutdown() {
+                tracing::warn!(%err, "database: controller shutdown failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn snapshot(&self) -> Vec<Arc<Controller>> {

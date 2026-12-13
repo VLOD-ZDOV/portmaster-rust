@@ -13,6 +13,14 @@ use crate::dial::{connect_tcp, resolve_peers};
 use crate::egress::{EgressCache, EgressGuard};
 use crate::metrics::ProxyMetrics;
 
+struct SessionGuard(Arc<ProxyMetrics>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.session_finished();
+    }
+}
+
 pub struct TcpProxyConfig {
     pub max_sessions: usize,
     pub connect_timeout: Duration,
@@ -107,14 +115,13 @@ impl TcpProxy {
                             {
                                 let _ = socket2::SockRef::from(&client_stream).set_tcp_quickack(true);
                             }
-                            if self.config.max_sessions > 0
-                                && self.metrics.active_sessions.load(Ordering::Relaxed) >= self.config.max_sessions
-                            {
+                            if !self.metrics.try_start_session(self.config.max_sessions) {
                                 warn!("tcp_proxy: max concurrent sessions reached, dropping connection from {}", peer_addr);
                                 self.metrics.inc_errors();
                                 drop(client_stream);
                                 continue;
                             }
+                            let session_guard = SessionGuard(Arc::clone(&self.metrics));
 
                             let local_addr = match client_stream.local_addr() {
                                 Ok(a) => a,
@@ -140,7 +147,7 @@ impl TcpProxy {
                             let egress = Arc::clone(&self.egress);
 
                             tokio::spawn(async move {
-                                metrics.session_started();
+                                let _session_guard = session_guard;
                                 if let Err(e) = handle_tcp_session(
                                     client_stream,
                                     decision,
@@ -153,7 +160,6 @@ impl TcpProxy {
                                     debug!("tcp_session closed with error: {}", e);
                                     metrics.inc_errors();
                                 }
-                                metrics.session_finished();
                             });
                         }
                         Err(e) => {

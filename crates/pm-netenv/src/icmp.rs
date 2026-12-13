@@ -117,7 +117,19 @@ pub fn parse_icmp_v4(data: &[u8]) -> Option<IcmpV4Packet> {
 /// Reads the echo ID and sequence from the original packet embedded in an
 /// ICMP error, like Go's `icmp.ParseMessage` on `Payload[ipv4.HeaderLen:]`.
 pub fn embedded_echo_ids(packet: &IcmpV4Packet) -> Option<(u16, u16)> {
-    let original = packet.payload.get(20..)?;
+    let first = *packet.payload.first()?;
+    let ihl = if first >> 4 == 4 {
+        let len = ((first & 0x0f) as usize) * 4;
+        if len < 20 {
+            return None;
+        }
+        len
+    } else if first == 0 {
+        20
+    } else {
+        return None;
+    };
+    let original = packet.payload.get(ihl..)?;
     if original.first() != Some(&8) || original.len() < 8 {
         return None;
     }
@@ -655,5 +667,19 @@ mod tests {
         assert_eq!(&packet[4..6], &0x1234u16.to_be_bytes());
         assert_eq!(&packet[6..8], &0x5678u16.to_be_bytes());
         assert_eq!(target_socket_address(Ipv4Addr::new(1, 2, 3, 4)).port(), 0);
+    }
+
+    #[test]
+    fn embedded_echo_ids_respects_ipv4_ihl_with_options() {
+        let mut payload = vec![0u8; 24];
+        payload[0] = 0x46; // version 4, IHL = 6 (24 bytes)
+        payload.extend_from_slice(&build_echo(0x1122, 0x3344));
+        let pkt = IcmpV4Packet {
+            type_code: IcmpV4Type::TimeExceeded,
+            id: 0,
+            seq: 0,
+            payload,
+        };
+        assert_eq!(embedded_echo_ids(&pkt), Some((0x1122, 0x3344)));
     }
 }

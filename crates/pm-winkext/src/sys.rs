@@ -42,6 +42,8 @@ mod ffi {
     pub const SERVICE_RUNNING: u32 = 0x0000_0004;
     pub const SERVICE_NO_CHANGE: u32 = 0xffff_ffff;
     pub const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+    pub const WAIT_OBJECT_0: u32 = 0;
+    pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
     /// Win32 `OVERLAPPED` structure (32 bytes on x64).
     #[repr(C)]
@@ -94,6 +96,8 @@ mod ffi {
             lp_number_of_bytes_transferred: *mut u32,
             b_wait: i32,
         ) -> i32;
+        pub fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        pub fn CancelIoEx(h_file: Handle, lp_overlapped: *mut Overlapped) -> i32;
         pub fn ReadFile(
             h_file: Handle,
             lp_buffer: *mut c_void,

@@ -296,10 +296,19 @@ impl LayeredProfile {
                 continue;
             }
             changed = true;
-            if let Ok(profile) = load_local(&layer.profile.id) {
-                inner.layers[index] =
-                    Arc::new(Layer::parse(Arc::new(profile), &self.config, &self.global));
-                updated_indices.push(index);
+            match load_local(&layer.profile.id) {
+                Ok(profile) => {
+                    inner.layers[index] =
+                        Arc::new(Layer::parse(Arc::new(profile), &self.config, &self.global));
+                    updated_indices.push(index);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        profile = %layer.profile.id,
+                        %error,
+                        "profile: failed to reload outdated local profile"
+                    );
+                }
             }
         }
 

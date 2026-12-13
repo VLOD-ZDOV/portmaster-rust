@@ -341,11 +341,16 @@ impl CoreProfiles {
             let existing = self.store.get(special_id).ok()
                .or_else(|| {
                     create_special_profile(special_id, md.path()).inspect(|profile| {
-                        let _ = self.store.save(profile);
-                        self.profiles
+                        if let Err(error) = self.store.save(profile) {
+                            tracing::warn!(%error, id = profile.id, "profile: failed to save special profile");
+                        }
+                        let mut profiles = self
+                            .profiles
                             .write()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .push(profile.clone());
+                            .unwrap_or_else(|error| error.into_inner());
+                        if !profiles.iter().any(|p| p.id == profile.id && p.source == profile.source) {
+                            profiles.push(profile.clone());
+                        }
                     })
                 });
             if let Some(profile) = existing {
@@ -384,10 +389,13 @@ impl CoreProfiles {
                     if let Err(error) = self.store.save(&created) {
                         tracing::warn!(%error, "profile: failed to save tag profile");
                     } else {
-                        self.profiles
+                        let mut profiles = self
+                            .profiles
                             .write()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .push(created.clone());
+                            .unwrap_or_else(|error| error.into_inner());
+                        if !profiles.iter().any(|p| p.id == created.id && p.source == created.source) {
+                            profiles.push(created.clone());
+                        }
                     }
                     created
                 } else {
@@ -416,10 +424,13 @@ impl CoreProfiles {
                 if let Err(error) = self.store.save(&created) {
                     tracing::warn!(%error, "profile: failed to save created profile");
                 } else {
-                    self.profiles
+                    let mut profiles = self
+                        .profiles
                         .write()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(created.clone());
+                        .unwrap_or_else(|error| error.into_inner());
+                    if !profiles.iter().any(|p| p.id == created.id && p.source == created.source) {
+                        profiles.push(created.clone());
+                    }
                 }
                 created
                 }
@@ -1157,10 +1168,20 @@ impl PacketEnv for CoreFirewallEnv {
     }
 
     fn ipv6_enabled(&self) -> bool {
-        self.addresses
-            .get_assigned_addresses()
-            .map(|(_, ipv6)| !ipv6.is_empty())
-            .unwrap_or(false)
+        match self.addresses.get_assigned_addresses() {
+            Ok((_, ipv6)) => !ipv6.is_empty(),
+            Err(error) => {
+                tracing::debug!(%error, "filter: failed to query assigned addresses for ipv6 check; falling back to stack probe");
+                #[cfg(unix)]
+                {
+                    std::path::Path::new("/proc/net/if_inet6").exists()
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            }
+        }
     }
 
     fn is_proxied_split_tunnel_connection(&self, conn: &pm_network::Connection) -> bool {
@@ -1189,6 +1210,11 @@ impl PacketEnv for CoreFirewallEnv {
                 }
             }
             let process = conn.process.as_ref()?;
+            // Kernel sockets (e.g. a WireGuard server on 51820) and unattributed
+            // packets must not be desynced by a strategy meant for apps.
+            if process.pid <= 0 {
+                return None;
+            }
             if is_active_xray_pid(self.profiles.xray_pid_slot(), process)
                 || is_active_zapret_pid(self.profiles.zapret_pids_slot(), process)
             {
@@ -1491,7 +1517,7 @@ impl Firewall {
         let process_cache =
             ProcessCache::with_default_tag_handlers(ProcReader::new(pm_netstate::ProcFs::default()));
         profiles.set_process_cache(Arc::clone(&process_cache));
-        let netstate = Arc::new(pm_netstate::NetState::new(pm_netstate::ProcFs::default()));
+        let netstate = Arc::new(pm_netstate::NetState::system());
         let processes: Arc<dyn ProcessResolver> = Arc::new(SystemProcessResolver::new(
             process_cache,
             Arc::clone(&netstate),
@@ -1631,11 +1657,11 @@ impl Firewall {
         self.handler.reset_all_connection_verdicts();
         let ipv6 = self.env.ipv6_enabled();
         if let Err(error) = self.conntrack.delete_all_marked(ipv6) {
-            tracing::debug!(%error, "filter: failed to delete marked conntrack entries");
+            tracing::warn!(%error, "filter: failed to delete marked conntrack entries");
         }
         if include_unmarked {
             if let Err(error) = self.conntrack.delete_unmarked(ipv6) {
-                tracing::debug!(%error, "filter: failed to delete unmarked conntrack entries");
+                tracing::warn!(%error, "filter: failed to delete unmarked conntrack entries");
             }
         }
         self.clear_winkext_cache();
@@ -1727,12 +1753,19 @@ impl Firewall {
                 iptables::ONCE,
                 iptables::V6_CHAINS,
             ) {
-                iptables::deactivate(&Cmd::v4(), iptables::ONCE, iptables::V4_CHAINS)
-                    .map_err(|e| anyhow::anyhow!("deactivate IPv4 iptables after failure: {e}"))?;
                 self.started.store(false, Ordering::SeqCst);
+                if let Err(deact_error) =
+                    iptables::deactivate(&Cmd::v4(), iptables::ONCE, iptables::V4_CHAINS)
+                {
+                    tracing::warn!(%deact_error, "filter: failed to deactivate IPv4 iptables after IPv6 failure");
+                }
                 return Err(anyhow::anyhow!("activate IPv6 iptables: {error}"));
             }
         }
+
+        // Activation flushed the Portmaster chains, including the Zapret rules
+        // inside them; restore those if Zapret is already running (resume).
+        self.env.zapret.manager.reapply_iptables();
 
         // Like Go's activateNfqueueFirewall: drop stale verdict-marked entries
         // so old verdicts do not survive a restart. Errors are non-fatal.
@@ -1819,7 +1852,9 @@ impl Firewall {
         let stop = tokio::spawn(async move {
             cancel_stop.cancelled().await;
             for queue in queues {
-                let _ = queue.stop().await;
+                if let Err(error) = queue.stop().await {
+                    tracing::warn!(%error, "filter: failed to stop nfqueue");
+                }
             }
         });
 
@@ -1827,8 +1862,13 @@ impl Firewall {
             let metrics = Arc::clone(&self.metrics);
             let cancel_metrics = cancel.clone();
             if self.metrics_enabled {
-                let _ = metrics.enable();
-                Some(tokio::spawn(async move { metrics.run(cancel_metrics).await }))
+                match metrics.enable() {
+                    Ok(()) => Some(tokio::spawn(async move { metrics.run(cancel_metrics).await })),
+                    Err(error) => {
+                        tracing::warn!(%error, "filter: failed to enable packet metrics");
+                        None
+                    }
+                }
             } else {
                 None
             }
@@ -1955,6 +1995,37 @@ impl Firewall {
             tracing::warn!(%error, "filter: failed to delete marked conntrack entries on stop");
         }
         Ok(())
+    }
+
+    /// Synchronous teardown used by `Service::shutdown()`.
+    #[cfg(target_os = "linux")]
+    pub fn stop_sync(&self) {
+        if !self.started.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cancel();
+        self.metrics.disable();
+        let tasks: Vec<_> = std::mem::take(
+            &mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()),
+        );
+        for task in tasks {
+            task.abort();
+        }
+        use pm_interception::iptables::{self, Cmd};
+        if let Err(error) = iptables::deactivate(&Cmd::v4(), iptables::ONCE, iptables::V4_CHAINS) {
+            tracing::warn!(%error, "filter: failed to clean up IPv4 iptables");
+        }
+        if self.env.ipv6_enabled() {
+            if let Err(error) = iptables::deactivate(&Cmd::v6(), iptables::ONCE, iptables::V6_CHAINS) {
+                tracing::warn!(%error, "filter: failed to clean up IPv6 iptables");
+            }
+        }
+        if let Err(error) = self.conntrack.delete_all_marked(self.env.ipv6_enabled()) {
+            tracing::warn!(%error, "filter: failed to delete marked conntrack entries on stop");
+        }
     }
 
     /// Starts interception through the Windows kernel extension and spawns the
@@ -2123,6 +2194,64 @@ impl Firewall {
         Ok(())
     }
 
+    /// Synchronous teardown used by `Service::shutdown()`.
+    #[cfg(windows)]
+    pub fn stop_sync(&self) {
+        self.started.store(false, Ordering::SeqCst);
+        self.cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cancel();
+        let tasks: Vec<_> = std::mem::take(
+            &mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()),
+        );
+        for task in tasks {
+            task.abort();
+        }
+
+        let kext = {
+            let mut guard = self
+                .winkext
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.take()
+        };
+
+        if let Some(kext) = kext {
+            let _ = kext.shutdown();
+            let mut unwrapped = Arc::try_unwrap(kext);
+            if unwrapped.is_err() {
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    match Arc::try_unwrap(unwrapped.unwrap_err()) {
+                        Ok(k) => {
+                            unwrapped = Ok(k);
+                            break;
+                        }
+                        Err(k) => {
+                            unwrapped = Err(k);
+                        }
+                    }
+                }
+            }
+            match unwrapped {
+                Ok(mut kext) => {
+                    if let Err(error) = kext.stop() {
+                        tracing::warn!(%error, "filter: failed to stop windows kext cleanly");
+                    }
+                    let _ = pm_winkext::force_stop_driver();
+                }
+                Err(kext) => {
+                    tracing::warn!("filter: kext Arc still referenced elsewhere, forcing shutdown");
+                    let _ = kext.shutdown();
+                    let _ = pm_winkext::force_stop_driver();
+                }
+            }
+        } else {
+            let _ = pm_winkext::force_stop_driver();
+        }
+    }
+
     /// Non-Windows, non-Linux stub: native interception is not available.
     #[cfg(all(not(target_os = "linux"), not(windows)))]
     pub fn start(&self) -> anyhow::Result<()> {
@@ -2135,6 +2264,10 @@ impl Firewall {
     pub async fn stop(&self) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Synchronous teardown stub for non-Linux, non-Windows platforms.
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
+    pub fn stop_sync(&self) {}
 }
 
 #[cfg(target_os = "linux")]
@@ -2534,10 +2667,17 @@ fn windows_verdict_loop(
 ) {
     tracing::info!("filter: starting windows verdict processing loop");
     let is_v2 = matches!(kext.backend(), Some(pm_winkext::Backend::V2));
+    let mut consecutive_errors: u32 = 0;
+    let mut err_backoff = Duration::from_millis(50);
 
     while !cancel.is_cancelled() {
         if is_v2 {
-            match kext.recv_info() {
+            let res = kext.recv_info();
+            if matches!(res, Ok(Some(_))) {
+                consecutive_errors = 0;
+                err_backoff = Duration::from_millis(50);
+            }
+            match res {
                 Ok(Some(pm_winkext::Info::ConnectionV4(conn))) => {
                     let inbound = conn.direction > 0;
                     let (src, dst) = if inbound {
@@ -2654,13 +2794,22 @@ fn windows_verdict_loop(
                     if cancel.is_cancelled() {
                         break;
                     }
-                    tracing::warn!(%error, "filter: windows kext read error");
-                    std::thread::sleep(Duration::from_millis(50));
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors == 1 || consecutive_errors == 10 || consecutive_errors % 100 == 0 {
+                        tracing::warn!(%error, consecutive_errors, backoff_ms = err_backoff.as_millis(), "filter: windows kext read error");
+                    }
+                    std::thread::sleep(err_backoff);
+                    err_backoff = (err_backoff * 2).min(Duration::from_secs(5));
                 }
             }
         } else {
             // v1 ioctl backend
-            match kext.recv_verdict_request() {
+            let res = kext.recv_verdict_request();
+            if matches!(res, Ok(Some(_))) {
+                consecutive_errors = 0;
+                err_backoff = Duration::from_millis(50);
+            }
+            match res {
                 Ok(Some(req)) => {
                     let inbound = req.direction > 0;
                     let (src, dst) = if req.ip_v6 == 1 {
@@ -2732,8 +2881,12 @@ fn windows_verdict_loop(
                     if cancel.is_cancelled() {
                         break;
                     }
-                    tracing::warn!(%error, "filter: windows kext v1 read error");
-                    std::thread::sleep(Duration::from_millis(50));
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors == 1 || consecutive_errors == 10 || consecutive_errors % 100 == 0 {
+                        tracing::warn!(%error, consecutive_errors, backoff_ms = err_backoff.as_millis(), "filter: windows kext v1 read error");
+                    }
+                    std::thread::sleep(err_backoff);
+                    err_backoff = (err_backoff * 2).min(Duration::from_secs(5));
                 }
             }
         }

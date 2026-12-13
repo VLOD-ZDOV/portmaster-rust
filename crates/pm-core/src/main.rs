@@ -116,7 +116,9 @@ fn run_interactive(options: cli::Options) -> ExitCode {
     runtime.block_on(async {
         // The log directory may not exist yet; create it before logging starts.
         if !options.log_to_stdout {
-            let _ = pm_database::ensure_directory(&options.log_dir);
+            if let Err(error) = pm_database::ensure_directory(&options.log_dir) {
+                eprintln!("failed to create log directory {}: {error}", options.log_dir.display());
+            }
         }
         pm_core::logging::init(&options);
         tracing::info!(version = %cli::version(), "starting core");
@@ -159,7 +161,9 @@ fn run_interactive(options: cli::Options) -> ExitCode {
             }
         };
         #[cfg(windows)]
-        let _ = pm_winkext::force_stop_driver();
+        if let Err(error) = pm_winkext::force_stop_driver() {
+            tracing::warn!(%error, "windows: failed to force-stop kext driver on exit");
+        }
         pm_log::shutdown();
         code
     })
@@ -168,7 +172,9 @@ fn run_interactive(options: cli::Options) -> ExitCode {
 #[cfg(windows)]
 fn win_service_main(_arguments: Vec<std::ffi::OsString>) {
     let res = run_service();
-    let _ = pm_winkext::force_stop_driver();
+    if let Err(error) = pm_winkext::force_stop_driver() {
+        tracing::warn!(%error, "windows service: failed to force-stop kext driver on exit");
+    }
     if let Err(error) = res {
         tracing::error!(%error, "windows service terminated with error");
         eprintln!("windows service terminated with error: {error}");
@@ -241,7 +247,9 @@ fn run_service() -> anyhow::Result<()> {
 
     runtime.block_on(async {
         if !options.log_to_stdout {
-            let _ = pm_database::ensure_directory(&options.log_dir);
+            if let Err(error) = pm_database::ensure_directory(&options.log_dir) {
+                eprintln!("failed to create log directory {}: {error}", options.log_dir.display());
+            }
         }
         pm_core::logging::init(&options);
         tracing::info!(version = %cli::version(), "starting PortmasterCore service");
@@ -302,7 +310,9 @@ fn run_service() -> anyhow::Result<()> {
         let outcome = service.run().await;
 
         // Unload the kernel driver before reporting Stopped to SCM so an immediate restart never races it.
-        let _ = pm_winkext::force_stop_driver();
+        if let Err(error) = pm_winkext::force_stop_driver() {
+            tracing::warn!(%error, "windows service: failed to force-stop kext driver before Stopped");
+        }
 
         let exit_code = match &outcome {
             Ok(()) if service_for_flag.restart_requested() => {

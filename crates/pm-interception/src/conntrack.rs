@@ -43,13 +43,29 @@ const CTA_IP_V6_SRC: u16 = 3;
 const CTA_IP_V6_DST: u16 = 4;
 
 /// Marks of permanent verdicts that are reset on (de)activation.
-pub const PERMANENT_MARKS: [Mark; 6] = [
+pub const PERMANENT_MARKS: [Mark; 22] = [
     Mark::AcceptAlways,
     Mark::BlockAlways,
     Mark::DropAlways,
     Mark::RerouteNs,
     Mark::RerouteSpn,
     Mark::RerouteSplitTun,
+    Mark::Zapret0,
+    Mark::Zapret1,
+    Mark::Zapret2,
+    Mark::Zapret3,
+    Mark::Zapret4,
+    Mark::Zapret5,
+    Mark::Zapret6,
+    Mark::Zapret7,
+    Mark::Zapret8,
+    Mark::Zapret9,
+    Mark::Zapret10,
+    Mark::Zapret11,
+    Mark::Zapret12,
+    Mark::Zapret13,
+    Mark::Zapret14,
+    Mark::Zapret15,
 ];
 
 /// IP family of conntrack entries.

@@ -416,6 +416,18 @@ impl NetState {
         }
     }
 
+    /// State for the live system. Dual-stack lookups are enabled when the kernel
+    /// has IPv6: an IPv6 socket bound to `::` (e.g. `*:4422`) also receives IPv4
+    /// traffic but is only listed in the IPv6 tables.
+    pub fn system() -> NetState {
+        let mut state = NetState::new(ProcFs::default());
+        if ipv6_stack_present() {
+            state.enable_tcp_dual_stack();
+            state.enable_udp_dual_stack();
+        }
+        state
+    }
+
     /// Adds the IPv6 tables to the IPv4 lookups as a dual stack.
     pub fn enable_tcp_dual_stack(&mut self) {
         self.tcp_dual_stack = true;
@@ -455,15 +467,11 @@ impl NetState {
             (IpVersion::V4, IpProtocol::TCP) => {
                 self.lookup_tcp(&self.tcp4, &self.tcp6, packet, fast)
             }
-            (IpVersion::V6, IpProtocol::TCP) => {
-                self.lookup_tcp(&self.tcp6, &self.tcp4, packet, fast)
-            }
+            (IpVersion::V6, IpProtocol::TCP) => self.lookup_tcp_v6(packet, fast),
             (IpVersion::V4, IpProtocol::UDP) => {
                 self.lookup_udp(&self.udp4, &self.udp6, packet, fast)
             }
-            (IpVersion::V6, IpProtocol::UDP) => {
-                self.lookup_udp(&self.udp6, &self.udp4, packet, fast)
-            }
+            (IpVersion::V6, IpProtocol::UDP) => self.lookup_udp_v6(packet, fast),
             _ => Err(LookupError::UnsupportedProtocol),
         }
     }
@@ -486,6 +494,45 @@ impl NetState {
         self.udp4.clean_states(now);
         self.udp6.update(&self.procfs);
         self.udp6.clean_states(now);
+    }
+
+    // Go only chains the IPv6 table to the IPv4 one, never the other way round.
+    fn lookup_tcp_v6(&self, packet: &PacketInfo, fast: bool) -> Result<LookupResult> {
+        for attempt in 1..=LOOKUP_TRIES {
+            let (connections, listeners) = if attempt == 1 && self.tcp6.up_to_date(packet) {
+                self.tcp6.current()
+            } else {
+                self.tcp6.update(&self.procfs)
+            };
+            if let Some((socket, inbound)) = find_tcp_socket(packet, &connections, &listeners) {
+                return Ok(LookupResult {
+                    pid: self.check_pid(socket.as_ref()),
+                    inbound,
+                });
+            }
+            if fast && attempt >= FAST_LOOKUP_TRIES {
+                break;
+            }
+        }
+        Err(LookupError::ConnectionNotFound)
+    }
+
+    fn lookup_udp_v6(&self, packet: &PacketInfo, fast: bool) -> Result<LookupResult> {
+        let inbound_multicast = packet.inbound && is_local_multicast(packet.local_ip());
+        for attempt in 1..=LOOKUP_TRIES {
+            let binds = if attempt == 1 && self.udp6.up_to_date(packet) {
+                self.udp6.current()
+            } else {
+                self.udp6.update(&self.procfs)
+            };
+            if let Some(bind) = find_udp_socket(packet, &binds, inbound_multicast) {
+                return Ok(self.udp_result(&self.udp6, bind, packet));
+            }
+            if fast && attempt >= FAST_LOOKUP_TRIES {
+                break;
+            }
+        }
+        Err(LookupError::ConnectionNotFound)
     }
 
     fn lookup_tcp(
@@ -640,6 +687,16 @@ impl NetState {
         }
         pid
     }
+}
+
+#[cfg(not(windows))]
+fn ipv6_stack_present() -> bool {
+    std::path::Path::new("/proc/net/if_inet6").exists()
+}
+
+#[cfg(windows)]
+fn ipv6_stack_present() -> bool {
+    true
 }
 
 fn find_tcp_socket(

@@ -59,7 +59,10 @@ impl Rng {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.inner.lock().expect("rng mutex poisoned").ready
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
     }
 
     /// Go `Read`: reseed if necessary, then generate `buf.len()` bytes.
@@ -71,7 +74,7 @@ impl Rng {
 
     /// Go `Bytes`: allocate and fill `n` random bytes.
     pub fn bytes(&self, n: usize) -> Result<Vec<u8>, RngError> {
-        let mut inner = self.inner.lock().expect("rng mutex poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.check_entropy()?;
         let out = inner.gen.pseudo_random_data(n);
         inner.bytes_read += n as u64;

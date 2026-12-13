@@ -539,7 +539,9 @@ pub fn register_ui_control_api(
                     }
                     let extracted = data_uninst.join("ui/modules/portmaster");
                     if extracted.is_dir() {
-                        let _ = std::fs::remove_dir_all(&extracted);
+                        if let Err(error) = std::fs::remove_dir_all(&extracted) {
+                            tracing::warn!(%error, path = %extracted.display(), "ui: failed to remove extracted angular UI");
+                        }
                     }
                     if let Some(arch) = &archives_uninst {
                         arch.close_archives();
@@ -571,7 +573,9 @@ pub fn register_ui_control_api(
                 } else {
                     default_flavor
                 };
-                let _ = cfg_uninst.set_config_option(CFG_UI_FLAVOR, json!(fallback));
+                if let Err(error) = cfg_uninst.set_config_option(CFG_UI_FLAVOR, json!(fallback)) {
+                    tracing::warn!(%error, fallback, "ui: failed to persist fallback uiFlavor after uninstall");
+                }
             }
             let report = build_flavors_report(&cfg_uninst, &data_uninst, &bin_uninst, &ctrl_uninst, sock_uninst.as_ref());
             serde_json::to_value(report).map_err(pm_api::ApiError::Json)
@@ -730,11 +734,15 @@ fn install_ui_bundle_from_github(
         // Clean up any legacy copies in data_dir so bin_dir stays the single source of truth.
         let legacy_zip = data_dir.join("portmaster.zip");
         if legacy_zip.is_file() {
-            let _ = std::fs::remove_file(&legacy_zip);
+            if let Err(error) = std::fs::remove_file(&legacy_zip) {
+                tracing::warn!(%error, path = %legacy_zip.display(), "ui: failed to remove legacy portmaster.zip");
+            }
         }
         let legacy_ui = data_dir.join("ui/modules/portmaster");
         if legacy_ui.is_dir() {
-            let _ = std::fs::remove_dir_all(&legacy_ui);
+            if let Err(error) = std::fs::remove_dir_all(&legacy_ui) {
+                tracing::warn!(%error, path = %legacy_ui.display(), "ui: failed to remove legacy extracted angular UI");
+            }
         }
         return Ok(());
     }
@@ -806,7 +814,14 @@ fn install_ui_bundle_from_github(
     };
     if let Err(e) = std::fs::rename(&tmp_dest, &dest) {
         if moved_old {
-            let _ = std::fs::rename(&backup_dest, &dest);
+            if let Err(rb_err) = std::fs::rename(&backup_dest, &dest) {
+                tracing::error!(
+                    %rb_err,
+                    backup = %backup_dest.display(),
+                    dest = %dest.display(),
+                    "ui: failed to roll back previous rust-ui after install failure"
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&tmp_dest);
         return Err(format!("install rust-ui: {e}"));
@@ -816,7 +831,9 @@ fn install_ui_bundle_from_github(
     }
     let legacy_rust = data_dir.join(RUST_UI_ASSET_DIR);
     if legacy_rust.is_dir() {
-        let _ = std::fs::remove_dir_all(&legacy_rust);
+        if let Err(error) = std::fs::remove_dir_all(&legacy_rust) {
+            tracing::warn!(%error, path = %legacy_rust.display(), "ui: failed to remove legacy rust-ui copy");
+        }
     }
     Ok(())
 }

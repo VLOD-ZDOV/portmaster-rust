@@ -20,17 +20,35 @@ pub fn current_platform() -> String {
 static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn temp_dir(prefix: &str) -> Result<std::path::PathBuf, String> {
-    let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "portmaster-updatemgr-{prefix}-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
+    use std::hash::BuildHasher;
+
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+
+    let base = std::env::temp_dir();
+    let random_state = std::collections::hash_map::RandomState::new();
+    for attempt in 0..16u64 {
+        let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.subsec_nanos()),
-        seq
-    ));
-    std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-    Ok(path)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let entropy = random_state.hash_one((std::process::id(), nanos, seq, attempt));
+        let path = base.join(format!(
+            "portmaster-updatemgr-{prefix}-{}-{entropy:016x}",
+            std::process::id(),
+        ));
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("could not create unique temporary directory".to_string())
 }
 
 /// Downloads the index and all its artifacts into `target_dir`.
@@ -66,8 +84,16 @@ pub fn download(index_url: &str, target_dir: &std::path::Path, platform: &str) -
         .and_then(|updater| updater.force_update())
         .map_err(|error| error.to_string());
 
-    let _ = std::fs::remove_dir_all(&download_dir);
-    let _ = std::fs::remove_dir_all(&purge_dir);
+    if let Err(error) = std::fs::remove_dir_all(&download_dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("failed to remove temporary dir {}: {error}", download_dir.display());
+        }
+    }
+    if let Err(error) = std::fs::remove_dir_all(&purge_dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("failed to remove temporary dir {}: {error}", purge_dir.display());
+        }
+    }
     result
 }
 

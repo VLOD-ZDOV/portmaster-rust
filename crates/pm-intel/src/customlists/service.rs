@@ -52,6 +52,7 @@ pub struct CustomListService {
 struct LastParse {
     path: String,
     modified: Option<SystemTime>,
+    size: Option<u64>,
 }
 
 impl CustomListService {
@@ -130,6 +131,7 @@ impl CustomListService {
             .as_ref()
             .ok()
             .and_then(|metadata| metadata.modified().ok());
+        let size = metadata.as_ref().ok().map(|metadata| metadata.len());
         let force = metadata.is_err();
 
         if !force {
@@ -137,7 +139,7 @@ impl CustomListService {
                 .last_parse
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if last.path == file_path && last.modified == modified {
+            if last.path == file_path && last.modified == modified && last.size == size {
                 return Ok(UpdateOutcome::Unchanged);
             }
         }
@@ -209,6 +211,7 @@ impl CustomListService {
                 .unwrap_or_else(|error| error.into_inner());
             last.path = file_path.to_string();
             last.modified = modified;
+            last.size = size;
         }
 
         Ok(UpdateOutcome::Loaded(report))

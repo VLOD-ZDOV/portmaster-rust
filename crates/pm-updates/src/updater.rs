@@ -797,7 +797,9 @@ fn ensure_directory(dir: &Path, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+        if let Err(error) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)) {
+            tracing::warn!(%error, path = %dir.display(), mode, "updates: failed to set directory permissions");
+        }
     }
     #[cfg(not(unix))]
     {

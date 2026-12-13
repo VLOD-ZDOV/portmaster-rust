@@ -62,16 +62,21 @@ impl ChildHandle for SystemChild {
         let res = self.child.kill().map_err(|error| error.to_string());
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            // Forcefully terminate the process and any child processes on Windows to prevent zombies
-            let pid = self.id;
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if matches!(self.child.try_wait(), Ok(None)) {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                // Forcefully terminate the process and any child processes on Windows to prevent zombies
+                let pid = self.id;
+                if let Err(error) = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                {
+                    tracing::debug!(pid, %error, "xray: taskkill failed");
+                }
+            }
         }
         res
     }
@@ -151,8 +156,12 @@ struct ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Err(error) = child.kill() {
+                tracing::debug!(pid = child.id(), %error, "xray: failed to kill child on guard drop");
+            }
+            if let Err(error) = child.wait() {
+                tracing::debug!(pid = child.id(), %error, "xray: failed to wait for child on guard drop");
+            }
         }
         self.active_pid.store(0, Ordering::Release);
     }
@@ -178,8 +187,12 @@ impl ManagerState {
     fn stop_child(&mut self) {
         if let Some(mut guard) = self.child.take() {
             if let Some(child) = guard.child.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
+                if let Err(error) = child.kill() {
+                    tracing::debug!(pid = child.id(), %error, "xray: failed to kill child on stop");
+                }
+                if let Err(error) = child.wait() {
+                    tracing::debug!(pid = child.id(), %error, "xray: failed to wait for child on stop");
+                }
             }
         }
         self.active_pid.store(0, Ordering::Release);

@@ -63,7 +63,11 @@ impl TempPathGuard {
 
 impl Drop for TempPathGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Err(error) = std::fs::remove_file(&self.0) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::debug!(%error, path = %self.0.display(), "renameio: failed to remove temporary probe file");
+            }
+        }
     }
 }
 

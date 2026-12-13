@@ -70,7 +70,7 @@ pub fn format_sqlite(unix: i64) -> String {
 
 /// Parses Go `SqliteTimeFormat` ("2006-01-02 15:04:05") as UTC.
 pub fn parse_sqlite(s: &str) -> Option<i64> {
-    if s.len() != 19 || s.as_bytes().get(10) != Some(&b' ') {
+    if s.len() != 19 || !s.is_ascii() || s.as_bytes().get(10) != Some(&b' ') {
         return None;
     }
     parse_rfc3339(&format!("{}T{}Z", &s[..10], &s[11..]))

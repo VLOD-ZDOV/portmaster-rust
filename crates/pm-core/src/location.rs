@@ -83,7 +83,9 @@ impl LocationEnvironment for CoreLocationEnvironment {
             return None;
         }
         let socket = pm_netenv::SystemIcmpSocket::new().ok()?;
-        match pm_netenv::run_probe(&socket, LOCATION_TEST_IP, std::process::id() as u16, |ip| {
+        let pid = std::process::id();
+        let probe_id = ((pid ^ (pid >> 16)) as u16).max(1);
+        match pm_netenv::run_probe(&socket, LOCATION_TEST_IP, probe_id, |ip| {
             ip_scope(ip) == IpScope::Global
         }) {
             Ok(pm_netenv::ProbeOutcome::FoundRouter(ip)) => Some(ip),

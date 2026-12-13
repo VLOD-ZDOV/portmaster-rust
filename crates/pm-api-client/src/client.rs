@@ -171,9 +171,18 @@ impl Client {
 
     async fn connect_inner(&self) -> Result<()> {
         let request = self.build_request()?;
-        let (websocket, _response) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|err| Error::WebSocket(err.to_string()))?;
+        let (websocket, _response) = tokio::select! {
+            () = self.state.shutdown.cancelled() => {
+                return Err(Error::WebSocket("client shutdown".into()));
+            }
+            res = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio_tungstenite::connect_async(request),
+            ) => {
+                res.map_err(|_| Error::WebSocket("websocket handshake timed out".into()))?
+                    .map_err(|err| Error::WebSocket(err.to_string()))?
+            }
+        };
 
         let receiver = self
             .state
@@ -218,7 +227,20 @@ impl Client {
                                     operation.sent = true;
                                 }
                             }
-                            Err(err) => warn!("client: failed to pack message: {err}"),
+                            Err(err) => {
+                                warn!("client: failed to pack message: {err}");
+                                if let Some(operation) = writer_state
+                                    .operations
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .get(&message.op_id)
+                                {
+                                    let _ = operation.sender.send(Message {
+                                        key: err.to_string(),
+                                        ..Message::new(message.op_id.clone(), msg::ERROR)
+                                    });
+                                }
+                            }
                         }
                     }
                 }

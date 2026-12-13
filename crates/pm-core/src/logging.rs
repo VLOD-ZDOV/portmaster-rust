@@ -42,7 +42,9 @@ pub fn init(options: &Options) {
     };
     if let Err(error) = pm_log::start(config) {
         eprintln!("failed to initialize log file: {error}");
-        let _ = pm_log::start(fallback);
+        if let Err(fallback_error) = pm_log::start(fallback) {
+            eprintln!("failed to initialize fallback stdout logger: {fallback_error}");
+        }
     }
 
     pm_log::install_tracing();

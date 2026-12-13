@@ -278,12 +278,18 @@ pub fn start_autotune(
 
         if auto_apply {
             if let Some(winner_id) = best_id {
-                let _ = zapret.select_profile(&winner_id, Some(flavor), true);
-                return;
+                match zapret.select_profile(&winner_id, Some(flavor), true) {
+                    Ok(()) => return,
+                    Err(error) => {
+                        tracing::warn!(%error, winner_id, "zapret: failed to apply autotune winner");
+                    }
+                }
             }
         }
         if was_running {
-            let _ = zapret.restart();
+            if let Err(error) = zapret.restart() {
+                tracing::warn!(%error, "zapret: failed to restore previous profile after autotune");
+            }
         }
     });
 

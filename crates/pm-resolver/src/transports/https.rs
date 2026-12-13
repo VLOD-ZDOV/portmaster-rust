@@ -77,7 +77,7 @@ impl HttpsResolver {
         let wire_bytes = query_msg.to_vec()?;
 
         let client = {
-            let guard = self.client.read().unwrap();
+            let guard = self.client.read().unwrap_or_else(|e| e.into_inner());
             guard.clone()
         };
 
@@ -204,9 +204,14 @@ impl ResolverConn for HttpsResolver {
     }
 
     async fn force_reconnect(&self) {
-        if let Ok(new_client) = build_http_client(&self.resolver, self.request_timeout, self.extra_root.clone()) {
-            let mut guard = self.client.write().unwrap();
-            *guard = new_client;
+        match build_http_client(&self.resolver, self.request_timeout, self.extra_root.clone()) {
+            Ok(new_client) => {
+                let mut guard = self.client.write().unwrap_or_else(|e| e.into_inner());
+                *guard = new_client;
+            }
+            Err(error) => {
+                tracing::warn!(%error, resolver = %self.resolver.info.id(), "resolver: failed to rebuild DoH HTTP client");
+            }
         }
     }
 }

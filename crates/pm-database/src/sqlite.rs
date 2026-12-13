@@ -62,9 +62,27 @@ impl SqliteStorage {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            if let Err(error) =
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::warn!(%error, path = %path.display(), "database: failed to set 0600 permissions on sqlite file");
+            }
         }
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["db.sqlite-wal", "db.sqlite-shm"] {
+                let sidecar = location.join(suffix);
+                if sidecar.exists() {
+                    if let Err(error) =
+                        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!(%error, path = %sidecar.display(), "database: failed to set 0600 permissions on sqlite sidecar");
+                    }
+                }
+            }
+        }
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-4000;
