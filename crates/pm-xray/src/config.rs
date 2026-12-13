@@ -620,6 +620,7 @@ pub fn generate_config_with_extras(
     let mut inbounds = vec![build_inbound("socks-in", inbound, inbound_port)];
     let mut extra_outbounds = Vec::new();
     let mut extra_rules = Vec::new();
+    let mut extra_node_tags: Vec<(String, String)> = Vec::new();
     // WireGuard DNS servers (often private peer IPs) must route into the tunnel
     // BEFORE `- LAN` (geoip:private) even for Xray's own internal DNS queries
     // which carry no `inboundTag`. Non-catch-all AllowedIPs (e.g. remote LAN
@@ -704,6 +705,7 @@ pub fn generate_config_with_extras(
         }
         inbounds.push(build_inbound(&in_tag, inbound, port));
         extra_outbounds.push(extra_outbound);
+        extra_node_tags.push((in_tag.clone(), out_tag.clone()));
         extra_rules.push(json!({
             "type": "field",
             "inboundTag": [in_tag],
@@ -758,27 +760,34 @@ pub fn generate_config_with_extras(
         },
     });
 
-    let mut direct_or_block_rules = Vec::new();
-    let mut proxy_rules = Vec::new();
-    if let Some(custom) = rules {
-        for rule in parse_routing_rules(custom) {
-            let tag = rule
-                .get("outboundTag")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if tag == "direct" || tag == "block" {
-                direct_or_block_rules.push(rule);
-            } else {
-                proxy_rules.push(rule);
-            }
-        }
-    }
-
     let mut routing_rules = wg_dns_rules;
     routing_rules.extend(wg_priority_rules);
-    routing_rules.extend(direct_or_block_rules);
+    if let Some(custom) = rules {
+        for mut rule in parse_routing_rules(custom) {
+            let is_proxy = rule
+                .get("outboundTag")
+                .and_then(Value::as_str)
+                == Some("proxy");
+            if is_proxy && !extra_node_tags.is_empty() {
+                // Scope `+` rules by inboundTag so per-app nodes keep their
+                // dedicated outbound while still respecting user rule order
+                // (e.g. `+ exception` before `- wildcard`).
+                for (in_tag, out_tag) in &extra_node_tags {
+                    let mut cloned = rule.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.insert("inboundTag".into(), json!([in_tag]));
+                        obj.insert("outboundTag".into(), json!(out_tag));
+                    }
+                    routing_rules.push(cloned);
+                }
+                if let Some(obj) = rule.as_object_mut() {
+                    obj.insert("inboundTag".into(), json!(["socks-in"]));
+                }
+            }
+            routing_rules.push(rule);
+        }
+    }
     routing_rules.extend(extra_rules);
-    routing_rules.extend(proxy_rules);
 
     if is_wireguard {
         let wg = profile.wireguard.as_ref().expect("checked above");

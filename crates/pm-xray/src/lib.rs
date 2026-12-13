@@ -2591,6 +2591,40 @@ impl Xray {
         res
     }
 
+    /// Removes a subscription and its nodes, disconnecting or reloading Xray if
+    /// the active node or any active per-app extra node belonged to it.
+    pub fn remove_subscription(self: &Arc<Self>, id: &str) -> Result<()> {
+        let active_sub_id = self.store.active_subscription_id();
+        let removed_extra = {
+            let extra_ids = self
+                .extra_node_ids
+                .read()
+                .map(|ids| ids.clone())
+                .unwrap_or_default();
+            if extra_ids.is_empty() {
+                false
+            } else {
+                self.store
+                    .list_nodes_for_subscription(id)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|n| extra_ids.iter().any(|eid| eid == &n.id))
+            }
+        };
+        self.store.remove(id)?;
+        let remaining_count = self.store.list().map(|list| list.len()).unwrap_or(0);
+        if active_sub_id.as_deref() == Some(id) || remaining_count == 0 {
+            let _ = self.disconnect();
+        } else if removed_extra && self.is_connected() {
+            if let Some(active_id) = self.store.active_node_id() {
+                if let Err(error) = self.connect_node(&active_id, None) {
+                    tracing::warn!(%error, node_id = %active_id, "xray: failed to reload active node after subscription removal");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns GeoIP country codes and GeoSite category hints from downloaded `.dat` files
     /// (with curated fallback suggestions when geodata has not yet been downloaded).
     pub fn geodata_hints(&self) -> Value {
@@ -3240,6 +3274,65 @@ mod tests {
             std::fs::canonicalize(&trusted).unwrap().as_path()
         );
         assert_eq!(config.get_as_string(CFG_XRAY_BINARY_NAMESPACED, "unset")(), "");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn remove_subscription_clears_active_state_and_tracks_extra_nodes() {
+        let temp = std::env::temp_dir().join(format!("xray-remove-sub-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let bin_dir = temp.join("bin");
+        let data_dir = temp.join("data");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let config = Arc::new(Config::new());
+        register_options(&config).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        config.register_database(&dbs).unwrap();
+        let cfg_file = data_dir.join("config.json");
+        std::fs::write(&cfg_file, "{}").unwrap();
+        config.start(&cfg_file).unwrap();
+        let geoip = Arc::new(GeoIp::new());
+        let xray = Xray::new(&config, &dbs, geoip, data_dir, bin_dir);
+
+        let sub1 = xray
+            .store
+            .add(&AddSubscriptionRequest {
+                name: "Sub 1".into(),
+                url: "vless://00010203-0405-0607-0809-0a0b0c0d0e0f@one.example.com:443#Node1".into(),
+                enabled: true,
+            })
+            .unwrap();
+        let sub2 = xray
+            .store
+            .add(&AddSubscriptionRequest {
+                name: "Sub 2".into(),
+                url: "vless://10010203-0405-0607-0809-0a0b0c0d0e0f@two.example.com:443#Node2".into(),
+                enabled: true,
+            })
+            .unwrap();
+        xray.refresh(&sub1.id, None);
+        xray.refresh(&sub2.id, None);
+        let nodes1 = xray.store.list_nodes_for_subscription(&sub1.id).unwrap();
+        let nodes2 = xray.store.list_nodes_for_subscription(&sub2.id).unwrap();
+        assert_eq!(nodes1.len(), 1);
+        assert_eq!(nodes2.len(), 1);
+
+        xray.set_app_node_ids(vec![nodes2[0].id.clone()]).unwrap();
+        xray.store.set_active(&sub1.id, &nodes1[0].id).unwrap();
+        assert_eq!(xray.store.active_subscription_id().as_deref(), Some(sub1.id.as_str()));
+
+        // Deleting sub2 while disconnected removes its nodes without disturbing sub1 active pointer.
+        xray.remove_subscription(&sub2.id).unwrap();
+        assert_eq!(xray.store.active_subscription_id().as_deref(), Some(sub1.id.as_str()));
+        assert!(xray.store.list_nodes_for_subscription(&sub2.id).unwrap().is_empty());
+
+        // Deleting active sub1 clears active node & subscription cleanly.
+        xray.remove_subscription(&sub1.id).unwrap();
+        assert!(xray.store.active_subscription_id().is_none());
+        assert!(xray.store.active_node_id().is_none());
 
         let _ = std::fs::remove_dir_all(&temp);
     }

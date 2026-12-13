@@ -295,9 +295,9 @@ fn config_generates_extra_app_nodes_with_rule_ordering_and_wg_dns() {
     assert_eq!(cfg["dns"]["servers"][0], "9.9.9.9");
     assert_eq!(cfg["routing"]["domainStrategy"], "IPOnDemand");
 
-    // Rule order: WG DNS (untagged) -> direct/block rules -> in-node-* rules -> + proxy rules.
+    // Rule order: WG DNS (untagged) -> user rules in declared order (+ scoped per inbound) -> in-node-* fallback rules.
     let rules = cfg["routing"]["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 6);
+    assert_eq!(rules.len(), 8);
     assert!(rules[0].get("inboundTag").is_none());
     assert_eq!(rules[0]["outboundTag"], "node-app_awg");
     assert_eq!(rules[0]["ip"], serde_json::json!(["9.9.9.9"]));
@@ -308,5 +308,58 @@ fn config_generates_extra_app_nodes_with_rule_ordering_and_wg_dns() {
     assert_eq!(rules[2]["outboundTag"], "node-app_trojan");
     assert_eq!(rules[3]["inboundTag"][0], "in-node-app_awg");
     assert_eq!(rules[3]["outboundTag"], "node-app_awg");
+    assert_eq!(rules[4]["inboundTag"][0], "socks-in");
     assert_eq!(rules[4]["outboundTag"], "proxy");
+    assert_eq!(rules[5]["inboundTag"][0], "in-node-app_trojan");
+    assert_eq!(rules[5]["outboundTag"], "node-app_trojan");
+    assert_eq!(rules[6]["inboundTag"][0], "in-node-app_awg");
+    assert_eq!(rules[6]["outboundTag"], "node-app_awg");
+}
+
+#[test]
+fn preserves_user_rule_order_for_proxy_before_direct() {
+    use pm_xray::config::generate_config_with_extras;
+
+    let mut primary = node("vless://00010203-0405-0607-0809-0a0b0c0d0e0f@vless.example.com:443#Main");
+    primary.id = "main_node".into();
+
+    let mut extra = node("trojan://secret@trojan.example.com:443#Extra");
+    extra.id = "app_trojan".into();
+
+    let custom_rules = vec![
+        "+ gemini.google.com".to_string(),
+        "- geosite:google".to_string(),
+    ];
+
+    let cfg_no_extras =
+        generate_config_with_extras(&primary, 1080, InboundProtocol::Socks, 0, Some(&custom_rules), &[])
+            .unwrap();
+    let rules0 = cfg_no_extras["routing"]["rules"].as_array().unwrap();
+    assert_eq!(rules0.len(), 2);
+    assert_eq!(rules0[0]["domain"], serde_json::json!(["gemini.google.com"]));
+    assert_eq!(rules0[0]["outboundTag"], "proxy");
+    assert_eq!(rules0[1]["domain"], serde_json::json!(["geosite:google"]));
+    assert_eq!(rules0[1]["outboundTag"], "direct");
+
+    let cfg_with_extras = generate_config_with_extras(
+        &primary,
+        1080,
+        InboundProtocol::Socks,
+        0,
+        Some(&custom_rules),
+        &[(&extra, 18081)],
+    )
+    .unwrap();
+    let rules1 = cfg_with_extras["routing"]["rules"].as_array().unwrap();
+    assert_eq!(rules1.len(), 4);
+    assert_eq!(rules1[0]["domain"], serde_json::json!(["gemini.google.com"]));
+    assert_eq!(rules1[0]["inboundTag"], serde_json::json!(["in-node-app_trojan"]));
+    assert_eq!(rules1[0]["outboundTag"], "node-app_trojan");
+    assert_eq!(rules1[1]["domain"], serde_json::json!(["gemini.google.com"]));
+    assert_eq!(rules1[1]["inboundTag"], serde_json::json!(["socks-in"]));
+    assert_eq!(rules1[1]["outboundTag"], "proxy");
+    assert_eq!(rules1[2]["domain"], serde_json::json!(["geosite:google"]));
+    assert_eq!(rules1[2]["outboundTag"], "direct");
+    assert_eq!(rules1[3]["inboundTag"], serde_json::json!(["in-node-app_trojan"]));
+    assert_eq!(rules1[3]["outboundTag"], "node-app_trojan");
 }

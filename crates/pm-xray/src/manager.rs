@@ -479,9 +479,12 @@ impl XrayManager {
 
         match self.adapter.spawn(&binary_path, &config) {
             Ok(mut child) => {
-                // Record the child PID immediately before any startup wait so the
-                // firewall never misclassifies its initial handshake connections.
+                // Record the child PID and per-app extra ports immediately before any
+                // startup wait so firewall checks never miss an extra node port.
                 self.active_pid.store(child.id(), Ordering::Release);
+                if let Ok(mut ports) = self.extra_node_ports.write() {
+                    *ports = resolved_map;
+                }
                 // If child process exits immediately (e.g. invalid config or port conflict), catch it early without holding the lock
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 if let Ok(Some(exit_status)) = child.try_wait() {
@@ -495,9 +498,6 @@ impl XrayManager {
                     state.state = ProcessState::Failed;
                     state.error = Some(err.clone());
                     return Err(Error::Process(err));
-                }
-                if let Ok(mut ports) = self.extra_node_ports.write() {
-                    *ports = resolved_map;
                 }
                 tracing::info!(pid = child.id(), config = %config.display(), "xray: process started");
                 let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());

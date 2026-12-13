@@ -96,7 +96,8 @@ impl Database {
                     FOREIGN KEY(conn_id) REFERENCES connections(id)
                     ON DELETE CASCADE
             );
-            CREATE INDEX IF NOT EXISTS main.bandwidth_conn_id_index ON bandwidth (conn_id);",
+            CREATE INDEX IF NOT EXISTS main.bandwidth_conn_id_index ON bandwidth (conn_id);
+            CREATE INDEX IF NOT EXISTS main.bandwidth_time_index ON bandwidth (time);",
         )?;
         Ok(())
     }
@@ -287,6 +288,11 @@ impl Database {
         let n = conn.execute(
             &format!("DELETE FROM main.connections {filter}"),
             rusqlite::named_params! {":threshold": threshold},
+        )?;
+        let bw_cutoff = threshold_unix.saturating_sub(7200);
+        conn.execute(
+            "DELETE FROM main.bandwidth WHERE time < :bw_cutoff",
+            rusqlite::named_params! {":bw_cutoff": bw_cutoff},
         )?;
         Ok(n)
     }

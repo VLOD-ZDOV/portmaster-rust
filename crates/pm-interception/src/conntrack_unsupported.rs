@@ -38,6 +38,27 @@ pub const PERMANENT_MARKS: [Mark; 22] = [
     Mark::Zapret15,
 ];
 
+/// Conntrack marks affected when Zapret routing or per-app slots change.
+pub const ZAPRET_ROUTING_MARKS: [Mark; 17] = [
+    Mark::AcceptAlways,
+    Mark::Zapret0,
+    Mark::Zapret1,
+    Mark::Zapret2,
+    Mark::Zapret3,
+    Mark::Zapret4,
+    Mark::Zapret5,
+    Mark::Zapret6,
+    Mark::Zapret7,
+    Mark::Zapret8,
+    Mark::Zapret9,
+    Mark::Zapret10,
+    Mark::Zapret11,
+    Mark::Zapret12,
+    Mark::Zapret13,
+    Mark::Zapret14,
+    Mark::Zapret15,
+];
+
 /// IP family of conntrack entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -108,7 +129,15 @@ impl Conntrack {
         Err(unsupported())
     }
 
+    pub fn delete_marks(&mut self, _family: Family, _marks: &[Mark]) -> (usize, Option<io::Error>) {
+        (0, Some(unsupported()))
+    }
+
     pub fn delete_marked(&mut self, _family: Family) -> (usize, Option<io::Error>) {
+        (0, Some(unsupported()))
+    }
+
+    pub fn delete_zapret_marked(&mut self, _family: Family) -> (usize, Option<io::Error>) {
         (0, Some(unsupported()))
     }
 

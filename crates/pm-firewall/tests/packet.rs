@@ -134,6 +134,7 @@ struct TestEnv {
     permanent_off: AtomicBool,
     tunnel_pids: Mutex<Vec<i32>>,
     tunnel_active: AtomicBool,
+    tunnel_allow_repeats: AtomicBool,
     tunnel_requests: AtomicU32,
     dns_check_domains: Mutex<Vec<String>>,
     cache_updates: Mutex<Vec<(String, usize, i32)>>,
@@ -220,7 +221,7 @@ impl PacketEnv for TestEnv {
     }
     fn request_tunneling(&self, _conn: &mut Connection) -> Result<(), String> {
         let prev = self.tunnel_requests.fetch_add(1, Ordering::SeqCst);
-        if prev > 0 {
+        if !self.tunnel_allow_repeats.load(Ordering::SeqCst) && prev > 0 {
             return Err("pending request already exists".into());
         }
         Ok(())
@@ -1375,4 +1376,44 @@ fn reroute_to_tunnel_does_not_request_tunneling_twice_after_verdict_reset() {
     fx.handler.handle_packet(&pkt2);
     assert_eq!(pkt2.last(), PktVerdict::RerouteToTunnel);
     assert_eq!(fx.env.tunnel_requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn tunnel_requested_resets_when_verdict_leaves_tunnel_and_refreshes_on_profile_reset() {
+    let env = TestEnv::default();
+    env.tunnel_active.store(true, Ordering::SeqCst);
+    env.tunnel_allow_repeats.store(true, Ordering::SeqCst);
+    let fx = fx_with(env, permit());
+
+    let pkt = FakePacket::udp("93.184.216.34", 443);
+    fx.handler.handle_packet(&pkt);
+    assert_eq!(pkt.last(), PktVerdict::RerouteToTunnel);
+    assert_eq!(fx.env.tunnel_requests.load(Ordering::SeqCst), 1);
+
+    // Disable tunnel -> RerouteToTunnel becomes Accept and tunnel_requested must reset.
+    fx.env.tunnel_active.store(false, Ordering::SeqCst);
+    fx.handler
+        .reset_profile_connection_verdict(SOURCE_LOCAL, "p1");
+    {
+        let shared = conn_of(&fx, &pkt);
+        let conn = shared.lock().unwrap();
+        assert_eq!(conn.verdict, Verdict::Accept);
+        assert!(!conn.tunneled);
+        assert!(!conn.tunnel_requested);
+    }
+
+    // Re-enable tunnel -> Accept becomes RerouteToTunnel and requests tunneling again.
+    fx.env.tunnel_active.store(true, Ordering::SeqCst);
+    fx.handler
+        .reset_profile_connection_verdict(SOURCE_LOCAL, "p1");
+    assert_eq!(fx.env.tunnel_requests.load(Ordering::SeqCst), 2);
+    assert!(conn_of(&fx, &pkt).lock().unwrap().tunnel_requested);
+
+    // Profile reset while staying RerouteToTunnel flushes conntrack without
+    // issuing a duplicate tunnel request.
+    let ct_before = fx.conntrack.deleted.lock().unwrap().len();
+    fx.handler
+        .reset_profile_connection_verdict(SOURCE_LOCAL, "p1");
+    assert_eq!(fx.env.tunnel_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(fx.conntrack.deleted.lock().unwrap().len(), ct_before + 1);
 }

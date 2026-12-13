@@ -154,6 +154,11 @@ pub trait ConntrackControl: Send + Sync {
     fn delete_connection(&self, tuple: &ConnectionTuple) -> io::Result<()>;
     /// Deletes all entries with permanent verdict marks and returns how many.
     fn delete_all_marked(&self, ipv6: bool) -> io::Result<usize>;
+    /// Deletes conntrack entries carrying Zapret or `AcceptAlways` marks without
+    /// touching tunnel/split-tunnel DNAT marks.
+    fn delete_zapret_marked(&self, ipv6: bool) -> io::Result<usize> {
+        self.delete_all_marked(ipv6)
+    }
     /// Deletes non-loopback unmarked entries so that flows which bypassed
     /// Portmaster while it was stopped are re-evaluated (Go
     /// `nfq.DeleteUnmarkedConnections`). This disconnects those flows.
@@ -182,6 +187,32 @@ impl SystemConntrack {
         let socket = guard.as_mut().expect("socket was just opened");
         f(socket)
     }
+
+    fn delete_family_pair(
+        &self,
+        ipv6: bool,
+        label: &str,
+        mut op: impl FnMut(
+            &mut pm_interception::conntrack::Conntrack,
+            pm_interception::conntrack::Family,
+        ) -> (usize, Option<io::Error>),
+    ) -> io::Result<usize> {
+        use pm_interception::conntrack::Family;
+        self.with(|ct| {
+            let (mut deleted, err) = op(ct, Family::V4);
+            if ipv6 {
+                let (more, err6) = op(ct, Family::V6);
+                deleted += more;
+                if let Some(err) = err6 {
+                    tracing::debug!("nfq: error deleting ipv6 {label}: {err}");
+                }
+            }
+            if let Some(err) = err {
+                tracing::debug!("nfq: error deleting ipv4 {label}: {err}");
+            }
+            Ok(deleted)
+        })
+    }
 }
 
 impl ConntrackControl for SystemConntrack {
@@ -190,38 +221,18 @@ impl ConntrackControl for SystemConntrack {
     }
 
     fn delete_all_marked(&self, ipv6: bool) -> io::Result<usize> {
-        use pm_interception::conntrack::Family;
-        self.with(|ct| {
-            let (mut deleted, err) = ct.delete_marked(Family::V4);
-            if ipv6 {
-                let (more, err6) = ct.delete_marked(Family::V6);
-                deleted += more;
-                if let Some(err) = err6 {
-                    tracing::debug!("nfq: error deleting ipv6 conntrack entries: {err}");
-                }
-            }
-            if let Some(err) = err {
-                tracing::debug!("nfq: error deleting ipv4 conntrack entries: {err}");
-            }
-            Ok(deleted)
+        self.delete_family_pair(ipv6, "conntrack entries", |ct, fam| ct.delete_marked(fam))
+    }
+
+    fn delete_zapret_marked(&self, ipv6: bool) -> io::Result<usize> {
+        self.delete_family_pair(ipv6, "zapret conntrack entries", |ct, fam| {
+            ct.delete_zapret_marked(fam)
         })
     }
 
     fn delete_unmarked(&self, ipv6: bool) -> io::Result<usize> {
-        use pm_interception::conntrack::Family;
-        self.with(|ct| {
-            let (mut deleted, err) = ct.delete_unmarked(Family::V4);
-            if ipv6 {
-                let (more, err6) = ct.delete_unmarked(Family::V6);
-                deleted += more;
-                if let Some(err) = err6 {
-                    tracing::debug!("nfq: error deleting ipv6 unmarked conntrack entries: {err}");
-                }
-            }
-            if let Some(err) = err {
-                tracing::debug!("nfq: error deleting ipv4 unmarked conntrack entries: {err}");
-            }
-            Ok(deleted)
+        self.delete_family_pair(ipv6, "unmarked conntrack entries", |ct, fam| {
+            ct.delete_unmarked(fam)
         })
     }
 }

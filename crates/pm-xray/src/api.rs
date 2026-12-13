@@ -109,20 +109,9 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
                     } else {
                         id.to_string()
                     };
-                    let active_sub_id = subscriptions.store.active_subscription_id();
-                    subscriptions.store.remove(&id).map_err(crate::Error::api)?;
-                    let remaining_count = subscriptions
-                        .store
-                        .list()
-                        .map(|list| list.len())
-                        .unwrap_or(0);
-                    if active_sub_id.as_deref() == Some(&id) || remaining_count == 0 {
-                        if let Err(error) = subscriptions.manager.disconnect() {
-                            tracing::warn!(%error, "xray: failed to disconnect after subscription removal");
-                        }
-                        subscriptions.store.clear_active();
-                        subscriptions.reset_vpn_config();
-                    }
+                    subscriptions
+                        .remove_subscription(&id)
+                        .map_err(crate::Error::api)?;
                     serde_json::to_value(json!({ "removed": id })).map_err(pm_api::ApiError::Json)
                 }
                 method => Err(pm_api::ApiError::WithStatus {
@@ -179,19 +168,9 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
         .with_write_method("DELETE")
         .with_struct(move |request| {
             let id = request.param("id").unwrap_or_default();
-            let active_sub_id = remove_by_path.store.active_subscription_id();
             remove_by_path
-                .store
-                .remove(id)
+                .remove_subscription(id)
                 .map_err(crate::Error::api)?;
-            let remaining_count = remove_by_path.store.list().map(|l| l.len()).unwrap_or(0);
-            if active_sub_id.as_deref() == Some(id) || remaining_count == 0 {
-                if let Err(error) = remove_by_path.manager.disconnect() {
-                    tracing::warn!(%error, "xray: failed to disconnect after subscription removal");
-                }
-                remove_by_path.store.clear_active();
-                remove_by_path.reset_vpn_config();
-            }
             serde_json::to_value(json!({ "removed": id })).map_err(pm_api::ApiError::Json)
         }),
     )?;

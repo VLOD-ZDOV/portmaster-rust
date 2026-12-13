@@ -68,6 +68,29 @@ pub const PERMANENT_MARKS: [Mark; 22] = [
     Mark::Zapret15,
 ];
 
+/// Conntrack marks affected when Zapret routing or per-app slots change.
+/// Intentionally excludes Xray (`RerouteSpn`) and split-tunnel (`RerouteSplitTun`)
+/// marks so Zapret restarts do not tear down active VPN/tunnel flows.
+pub const ZAPRET_ROUTING_MARKS: [Mark; 17] = [
+    Mark::AcceptAlways,
+    Mark::Zapret0,
+    Mark::Zapret1,
+    Mark::Zapret2,
+    Mark::Zapret3,
+    Mark::Zapret4,
+    Mark::Zapret5,
+    Mark::Zapret6,
+    Mark::Zapret7,
+    Mark::Zapret8,
+    Mark::Zapret9,
+    Mark::Zapret10,
+    Mark::Zapret11,
+    Mark::Zapret12,
+    Mark::Zapret13,
+    Mark::Zapret14,
+    Mark::Zapret15,
+];
+
 /// IP family of conntrack entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -297,12 +320,12 @@ impl Conntrack {
         self.wait_ack()
     }
 
-    /// Go `deleteMarkedConnections`: removes entries with permanent verdict marks.
-    pub fn delete_marked(&mut self, family: Family) -> (usize, Option<io::Error>) {
+    /// Deletes all conntrack entries whose mark matches any entry in `marks`.
+    pub fn delete_marks(&mut self, family: Family, marks: &[Mark]) -> (usize, Option<io::Error>) {
         let mut deleted = 0;
         let mut last_err = None;
-        for mark in PERMANENT_MARKS {
-            match self.query_mark(family, mark as u32) {
+        for mark in marks {
+            match self.query_mark(family, *mark as u32) {
                 Ok(entries) => {
                     for entry in entries {
                         match self.delete(family, &entry) {
@@ -315,6 +338,16 @@ impl Conntrack {
             }
         }
         (deleted, last_err)
+    }
+
+    /// Go `deleteMarkedConnections`: removes entries with permanent verdict marks.
+    pub fn delete_marked(&mut self, family: Family) -> (usize, Option<io::Error>) {
+        self.delete_marks(family, &PERMANENT_MARKS)
+    }
+
+    /// Removes conntrack entries carrying Zapret or `AcceptAlways` marks.
+    pub fn delete_zapret_marked(&mut self, family: Family) -> (usize, Option<io::Error>) {
+        self.delete_marks(family, &ZAPRET_ROUTING_MARKS)
     }
 
     /// Go `deleteUnmarkedConnections`: removes non-loopback entries with mark 0
@@ -763,6 +796,16 @@ mod tests {
             dst_port: 443,
         };
         assert_eq!(tuple.family(), Family::V6);
+    }
+
+    #[test]
+    fn zapret_routing_marks_include_zapret_and_accept_without_tunnels() {
+        assert!(ZAPRET_ROUTING_MARKS.contains(&Mark::AcceptAlways));
+        for slot in 0..16 {
+            assert!(ZAPRET_ROUTING_MARKS.contains(&Mark::from_zapret_slot(slot)));
+        }
+        assert!(!ZAPRET_ROUTING_MARKS.contains(&Mark::RerouteSpn));
+        assert!(!ZAPRET_ROUTING_MARKS.contains(&Mark::RerouteSplitTun));
     }
 
     #[test]

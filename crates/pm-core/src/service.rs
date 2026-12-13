@@ -910,6 +910,10 @@ impl Service {
         zapret
             .register_api(&api)
             .map_err(|error| anyhow::anyhow!("register zapret api: {error}"))?;
+        let fw_for_zapret = Arc::clone(&firewall);
+        zapret.set_on_routing_changed(Arc::new(move || {
+            fw_for_zapret.reset_zapret_flows();
+        }));
         zapret.sync_app_overrides(firewall.profiles.collect_zapret_overrides());
 
         // Watch for external changes to `spn/enable` / `xray/*` (e.g. from UI, CLI, or tray)
@@ -968,7 +972,18 @@ impl Service {
                                 recovery_failures = 0;
                             } else {
                                 tracing::warn!(recovery_failures, "xray process is not running while spn/enable is true; reconnecting");
-                                match xray_watcher.connect_last_for_recovery() {
+                                let xray_rec = Arc::clone(&xray_watcher);
+                                let rec_res = match tokio::task::spawn_blocking(move || {
+                                    xray_rec.connect_last_for_recovery()
+                                })
+                                .await
+                                {
+                                    Ok(res) => res,
+                                    Err(err) => Err(pm_xray::Error::Process(format!(
+                                        "xray recovery task failed: {err}"
+                                    ))),
+                                };
+                                match rec_res {
                                     Ok(status) if status.connected => {
                                         stable_since = Some(std::time::Instant::now());
                                         last_state = true;
@@ -1003,7 +1018,9 @@ impl Service {
                             control_watcher.observe_spn_enabled(false);
                             if xray_watcher.is_connected() {
                                 tracing::info!("xray/enable is false, disconnecting Xray");
-                                let _ = xray_watcher.disconnect();
+                                let xray_disc = Arc::clone(&xray_watcher);
+                                let _ = tokio::task::spawn_blocking(move || xray_disc.disconnect())
+                                    .await;
                             }
                             // Keep the VPN switch consistent: a disabled module
                             // must not leave spn/enable=true, or the firewall
@@ -1026,7 +1043,18 @@ impl Service {
                             last_state = desired;
                             if desired && !xray_watcher.is_connected() {
                                 tracing::info!("spn/enable is true, connecting Xray to last node");
-                                match xray_watcher.connect_last() {
+                                let xray_conn = Arc::clone(&xray_watcher);
+                                let conn_res = match tokio::task::spawn_blocking(move || {
+                                    xray_conn.connect_last()
+                                })
+                                .await
+                                {
+                                    Ok(res) => res,
+                                    Err(err) => Err(pm_xray::Error::Process(format!(
+                                        "xray connect task failed: {err}"
+                                    ))),
+                                };
+                                match conn_res {
                                     Ok(status) if status.connected => {
                                         recovery_failures = 0;
                                         last_rules = xray_watcher.routing_rules();
@@ -1059,7 +1087,9 @@ impl Service {
                                 }
                             } else if !desired && xray_watcher.is_connected() {
                                 tracing::info!("spn/enable is false, disconnecting Xray");
-                                let _ = xray_watcher.disconnect();
+                                let xray_disc = Arc::clone(&xray_watcher);
+                                let _ = tokio::task::spawn_blocking(move || xray_disc.disconnect())
+                                    .await;
                             }
                         }
 
@@ -1079,7 +1109,18 @@ impl Service {
                                     "xray settings changed; reconnecting"
                                 );
                                 last_rules = wanted_rules;
-                                if let Err(err) = xray_watcher.connect_last() {
+                                let xray_reconn = Arc::clone(&xray_watcher);
+                                let reconn_res = match tokio::task::spawn_blocking(move || {
+                                    xray_reconn.connect_last()
+                                })
+                                .await
+                                {
+                                    Ok(res) => res,
+                                    Err(err) => Err(pm_xray::Error::Process(format!(
+                                        "xray reconnect task failed: {err}"
+                                    ))),
+                                };
+                                if let Err(err) = reconn_res {
                                     tracing::warn!(%err, "failed to reconnect Xray after config change");
                                     if let Err(error) = config_watcher.set_config_option(
                                         "spn/enable",
@@ -1341,13 +1382,8 @@ impl Service {
                     prev_zapret = curr_zapret;
                     let zap = Arc::clone(&zapret_refresh);
                     tokio::task::spawn_blocking(move || {
-                        let running = zap.manager.is_running();
-                        if zap.should_run() {
-                            if let Err(err) = zap.restart() {
-                                tracing::warn!(%err, "zapret: failed to apply updated config");
-                            }
-                        } else if running {
-                            zap.manager.stop();
+                        if let Err(err) = zap.reconcile_from_config() {
+                            tracing::warn!(%err, "zapret: failed to apply updated config");
                         }
                     });
                 }
@@ -1710,20 +1746,13 @@ impl Service {
                             let xray_sync = Arc::clone(&xray_db_watch);
                             let zapret_sync = Arc::clone(&zapret_db_watch);
                             match tokio::task::spawn_blocking(move || {
-                                let zapret_changed = zapret_sync.sync_app_overrides(zapret_overrides);
-                                (zapret_changed, xray_sync.set_app_node_ids(app_node_ids))
+                                let _zapret_changed = zapret_sync.sync_app_overrides(zapret_overrides);
+                                xray_sync.set_app_node_ids(app_node_ids)
                             })
                             .await
                             {
-                                Ok((zapret_changed, Ok(()))) => {
-                                    if zapret_changed {
-                                        firewall_db_watch.reset_routing_flows(false);
-                                    }
-                                }
-                                Ok((zapret_changed, Err(error))) => {
-                                    if zapret_changed {
-                                        firewall_db_watch.reset_routing_flows(false);
-                                    }
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
                                     tracing::warn!(%error, %id, "xray: failed to sync per-app node overrides");
                                 }
                                 Err(error) => {
@@ -1766,6 +1795,19 @@ impl Service {
             maintenance(maintenance_db).await;
         });
 
+        let netquery_live_worker = tokio::spawn(pm_netquery::workers::run_live_cleaner(
+            Arc::clone(&self.firewall.netquery_db),
+            self.stop_token.clone(),
+        ));
+        let netquery_history_worker = tokio::spawn(pm_netquery::workers::run_history_cleaner(
+            Arc::clone(&self.firewall.netquery_db),
+            Arc::new(CoreHistoryRetention {
+                profiles: Arc::clone(&self.firewall.profiles),
+                config: Arc::clone(&self.config),
+            }),
+            self.stop_token.clone(),
+        ));
+
         let outcome: anyhow::Result<()> = tokio::select! {
             _ = shutdown_signal() => {
                 tracing::info!("shutting down");
@@ -1801,6 +1843,8 @@ impl Service {
         proxies_dyn_worker.abort();
         profile_db_watcher.abort();
         maintenance_worker.abort();
+        netquery_live_worker.abort();
+        netquery_history_worker.abort();
 
         // Mark API not ready immediately
         self.api.set_ready(false);
@@ -1808,6 +1852,7 @@ impl Service {
         // 1. Deactivate firewall / kext:
         // On Windows, close driver handle, stop service, and stop interception,
         // ensuring filtering is cleanly unhooked and network traffic is not blocked.
+        self.firewall.stop_netquery_feed();
         if let Err(error) = self.firewall.stop().await {
             tracing::warn!(%error, "filter: failed to stop interception");
         }
@@ -1836,6 +1881,9 @@ impl Service {
             .clean_up();
 
         // 5. Close databases: flush WAL journal, SQLite checkpoint, close DB descriptors
+        let netquery_db = Arc::clone(&self.firewall.netquery_db);
+        let _ = tokio::task::spawn_blocking(move || pm_netquery::workers::shutdown(&netquery_db))
+            .await;
         databases.shutdown()?;
         outcome
     }
@@ -1854,6 +1902,7 @@ impl Service {
     /// Shuts the service down asynchronously in the exact Go order.
     pub async fn shutdown_async(&self) -> anyhow::Result<()> {
         self.api.set_ready(false);
+        self.firewall.stop_netquery_feed();
         if let Err(error) = self.firewall.stop().await {
             tracing::warn!(%error, "filter: failed to stop interception");
         }
@@ -1874,6 +1923,9 @@ impl Service {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clean_up();
+        let netquery_db = Arc::clone(&self.firewall.netquery_db);
+        let _ = tokio::task::spawn_blocking(move || pm_netquery::workers::shutdown(&netquery_db))
+            .await;
         self.databases.shutdown()?;
         Ok(())
     }
@@ -1881,6 +1933,7 @@ impl Service {
     /// Shuts the service down.
     pub fn shutdown(&self) -> anyhow::Result<()> {
         self.api.set_ready(false);
+        self.firewall.stop_netquery_feed();
         self.firewall.stop_sync();
         self.tunnel_proxies.stop();
         self.split_proxies.stop();
@@ -1897,6 +1950,7 @@ impl Service {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clean_up();
+        pm_netquery::workers::shutdown(&self.firewall.netquery_db);
         self.databases.shutdown()?;
         Ok(())
     }
@@ -2530,6 +2584,23 @@ async fn shutdown_signal() {
 }
 
 /// Runs database maintenance until the service stops.
+struct CoreHistoryRetention {
+    profiles: Arc<crate::firewall::CoreProfiles>,
+    config: Arc<Config>,
+}
+
+impl pm_netquery::workers::HistoryRetention for CoreHistoryRetention {
+    fn local_profile_keep_days(&self, profile_id: &str) -> Option<i64> {
+        self.profiles
+            .layered_for_id(profile_id)
+            .map(|lp| lp.keep_history())
+    }
+
+    fn global_keep_days(&self) -> i64 {
+        self.config.get_as_int("history/keep", 30)()
+    }
+}
+
 async fn maintenance(databases: Arc<Databases>) {
     let mut interval = tokio::time::interval(Duration::from_secs(5 * 60));
     loop {

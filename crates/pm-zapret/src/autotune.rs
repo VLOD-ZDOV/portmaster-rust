@@ -170,13 +170,6 @@ pub fn start_autotune(
         #[cfg(not(target_os = "linux"))]
         let _ = probe_ips;
 
-        let cfg = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_millis(2500)))
-            .timeout_global(Some(Duration::from_millis(3500)))
-            .http_status_as_error(false)
-            .build();
-        let agent = ureq::Agent::new_with_config(cfg);
-
         let mut results: Vec<AutoTuneCandidateResult> = Vec::with_capacity(candidates.len());
 
         for (idx, prof) in candidates.iter().enumerate() {
@@ -188,6 +181,13 @@ pub fn start_autotune(
                 st.current_index = idx + 1;
                 st.current_profile = prof.name.clone();
             }
+
+            let agent_cfg = ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_millis(2500)))
+                .timeout_global(Some(Duration::from_millis(3500)))
+                .http_status_as_error(false)
+                .build();
+            let agent = ureq::Agent::new_with_config(agent_cfg);
 
             let child_res = zapret.manager.spawn_autotune_candidate(flavor, prof);
             let child = match child_res {
@@ -276,7 +276,8 @@ pub fn start_autotune(
             winner
         };
 
-        if auto_apply {
+        let cancelled = zapret.autotune.cancel.load(Ordering::Acquire);
+        if auto_apply && !cancelled {
             if let Some(winner_id) = best_id {
                 match zapret.select_profile(&winner_id, Some(flavor), true) {
                     Ok(()) => return,
@@ -286,11 +287,14 @@ pub fn start_autotune(
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
         if was_running {
             if let Err(error) = zapret.restart() {
                 tracing::warn!(%error, "zapret: failed to restore previous profile after autotune");
             }
         }
+        #[cfg(target_os = "linux")]
+        let _ = was_running;
     });
 
     Ok(initial)

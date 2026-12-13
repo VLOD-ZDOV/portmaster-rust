@@ -175,9 +175,7 @@ impl ZapretManager {
             .and_then(|g| g.error.clone())
     }
 
-    /// Stops all managed Zapret processes and removes Linux iptables rules.
-    pub fn stop(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    fn stop_locked(&self, guard: &mut ManagerInner) {
         for mut ch in guard.children.drain(..) {
             ch.kill_and_wait();
         }
@@ -189,7 +187,12 @@ impl ZapretManager {
             pids.clear();
         }
         cleanup_iptables();
-        drop(guard);
+    }
+
+    /// Stops all managed Zapret processes and removes Linux iptables rules.
+    pub fn stop(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(&mut guard);
     }
 
     /// Expands `{LUA}` / `{FAKE}` placeholders in strategy arguments, drops `--blob=` args
@@ -427,22 +430,25 @@ impl ZapretManager {
         custom_hostlist: &[String],
         exclude_hostlist: &[String],
     ) -> Result<()> {
-        self.stop();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(&mut guard);
+        guard.error = None;
         if slots.is_empty() {
             return Ok(());
         }
 
         let binary = match flavor {
             ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir).ok_or_else(|| {
-                Error::Process("zapret2 binary is not installed; download it first".into())
+                let msg = "zapret2 binary is not installed; download it first";
+                guard.error = Some(msg.to_string());
+                Error::Process(msg.into())
             })?,
             ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir).ok_or_else(|| {
-                Error::Process("Flowseal zapret binary is not installed; download it first".into())
+                let msg = "Flowseal zapret binary is not installed; download it first";
+                guard.error = Some(msg.to_string());
+                Error::Process(msg.into())
             })?,
         };
-
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.error = None;
 
         #[cfg(target_os = "linux")]
         {
@@ -525,7 +531,6 @@ impl ZapretManager {
                 guard.slots.clear();
                 guard.ipt_slots.clear();
                 guard.error = Some(err_msg.clone());
-                drop(guard);
                 cleanup_iptables();
                 return Err(Error::Process(err_msg));
             }
@@ -672,7 +677,13 @@ impl ZapretManager {
 
     /// Refreshes child exited status; marks stopped/errored if a process died unexpectedly.
     pub fn poll_health(&self) -> HashMap<u32, Option<i32>> {
+        self.poll_health_with_dead_slots().0
+    }
+
+    /// Refreshes child exited status and returns `(exited_pids, dead_slots)`.
+    pub fn poll_health_with_dead_slots(&self) -> (HashMap<u32, Option<i32>>, Vec<u8>) {
         let mut exited = HashMap::new();
+        let mut dead_slots = Vec::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx = 0;
         let mut last_exit_msg: Option<String> = None;
@@ -691,6 +702,7 @@ impl ZapretManager {
                     }
                     if let Some(pos) = guard.slots.iter().position(|s| s.pid == Some(ch.pid)) {
                         let dead_slot = guard.slots.remove(pos).slot;
+                        dead_slots.push(dead_slot);
                         guard.ipt_slots.retain(|(slot, _, _)| *slot != dead_slot);
                     }
                 }
@@ -712,22 +724,14 @@ impl ZapretManager {
         } else {
             false
         };
-        #[cfg(target_os = "linux")]
-        let remaining_ipt_slots = if !need_cleanup && !exited.is_empty() {
-            Some(guard.ipt_slots.clone())
-        } else {
-            None
-        };
-        drop(guard);
         if need_cleanup {
             cleanup_iptables();
-        } else {
+        } else if !exited.is_empty() {
             #[cfg(target_os = "linux")]
-            if let Some(slots) = remaining_ipt_slots {
-                apply_slot_rules(&slots);
-            }
+            apply_slot_rules(&guard.ipt_slots);
         }
-        exited
+        drop(guard);
+        (exited, dead_slots)
     }
 }
 

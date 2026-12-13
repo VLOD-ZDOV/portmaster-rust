@@ -18,7 +18,7 @@ impl HandlerCore {
             .or_else(|| self.network.get_dns_connection(conn_id));
         match shared {
             Some(shared) => {
-                self.reset_connection_verdict(&shared);
+                self.reset_connection_verdict(&shared, false);
             }
             None => tracing::debug!(
                 "filter: could not find re-attributed connection {conn_id} for re-evaluation"
@@ -37,7 +37,7 @@ impl HandlerCore {
                     && conn.process_context.profile == profile_id
                     && conn.process_context.source == profile_source
             };
-            if matches && self.reset_connection_verdict(&shared) {
+            if matches && self.reset_connection_verdict(&shared, true) {
                 changed += 1;
             }
         }
@@ -53,7 +53,7 @@ impl HandlerCore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .data_complete;
-            if complete && self.reset_connection_verdict(&shared) {
+            if complete && self.reset_connection_verdict(&shared, true) {
                 changed += 1;
             }
         }
@@ -71,8 +71,8 @@ impl HandlerCore {
         Ok(deleted)
     }
 
-    /// Returns whether the verdict changed.
-    fn reset_connection_verdict(&self, shared: &SharedConnection) -> bool {
+    /// Returns whether the verdict changed or routing was refreshed.
+    fn reset_connection_verdict(&self, shared: &SharedConnection, force_tunnel_refresh: bool) -> bool {
         // Remove any active prompt as the settings are being re-evaluated.
         self.env.remove_prompt(shared);
 
@@ -99,12 +99,19 @@ impl HandlerCore {
 
         if conn.verdict != pm_network::Verdict::RerouteToTunnel {
             conn.tunneled = false;
+            conn.tunnel_requested = false;
         }
         if conn.verdict != pm_network::Verdict::RerouteToSplitTun {
             conn.split_tun_context = None;
         }
 
-        if conn.verdict == previous {
+        let routing_refreshed = force_tunnel_refresh
+            && matches!(
+                conn.verdict,
+                pm_network::Verdict::RerouteToTunnel | pm_network::Verdict::RerouteToSplitTun
+            );
+
+        if conn.verdict == previous && !routing_refreshed {
             tracing::trace!(
                 "filter: verdict to connection {} unchanged at {}",
                 *conn,

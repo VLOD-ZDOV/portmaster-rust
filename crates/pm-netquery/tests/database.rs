@@ -176,3 +176,30 @@ fn history_and_cleanup() {
     assert_eq!(db.count_rows().unwrap(), 0);
 }
 
+#[test]
+fn cleanup_prunes_stale_bandwidth_of_active_connections() {
+    let tmp = TempHistory::new("bw_cleanup");
+    let db = filled_db(&tmp);
+
+    // proc-1 / conn-a is active (ended is None). Add one stale and one recent sample.
+    db.update_bandwidth(false, "proc-1", "conn-a", 10, 20, STARTED - 10_000)
+        .unwrap();
+    db.update_bandwidth(false, "proc-1", "conn-a", 30, 40, STARTED)
+        .unwrap();
+
+    // threshold = STARTED + 1000 => bw_cutoff = STARTED - 6200.
+    db.cleanup(STARTED + 1000).unwrap();
+
+    let rows = db
+        .query_raw(
+            "SELECT time, incoming, outgoing FROM main.bandwidth WHERE conn_id = 'proc-1-conn-a' ORDER BY time ASC",
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["time"], serde_json::json!(STARTED));
+    assert_eq!(rows[0]["incoming"], serde_json::json!(30));
+    assert_eq!(rows[0]["outgoing"], serde_json::json!(40));
+}
+

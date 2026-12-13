@@ -183,6 +183,7 @@ pub struct CoreProfiles {
     global: Arc<GlobalProfileConfig>,
     store: ProfileStore,
     profiles: RwLock<Vec<Profile>>,
+    profile_create_lock: Mutex<()>,
     layered: RwLock<std::collections::HashMap<String, Arc<LayeredProfile>>>,
     process_cache: RwLock<Option<Arc<ProcessCache>>>,
     xray_pid: Arc<AtomicU32>,
@@ -242,6 +243,7 @@ impl CoreProfiles {
             global,
             store,
             profiles: RwLock::new(profiles),
+            profile_create_lock: Mutex::new(()),
             layered: RwLock::new(std::collections::HashMap::new()),
             process_cache: RwLock::new(None),
             xray_pid,
@@ -338,8 +340,12 @@ impl CoreProfiles {
         // Special processes get a fixed-ID profile (Go `getSpecialProfileID`
         // + `GetLocalProfile`). Load the persisted one or create it.
         if let Some(special_id) = special_profile_id_for(process) {
-            let existing = self.store.get(special_id).ok()
-               .or_else(|| {
+            let existing = self.store.get(special_id).ok().or_else(|| {
+                let _create_guard = self
+                    .profile_create_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                self.store.get(special_id).ok().or_else(|| {
                     create_special_profile(special_id, md.path()).inspect(|profile| {
                         if let Err(error) = self.store.save(profile) {
                             tracing::warn!(%error, id = profile.id, "profile: failed to save special profile");
@@ -352,7 +358,8 @@ impl CoreProfiles {
                             profiles.push(profile.clone());
                         }
                     })
-                });
+                })
+            });
             if let Some(profile) = existing {
                 let scoped_id = pm_profile::make_scoped_id(&profile.source, &profile.id);
                 if let Some(cache) = self
@@ -383,9 +390,23 @@ impl CoreProfiles {
         let matching = match existing {
             Some(profile) => profile,
             None => {
-                // Packaged apps and interpreters get a stable tag fingerprint
-                // (Go `CreateProfileCallback`), before the generic path fallback.
-                if let Some(created) = tag_profile_for(process) {
+                let _create_guard = self
+                    .profile_create_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let recheck = {
+                    let profiles = self
+                        .profiles
+                        .read()
+                        .unwrap_or_else(|error| error.into_inner());
+                    pm_profile::find_matching_profile(&profiles, &md)
+                        .map(|match_| match_.profile.clone())
+                };
+                if let Some(profile) = recheck {
+                    profile
+                } else if let Some(created) = tag_profile_for(process) {
+                    // Packaged apps and interpreters get a stable tag fingerprint
+                    // (Go `CreateProfileCallback`), before the generic path fallback.
                     if let Err(error) = self.store.save(&created) {
                         tracing::warn!(%error, "profile: failed to save tag profile");
                     } else {
@@ -399,40 +420,40 @@ impl CoreProfiles {
                     }
                     created
                 } else {
-                // Go creates and persists a default profile for unidentified
-                // processes. Without this the UI never sees new apps and
-                // their connections never get history_enabled.
-                let path = md.path().to_string();
-                let matching_path = if md.matching_path().is_empty() {
-                    path.clone()
-                } else {
-                    md.matching_path().to_string()
-                };
-                let mut created = Profile::new(Profile {
-                    source: SOURCE_LOCAL.to_string(),
-                    presentation_path: path.clone(),
-                    use_presentation_path: true,
-                    fingerprints: vec![Fingerprint::new(
-                        FINGERPRINT_TYPE_PATH,
-                        "",
-                        FINGERPRINT_OPERATION_EQUALS,
-                        &matching_path,
-                    )],
-                    ..Profile::default()
-                });
-                created.name = pm_profile::binmeta::generate_binary_name_from_path(&path);
-                if let Err(error) = self.store.save(&created) {
-                    tracing::warn!(%error, "profile: failed to save created profile");
-                } else {
-                    let mut profiles = self
-                        .profiles
-                        .write()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if !profiles.iter().any(|p| p.id == created.id && p.source == created.source) {
-                        profiles.push(created.clone());
+                    // Go creates and persists a default profile for unidentified
+                    // processes. Without this the UI never sees new apps and
+                    // their connections never get history_enabled.
+                    let path = md.path().to_string();
+                    let matching_path = if md.matching_path().is_empty() {
+                        path.clone()
+                    } else {
+                        md.matching_path().to_string()
+                    };
+                    let mut created = Profile::new(Profile {
+                        source: SOURCE_LOCAL.to_string(),
+                        presentation_path: path.clone(),
+                        use_presentation_path: true,
+                        fingerprints: vec![Fingerprint::new(
+                            FINGERPRINT_TYPE_PATH,
+                            "",
+                            FINGERPRINT_OPERATION_EQUALS,
+                            &matching_path,
+                        )],
+                        ..Profile::default()
+                    });
+                    created.name = pm_profile::binmeta::generate_binary_name_from_path(&path);
+                    if let Err(error) = self.store.save(&created) {
+                        tracing::warn!(%error, "profile: failed to save created profile");
+                    } else {
+                        let mut profiles = self
+                            .profiles
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if !profiles.iter().any(|p| p.id == created.id && p.source == created.source) {
+                            profiles.push(created.clone());
+                        }
                     }
-                }
-                created
+                    created
                 }
             }
         };
@@ -1446,6 +1467,7 @@ pub struct Firewall {
     pub metrics: Arc<pm_firewall::PacketMetrics>,
     pub netstate: Arc<pm_netstate::NetState>,
     feed_cancel: CancellationToken,
+    feed_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub cancel: Mutex<CancellationToken>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     subscription: Mutex<Option<pm_database::Subscription>>,
@@ -1590,6 +1612,7 @@ impl Firewall {
             metrics_enabled: packet_metrics_file.is_some(),
             netstate,
             feed_cancel: CancellationToken::new(),
+            feed_task: Mutex::new(None),
             cancel: Mutex::new(CancellationToken::new()),
             tasks: Mutex::new(Vec::new()),
             #[cfg(windows)]
@@ -1648,6 +1671,15 @@ impl Firewall {
     /// Refreshes verdicts and OS interception state for a single local profile.
     pub fn reset_profile_verdicts(&self, source: &str, id: &str) {
         self.handler.reset_profile_connection_verdict(source, id);
+        self.clear_winkext_cache();
+    }
+
+    /// Flushes Zapret and `AcceptAlways` conntrack entries (and Windows kext
+    /// verdict cache) so updated Zapret slot routing takes effect on active flows.
+    pub fn reset_zapret_flows(&self) {
+        if let Err(error) = self.conntrack.delete_zapret_marked(self.env.ipv6_enabled()) {
+            tracing::warn!(%error, "filter: failed to delete zapret conntrack entries");
+        }
         self.clear_winkext_cache();
     }
 
@@ -1712,10 +1744,23 @@ impl Firewall {
                 }
             }
         });
-        self.tasks
+        *self
+            .feed_task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(handle_feed);
+    }
+
+    /// Stops the background netquery connection feed on full service shutdown.
+    pub fn stop_netquery_feed(&self) {
+        self.feed_cancel.cancel();
+        if let Some(handle) = self
+            .feed_task
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(handle_feed);
+            .take()
+        {
+            handle.abort();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1909,6 +1954,7 @@ impl Firewall {
         let udp_cleaner = {
             let netstate = Arc::clone(&self.netstate);
             let network = Arc::clone(&self.network);
+            let handler = Arc::clone(&self.handler);
             let cancel_cleaner = cancel.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(10));
@@ -1918,6 +1964,7 @@ impl Firewall {
                         _ = interval.tick() => {
                             netstate.clean_udp_states();
                             network.clean_connections();
+                            handler.prune_handlers();
                         }
                     }
                 }
@@ -2102,6 +2149,7 @@ impl Firewall {
         let udp_cleaner = {
             let netstate = Arc::clone(&self.netstate);
             let network = Arc::clone(&self.network);
+            let handler = Arc::clone(&self.handler);
             let cancel_cleaner = cancel.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(10));
@@ -2111,6 +2159,7 @@ impl Firewall {
                         _ = interval.tick() => {
                             netstate.clean_udp_states();
                             network.clean_connections();
+                            handler.prune_handlers();
                         }
                     }
                 }
@@ -2991,5 +3040,54 @@ mod tests {
         assert_eq!(uwp_profile.fingerprints[0].key, "winstore-app-name");
         assert_eq!(uwp_profile.fingerprints[1].key, "winstore-publisher-id");
         assert_eq!(uwp_profile.fingerprints[1].value, "8wekyb3d8bbwe");
+    }
+
+    #[test]
+    fn concurrent_layered_for_same_process_creates_single_profile() {
+        let config = Config::new();
+        pm_profile::options::register_options(&config).unwrap();
+        let global = Arc::new(GlobalProfileConfig::new(&config));
+        let databases = Arc::new(pm_database::Databases::without_disk());
+        databases.register_injected("core", "core").unwrap();
+        databases
+            .inject("core", Box::new(pm_database::MemoryStorage::new()))
+            .unwrap();
+        let store = ProfileStore::new(databases.internal_interface());
+        let profiles = Arc::new(
+            CoreProfiles::new(
+                config,
+                global,
+                store,
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(RwLock::new(std::collections::HashSet::new())),
+            )
+            .unwrap(),
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|idx| {
+                let profiles = Arc::clone(&profiles);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut proc = Process::empty(&format!("proc-key-{idx}"));
+                    proc.pid = 5000 + idx;
+                    proc.path = "/usr/bin/vesktop".to_string();
+                    barrier.wait();
+                    profiles
+                        .layered_for(&proc)
+                        .expect("profile created")
+                        .local_profile()
+                        .id
+                        .clone()
+                })
+            })
+            .collect();
+
+        let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for id in &ids {
+            assert_eq!(id, &ids[0]);
+        }
+        assert_eq!(profiles.store().all(SOURCE_LOCAL).unwrap().len(), 1);
     }
 }
