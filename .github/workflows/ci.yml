@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,6 +59,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -85,6 +89,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -116,6 +122,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -160,6 +168,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install GTK / WebKitGTK dependencies
         run: |
@@ -208,6 +218,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -247,6 +259,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain & wasm32 target
         uses: dtolnay/rust-toolchain@stable
@@ -294,6 +308,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Qt 6 & CMake dependencies
         run: |
@@ -335,6 +351,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Qt 6 (MSVC 2022)
         uses: jurplel/install-qt-action@v4
@@ -378,6 +396,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -416,13 +436,88 @@ jobs:
           CORE_VER=$(grep 'pub const PORTMASTER_VERSION' ../crates/pm-core/src/service.rs | cut -d '"' -f 2)
           echo "RELEASE_VERSION=${CORE_VER:-2.2.11}" >> $GITHUB_ENV
 
+      - name: Generate release notes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+          def try_git(*args):
+              try:
+                  return git(*args)
+              except subprocess.CalledProcessError:
+                  return ""
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          release_ver = os.environ.get("RELEASE_VERSION", "").strip()
+          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+          notes = ""
+          compare = ""
+          log_range = "-n 10 HEAD"
+
+          if ref.startswith("refs/tags/"):
+              tag = ref_name
+              if try_git("cat-file", "-t", f"refs/tags/{tag}") == "tag":
+                  notes = try_git("for-each-ref", "--format=%(contents)", f"refs/tags/{tag}")
+              if not notes:
+                  prev = try_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^")
+                  if prev:
+                      log_range = f"{prev}..HEAD"
+                      if repo:
+                          compare = f"**Full Changelog**: {server_url}/{repo}/compare/{prev}...{tag}"
+          else:
+              target_tag = f"v{release_ver}" if release_ver else "main"
+              last_tag = try_git("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD")
+              if last_tag:
+                  ahead = try_git("rev-list", "--count", f"{last_tag}..HEAD")
+                  if ahead and int(ahead) > 0:
+                      log_range = f"{last_tag}..HEAD"
+                      if repo:
+                          compare = f"**Full Changelog**: {server_url}/{repo}/compare/{last_tag}...{target_tag}"
+                  else:
+                      prev_tag = try_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{last_tag}^")
+                      if prev_tag:
+                          log_range = f"{prev_tag}..{last_tag}"
+                          if repo:
+                              compare = f"**Full Changelog**: {server_url}/{repo}/compare/{prev_tag}...{last_tag}"
+
+          if not notes:
+              raw = git("log", "--first-parent", "--no-decorate", "--format=%s%x1f%b%x1e", *log_range.split())
+              lines = ["## What's Changed", ""]
+              for rec in raw.split("\x1e"):
+                  rec = rec.strip()
+                  if not rec:
+                      continue
+                  parts = rec.split("\x1f", 1)
+                  subj = parts[0].strip()
+                  body = parts[1].strip() if len(parts) > 1 else ""
+                  lines.append(f"- **{subj}**")
+                  for bline in body.splitlines():
+                      bline = bline.strip()
+                      if bline:
+                          lines.append(f"  {bline}")
+              if compare:
+                  lines.extend(["", compare])
+              notes = "\n".join(lines) + "\n"
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes.rstrip() + "\n")
+          PY
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', env.RELEASE_VERSION) }}
           name: ${{ startsWith(github.ref, 'refs/tags/') && format('Portmaster {0}', github.ref_name) || format('Portmaster v{0}', env.RELEASE_VERSION) }}
+          body_path: release-notes.md
           files: dist/*
           draft: false
           prerelease: false
-          generate_release_notes: true
           make_latest: true
