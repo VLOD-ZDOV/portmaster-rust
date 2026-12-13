@@ -364,6 +364,21 @@ impl Zapret {
         mode == "enabled" || !ov.profile_id.trim().is_empty() || !ov.custom_args.trim().is_empty()
     }
 
+    pub fn supports_per_app_isolation(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            true
+        }
+        #[cfg(windows)]
+        {
+            self.manager.supports_applist(self.flavor())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            false
+        }
+    }
+
     pub fn has_enabled_app_overrides(&self) -> bool {
         self.app_overrides
             .read()
@@ -371,22 +386,31 @@ impl Zapret {
             .unwrap_or(false)
     }
 
-    /// Returns whether Zapret should currently be active: either globally enabled
-    /// or (on Linux) requested by at least one per-app override.
-    pub fn should_run(&self) -> bool {
-        if cfg!(target_os = "linux") {
-            self.is_enabled() || self.has_enabled_app_overrides()
-        } else {
-            self.is_enabled()
-        }
+    fn has_actionable_enabled_app_overrides(&self) -> bool {
+        self.app_overrides
+            .read()
+            .map(|list| {
+                list.iter().any(|ov| {
+                    Self::override_enables_zapret(ov)
+                        && (cfg!(target_os = "linux") || !ov.process_names.is_empty())
+                })
+            })
+            .unwrap_or(false)
     }
 
-    /// Computes slot assignments (`0..15`) from the global profile (when enabled) + per-app overrides.
+    /// Returns whether Zapret should currently be active: either globally enabled
+    /// or requested by at least one per-app override on platforms supporting isolation.
+    pub fn should_run(&self) -> bool {
+        self.is_enabled()
+            || (self.supports_per_app_isolation() && self.has_actionable_enabled_app_overrides())
+    }
+
+    /// Computes slot assignments (`0..15`), per-app map, and disabled executable basenames.
     fn compute_slot_plan_for(
         &self,
         flavor: ZapretFlavor,
         include_global: bool,
-    ) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>) {
+    ) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>, Vec<String>) {
         let profiles = self.list_profiles();
         let global_prof = self.resolve_active_profile(flavor);
         let mut overrides = self
@@ -397,7 +421,7 @@ impl Zapret {
         overrides.sort_by(|a, b| a.app_id.cmp(&b.app_id));
 
         let mut specs: Vec<SlotSpec> = Vec::new();
-        let mut key_to_slot: HashMap<(String, String), u8> = HashMap::new();
+        let mut key_to_slot: HashMap<(String, String), usize> = HashMap::new();
         if include_global {
             // Do not insert global_prof into key_to_slot: apps with an explicit
             // per-app strategy stay isolated on slots 1..15 even when their chosen
@@ -407,15 +431,19 @@ impl Zapret {
                 slot: 0,
                 profile: global_prof.clone(),
                 apps_count: 0,
+                is_global: true,
+                process_names: Vec::new(),
             });
         }
 
         let mut app_map: HashMap<String, Option<u8>> = HashMap::new();
+        let mut disabled_processes: Vec<String> = Vec::new();
 
         for ov in overrides {
             let mode = ov.mode.trim().to_ascii_lowercase();
             if mode == "disabled" {
                 app_map.insert(ov.app_id, None);
+                merge_process_names(&mut disabled_processes, &ov.process_names);
                 continue;
             }
             if !include_global && !Self::override_enables_zapret(&ov) {
@@ -442,11 +470,11 @@ impl Zapret {
             };
 
             let key = (base_prof.id.clone(), custom_str.to_string());
-            if let Some(&existing_slot) = key_to_slot.get(&key) {
+            if let Some(&spec_idx) = key_to_slot.get(&key) {
+                let existing_slot = specs[spec_idx].slot;
                 app_map.insert(ov.app_id, Some(existing_slot));
-                if let Some(s) = specs.get_mut(existing_slot as usize) {
-                    s.apps_count += 1;
-                }
+                specs[spec_idx].apps_count += 1;
+                merge_process_names(&mut specs[spec_idx].process_names, &ov.process_names);
                 continue;
             }
 
@@ -469,14 +497,19 @@ impl Zapret {
                         prof.name = format!("{} (Custom)", prof.name);
                     }
                 }
-                key_to_slot.insert(key, slot);
+                let spec_idx = specs.len();
+                let mut proc_names = Vec::new();
+                merge_process_names(&mut proc_names, &ov.process_names);
+                key_to_slot.insert(key, spec_idx);
                 specs.push(SlotSpec {
                     slot,
                     profile: prof,
                     apps_count: 1,
+                    is_global: false,
+                    process_names: proc_names,
                 });
                 app_map.insert(ov.app_id, Some(slot));
-            } else if !specs.is_empty() {
+            } else if include_global && !specs.is_empty() {
                 app_map.insert(ov.app_id, Some(0));
                 specs[0].apps_count += 1;
             } else {
@@ -484,11 +517,14 @@ impl Zapret {
             }
         }
 
-        (specs, app_map)
+        (specs, app_map, disabled_processes)
     }
 
     #[cfg(test)]
-    fn compute_slot_plan(&self, flavor: ZapretFlavor) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>) {
+    fn compute_slot_plan(
+        &self,
+        flavor: ZapretFlavor,
+    ) -> (Vec<SlotSpec>, HashMap<String, Option<u8>>, Vec<String>) {
         self.compute_slot_plan_for(flavor, true)
     }
 
@@ -533,13 +569,22 @@ impl Zapret {
     ) -> Result<()> {
         self.runtime_ready.store(true, Ordering::Release);
         let desired = self.current_desired_state(include_global);
-        let (specs, app_map) = self.compute_slot_plan_for(desired.flavor, include_global);
+        let (specs, app_map, disabled_processes) =
+            self.compute_slot_plan_for(desired.flavor, include_global);
         self.global_slot_active
             .store(include_global && !specs.is_empty(), Ordering::Release);
         if let Ok(mut guard) = self.app_slots.write() {
             *guard = app_map;
         }
-        if specs.is_empty() {
+        let has_effective_work = if cfg!(target_os = "linux") {
+            !specs.is_empty()
+        } else {
+            let applist_ok = self.manager.supports_applist(desired.flavor);
+            specs
+                .iter()
+                .any(|s| s.is_global || (applist_ok && !s.process_names.is_empty()))
+        };
+        if !has_effective_work {
             self.manager.stop();
             *applied = None;
             return Ok(());
@@ -547,6 +592,7 @@ impl Zapret {
         match self.manager.start_slots(
             desired.flavor,
             &specs,
+            &disabled_processes,
             &desired.custom_hostlist,
             &desired.exclude_hostlist,
         ) {
@@ -626,7 +672,7 @@ impl Zapret {
             {
                 tracing::warn!(%error, "zapret: failed to persist zapret/enable=false");
             }
-            if cfg!(target_os = "linux") && self.has_enabled_app_overrides() {
+            if self.supports_per_app_isolation() && self.has_actionable_enabled_app_overrides() {
                 if let Err(error) = self.apply_locked(&mut applied, false) {
                     tracing::warn!(%error, "zapret: failed to keep per-app slots active after global stop");
                 }
@@ -903,6 +949,8 @@ impl Zapret {
             supports_flowseal: cfg!(windows),
             per_app_isolation: if cfg!(target_os = "linux") {
                 "nfqueue".to_string()
+            } else if cfg!(windows) && self.manager.supports_applist(flavor) {
+                "winws2-applist".to_string()
             } else {
                 "global-only".to_string()
             },
@@ -911,6 +959,16 @@ impl Zapret {
             error: self.manager.last_error(),
         }
     }
+}
+
+fn merge_process_names(target: &mut Vec<String>, source: &[String]) {
+    for raw in source {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !target.contains(&norm) {
+            target.push(norm);
+        }
+    }
+    target.sort();
 }
 
 #[cfg(test)]
@@ -941,27 +999,37 @@ mod tests {
                 mode: "enabled".into(),
                 profile_id: "zapret2-discord-only".into(),
                 custom_args: String::new(),
+                process_names: vec!["Discord.exe".into()],
             },
             AppZapretOverride {
                 app_id: "local/bank".into(),
                 mode: "disabled".into(),
                 profile_id: String::new(),
                 custom_args: String::new(),
+                process_names: vec!["BankApp.exe".into()],
             },
         ]);
 
-        let (specs, map) = z.compute_slot_plan(ZapretFlavor::Zapret2);
+        let (specs, map, disabled_procs) = z.compute_slot_plan(ZapretFlavor::Zapret2);
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].slot, 0);
+        assert!(specs[0].is_global);
         assert_eq!(specs[1].slot, 1);
+        assert!(!specs[1].is_global);
         assert_eq!(specs[1].profile.id, "zapret2-discord-only");
+        assert_eq!(specs[1].process_names, vec!["discord.exe".to_string()]);
+        assert_eq!(disabled_procs, vec!["bankapp.exe".to_string()]);
         assert_eq!(map.get("local/discord"), Some(&Some(1)));
         assert_eq!(map.get("local/bank"), Some(&None));
 
-        let (app_only_specs, app_only_map) = z.compute_slot_plan_for(ZapretFlavor::Zapret2, false);
+        let (app_only_specs, app_only_map, app_only_disabled) =
+            z.compute_slot_plan_for(ZapretFlavor::Zapret2, false);
         assert_eq!(app_only_specs.len(), 1);
         assert_eq!(app_only_specs[0].slot, 0);
+        assert!(!app_only_specs[0].is_global);
         assert_eq!(app_only_specs[0].profile.id, "zapret2-discord-only");
+        assert_eq!(app_only_specs[0].process_names, vec!["discord.exe".to_string()]);
+        assert_eq!(app_only_disabled, vec!["bankapp.exe".to_string()]);
         assert_eq!(app_only_map.get("local/discord"), Some(&Some(0)));
         assert_eq!(app_only_map.get("local/bank"), Some(&None));
         assert_eq!(app_only_map.get("local/unlisted"), None);
@@ -1051,27 +1119,34 @@ mod tests {
                 mode: "enabled".into(),
                 profile_id: "zapret2-discord-only".into(),
                 custom_args: String::new(),
+                process_names: vec!["vesktop.exe".into()],
             },
             AppZapretOverride {
                 app_id: "local/discord".into(),
                 mode: "enabled".into(),
                 profile_id: "zapret2-discord-only".into(),
                 custom_args: String::new(),
+                process_names: vec!["Discord.exe".into()],
             },
             AppZapretOverride {
                 app_id: "local/other".into(),
                 mode: "enabled".into(),
                 profile_id: String::new(),
                 custom_args: String::new(),
+                process_names: vec!["other.exe".into()],
             },
         ]);
 
-        let (specs, map) = z.compute_slot_plan(ZapretFlavor::Zapret2);
+        let (specs, map, _) = z.compute_slot_plan(ZapretFlavor::Zapret2);
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].slot, 0);
         assert_eq!(specs[0].profile.id, "zapret2-discord-only");
         assert_eq!(specs[1].slot, 1);
         assert_eq!(specs[1].profile.id, "zapret2-discord-only");
+        assert_eq!(
+            specs[1].process_names,
+            vec!["discord.exe".to_string(), "vesktop.exe".to_string()]
+        );
         assert_eq!(map.get("local/other"), Some(&Some(0)));
         assert_eq!(map.get("local/discord"), Some(&Some(1)));
         assert_eq!(map.get("local/vesktop"), Some(&Some(1)));
@@ -1082,7 +1157,7 @@ mod tests {
             Value::String("zapret2-pure-disorder".into()),
         )
         .unwrap();
-        let (specs_after, map_after) = z.compute_slot_plan(ZapretFlavor::Zapret2);
+        let (specs_after, map_after, _) = z.compute_slot_plan(ZapretFlavor::Zapret2);
         assert_eq!(specs_after.len(), 2);
         assert_eq!(specs_after[0].profile.id, "zapret2-pure-disorder");
         assert_eq!(specs_after[1].profile.id, "zapret2-discord-only");
@@ -1118,18 +1193,20 @@ mod tests {
             mode: "enabled".into(),
             profile_id: "zapret2-youtube-only".into(),
             custom_args: String::new(),
+            process_names: vec!["appa.exe".into()],
         };
         let b = AppZapretOverride {
             app_id: "local/app-b".into(),
             mode: "enabled".into(),
             profile_id: "zapret2-discord-only".into(),
             custom_args: String::new(),
+            process_names: vec!["appb.exe".into()],
         };
 
         z.sync_app_overrides(vec![b.clone(), a.clone()]);
-        let (_, map1) = z.compute_slot_plan(ZapretFlavor::Zapret2);
+        let (_, map1, _) = z.compute_slot_plan(ZapretFlavor::Zapret2);
         z.sync_app_overrides(vec![a, b]);
-        let (_, map2) = z.compute_slot_plan(ZapretFlavor::Zapret2);
+        let (_, map2, _) = z.compute_slot_plan(ZapretFlavor::Zapret2);
         assert_eq!(map1, map2);
         assert_eq!(map1.get("local/app-a"), Some(&Some(1)));
         assert_eq!(map1.get("local/app-b"), Some(&Some(2)));
@@ -1230,6 +1307,75 @@ mod tests {
             assert!(z.download_and_install(ZapretFlavor::Flowseal).is_err());
             assert!(!z.is_enabled());
         }
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn windows_applist_slot_plan_collects_disabled_and_per_app_exe_names() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-win-plan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+        let cfg_path = data_dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        cfg.start(&cfg_path).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        z.sync_app_overrides(vec![
+            AppZapretOverride {
+                app_id: "local/chrome".into(),
+                mode: "disabled".into(),
+                profile_id: String::new(),
+                custom_args: String::new(),
+                process_names: vec!["Chrome.exe".into(), "chrome.exe".into()],
+            },
+            AppZapretOverride {
+                app_id: "local/discord".into(),
+                mode: "enabled".into(),
+                profile_id: "zapret2-discord-only".into(),
+                custom_args: String::new(),
+                process_names: vec!["Discord.exe".into()],
+            },
+            AppZapretOverride {
+                app_id: "local/vesktop".into(),
+                mode: "enabled".into(),
+                profile_id: "zapret2-discord-only".into(),
+                custom_args: String::new(),
+                process_names: vec!["Vesktop.exe".into()],
+            },
+        ]);
+
+        let (specs_with_global, _, disabled_with_global) = z.compute_slot_plan(ZapretFlavor::Zapret2);
+        assert_eq!(specs_with_global.len(), 2);
+        assert!(specs_with_global[0].is_global);
+        assert!(specs_with_global[0].process_names.is_empty());
+        assert!(!specs_with_global[1].is_global);
+        assert_eq!(
+            specs_with_global[1].process_names,
+            vec!["discord.exe".to_string(), "vesktop.exe".to_string()]
+        );
+        assert_eq!(disabled_with_global, vec!["chrome.exe".to_string()]);
+
+        let (specs_app_only, _, disabled_app_only) =
+            z.compute_slot_plan_for(ZapretFlavor::Zapret2, false);
+        assert_eq!(specs_app_only.len(), 1);
+        assert!(!specs_app_only[0].is_global);
+        assert_eq!(
+            specs_app_only[0].process_names,
+            vec!["discord.exe".to_string(), "vesktop.exe".to_string()]
+        );
+        assert_eq!(disabled_app_only, vec!["chrome.exe".to_string()]);
 
         let _ = std::fs::remove_dir_all(&temp);
     }

@@ -37,8 +37,8 @@ use pm_process::{
 use pm_profile::{
     create_special_profile, Fingerprint, GlobalProfileConfig, LayeredProfile,
     Profile, ProfileStore, SYSTEM_PROFILE_ID, SYSTEM_RESOLVER_PROFILE_ID,
-    UNIDENTIFIED_PROFILE_ID, FINGERPRINT_OPERATION_EQUALS, FINGERPRINT_TYPE_PATH,
-    FINGERPRINT_TYPE_TAG, PORTMASTER_PROFILE_ID, SOURCE_LOCAL,
+    UNIDENTIFIED_PROFILE_ID, FINGERPRINT_OPERATION_EQUALS, FINGERPRINT_OPERATION_GLOB,
+    FINGERPRINT_TYPE_PATH, FINGERPRINT_TYPE_TAG, PORTMASTER_PROFILE_ID, SOURCE_LOCAL,
 };
 use pm_resolver::ipinfo::IpInfoStore;
 use pm_resolver::ResolverService;
@@ -57,6 +57,46 @@ fn is_active_zapret_pid(pids: &RwLock<std::collections::HashSet<u32>>, process: 
         && pids
             .read()
             .is_ok_and(|set| set.contains(&(process.pid as u32)))
+}
+
+fn extract_exe_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed.rsplit(['\\', '/']).next()?.trim();
+    if last.is_empty()
+        || last == "."
+        || last == ".."
+        || last.contains('*')
+        || last.contains('?')
+    {
+        return None;
+    }
+    Some(last.to_lowercase())
+}
+
+fn extract_profile_process_names(profile: &Profile) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_raw = |raw: &str| {
+        if let Some(name) = extract_exe_basename(raw) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    };
+    push_raw(&profile.presentation_path);
+    push_raw(&profile.linked_path);
+    for fp in &profile.fingerprints {
+        if fp.type_.eq_ignore_ascii_case(FINGERPRINT_TYPE_PATH)
+            && (fp.operation.eq_ignore_ascii_case(FINGERPRINT_OPERATION_EQUALS)
+                || fp.operation.eq_ignore_ascii_case(FINGERPRINT_OPERATION_GLOB))
+        {
+            push_raw(&fp.value);
+        }
+    }
+    names.sort();
+    names
 }
 
 /// Returns the fixed profile ID for special processes, like Go
@@ -282,6 +322,7 @@ impl CoreProfiles {
                     mode,
                     profile_id,
                     custom_args,
+                    process_names: extract_profile_process_names(p),
                 })
             })
             .collect()
@@ -3280,5 +3321,41 @@ mod tests {
         let (off, icmp) = win_packet_payload_layout(pm_interception::packet::PROTO_TCP, 4, &[]);
         assert_eq!(off, None);
         assert_eq!(icmp, pm_firewall::packet::IcmpType::NoLayer);
+    }
+
+    #[test]
+    fn extracts_windows_process_names_from_profile_paths_and_globs() {
+        let mut prof = pm_profile::Profile {
+            id: "local/discord".into(),
+            source: SOURCE_LOCAL.into(),
+            ..Default::default()
+        };
+        prof.presentation_path = r"C:\Users\alice\AppData\Local\Discord\app-1.0.9165\Discord.exe".into();
+        prof.linked_path = r"C:/Program Files/Mozilla Firefox/firefox.exe".into();
+        prof.fingerprints = vec![
+            Fingerprint::new(
+                FINGERPRINT_TYPE_PATH,
+                "",
+                FINGERPRINT_OPERATION_GLOB,
+                r"C:\Users\*\AppData\Local\Discord\app-*\Discord.exe",
+            ),
+            Fingerprint::new(
+                FINGERPRINT_TYPE_PATH,
+                "",
+                FINGERPRINT_OPERATION_GLOB,
+                r"C:\Temp\*.exe",
+            ),
+            Fingerprint::new(
+                FINGERPRINT_TYPE_PATH,
+                "",
+                pm_profile::FINGERPRINT_OPERATION_REGEX,
+                r"^C:\\Other\\regex\.exe$",
+            ),
+        ];
+
+        assert_eq!(
+            extract_profile_process_names(&prof),
+            vec!["discord.exe".to_string(), "firefox.exe".to_string()]
+        );
     }
 }

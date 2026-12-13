@@ -898,8 +898,8 @@ Item {
                             color: "#fbbf24"
                             font.pixelSize: 11
                             text: pm.isRu
-                                ? "На Windows сейчас работает одна глобальная стратегия winws2 для всей системы. Разделение по приложениям доступно только на Linux (nfqueue)."
-                                : "Windows currently runs a single global winws2 strategy across the system. Per-app isolation is only supported on Linux (nfqueue)."
+                                ? "Установленный winws2 не поддерживает фильтрацию по процессам (--applist) — сейчас работает одна глобальная стратегия. Обновите Zapret v2 до v1.0.9+ для раздельных стратегий по приложениям на Windows."
+                                : "Installed winws2 does not support process filtering (--applist) — running one global strategy. Update Zapret v2 to v1.0.9+ to enable per-app strategies on Windows."
                         }
                     }
 

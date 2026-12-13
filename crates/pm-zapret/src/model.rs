@@ -158,4 +158,6 @@ pub struct AppZapretOverride {
     pub mode: String,
     pub profile_id: String,
     pub custom_args: String,
+    /// Normalized lowercase executable basenames (e.g. `discord.exe`) extracted from profile paths.
+    pub process_names: Vec<String>,
 }
