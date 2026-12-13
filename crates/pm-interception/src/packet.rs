@@ -232,6 +232,39 @@ fn parse_transport(parsed: &mut Parsed, data: &[u8], offset: usize) -> Result<()
     Ok(())
 }
 
+/// Computes the transport payload offset within a Layer 4 header+payload buffer
+/// (as delivered by the Windows kext v2 ALE callout layer).
+pub fn parse_layer4_payload_offset(protocol: u8, data: &[u8]) -> Option<usize> {
+    match protocol {
+        PROTO_TCP => {
+            if data.len() < 20 {
+                return None;
+            }
+            let data_offset = usize::from(data[12] >> 4) * 4;
+            if data_offset < 20 || data.len() < data_offset {
+                return None;
+            }
+            Some(data_offset)
+        }
+        PROTO_UDP => {
+            if data.len() < 8 {
+                return None;
+            }
+            Some(8)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the ICMP/ICMPv6 type byte from a Layer 4 transport buffer.
+pub fn icmp_type_layer4(protocol: u8, data: &[u8]) -> Option<u8> {
+    if matches!(protocol, PROTO_ICMP | PROTO_ICMPV6) && data.len() >= 4 {
+        Some(data[0])
+    } else {
+        None
+    }
+}
+
 /// Computes the RFC 1071 internet checksum over `data`.
 /// Uses a 64-bit unrolled accumulator over 8-byte blocks followed by carry folding,
 /// maximizing hardware instruction pipelining and auto-vectorization across x86_64 AVX2 / ARM NEON.
@@ -393,5 +426,31 @@ mod tests {
             pkt.extend_from_slice(&[60, 0, 0, 0, 0, 0, 0, 0]);
         }
         assert_eq!(parse_layer3(&pkt), Err(ParseError::Truncated("IPv6 extension")));
+    }
+
+    #[test]
+    fn parses_layer4_payload_offset_and_icmp_type() {
+        let mut tcp = vec![0u8; 28];
+        tcp[12] = 6 << 4; // 24-byte TCP header with 4 bytes options + 4 bytes payload
+        assert_eq!(parse_layer4_payload_offset(PROTO_TCP, &tcp), Some(24));
+
+        // Truncated TCP (header shorter than 20 bytes or data shorter than data_offset)
+        assert_eq!(parse_layer4_payload_offset(PROTO_TCP, &tcp[..19]), None);
+        let mut bad_tcp = vec![0u8; 20];
+        bad_tcp[12] = 6 << 4; // claims 24 bytes, only 20 present
+        assert_eq!(parse_layer4_payload_offset(PROTO_TCP, &bad_tcp), None);
+
+        // UDP
+        assert_eq!(parse_layer4_payload_offset(PROTO_UDP, &[0u8; 10]), Some(8));
+        assert_eq!(parse_layer4_payload_offset(PROTO_UDP, &[0u8; 7]), None);
+
+        // Non-TCP/UDP
+        assert_eq!(parse_layer4_payload_offset(PROTO_ICMP, &[8, 0, 0, 0]), None);
+
+        // ICMP / ICMPv6
+        assert_eq!(icmp_type_layer4(PROTO_ICMP, &[8, 0, 0, 0]), Some(8));
+        assert_eq!(icmp_type_layer4(PROTO_ICMPV6, &[128, 0, 0, 0]), Some(128));
+        assert_eq!(icmp_type_layer4(PROTO_ICMP, &[8, 0, 0]), None);
+        assert_eq!(icmp_type_layer4(PROTO_TCP, &[8, 0, 0, 0]), None);
     }
 }

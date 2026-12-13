@@ -126,6 +126,8 @@ pub fn start_autotune(
         )));
     }
 
+    let mut test_youtube = test_youtube;
+    let mut test_discord = test_discord;
     let mut targets = Vec::new();
     if test_youtube {
         targets.push("youtube".to_string());
@@ -134,6 +136,8 @@ pub fn start_autotune(
         targets.push("discord".to_string());
     }
     if targets.is_empty() {
+        test_youtube = true;
+        test_discord = true;
         targets.push("youtube".to_string());
         targets.push("discord".to_string());
     }
@@ -158,10 +162,36 @@ pub fn start_autotune(
     drop(guard);
 
     std::thread::spawn(move || {
+        struct AutoTuneWorkerCleanup {
+            zapret: Arc<Zapret>,
+            finished: bool,
+        }
+        impl Drop for AutoTuneWorkerCleanup {
+            fn drop(&mut self) {
+                #[cfg(target_os = "linux")]
+                set_autotune_probe_rules(&[], false);
+                if !self.finished {
+                    let mut st = self
+                        .zapret
+                        .autotune
+                        .status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.running = false;
+                    st.current_profile.clear();
+                }
+            }
+        }
+
+        let mut worker_cleanup = AutoTuneWorkerCleanup {
+            zapret: Arc::clone(&zapret),
+            finished: false,
+        };
+
         let was_running = zapret.manager.is_running();
         #[cfg(not(target_os = "linux"))]
         if was_running {
-            zapret.manager.stop();
+            zapret.shutdown();
         }
 
         let probe_ips = resolve_probe_ips();
@@ -190,8 +220,8 @@ pub fn start_autotune(
             let agent = ureq::Agent::new_with_config(agent_cfg);
 
             let child_res = zapret.manager.spawn_autotune_candidate(flavor, prof);
-            let child = match child_res {
-                Ok(c) => Some(c),
+            let mut child = match child_res {
+                Ok(c) => c,
                 Err(err) => {
                     let res = AutoTuneCandidateResult {
                         profile_id: prof.id.clone(),
@@ -213,7 +243,31 @@ pub fn start_autotune(
             };
 
             // Give nfqws2/winws2 a brief moment to bind NFQUEUE/WinDivert.
-            std::thread::sleep(Duration::from_millis(250));
+            let settle_ms = if cfg!(windows) { 400 } else { 250 };
+            std::thread::sleep(Duration::from_millis(settle_ms));
+
+            if let Some(exit_err) = child.try_wait_error() {
+                drop(child);
+                if cfg!(windows) {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                let res = AutoTuneCandidateResult {
+                    profile_id: prof.id.clone(),
+                    name: prof.name.clone(),
+                    flavor: flavor.as_str().to_string(),
+                    youtube_ok: false,
+                    youtube_ms: None,
+                    youtube_error: Some(exit_err.clone()),
+                    discord_ok: false,
+                    discord_ms: None,
+                    discord_error: Some(exit_err),
+                    score: -1000,
+                };
+                results.push(res.clone());
+                let mut st = zapret.autotune.status.lock().unwrap_or_else(|e| e.into_inner());
+                st.results.push(res);
+                continue;
+            }
 
             let (yt_ok, yt_ms, yt_err) = if test_youtube {
                 probe_urls(&agent, YOUTUBE_PROBE_URLS)
@@ -227,6 +281,9 @@ pub fn start_autotune(
             };
 
             drop(child);
+            if cfg!(windows) {
+                std::thread::sleep(Duration::from_millis(150));
+            }
 
             let mut score: i64 = 0;
             if test_youtube {
@@ -275,6 +332,7 @@ pub fn start_autotune(
             st.current_profile.clear();
             winner
         };
+        worker_cleanup.finished = true;
 
         let cancelled = zapret.autotune.cancel.load(Ordering::Acquire);
         if auto_apply && !cancelled {

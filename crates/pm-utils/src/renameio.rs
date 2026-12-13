@@ -336,8 +336,14 @@ pub fn symlink(oldname: &Path, newname: &Path) -> io::Result<()> {
     let scratch = parent.join(format!(".renameio-{}", unique_suffix()));
     std::fs::create_dir(&scratch)?;
     let temporary_link = scratch.join("tmp.symlink");
-    std::os::windows::fs::symlink_file(oldname, &temporary_link)?;
-    std::fs::rename(&temporary_link, newname)?;
+    if let Err(error) = std::os::windows::fs::symlink_file(oldname, &temporary_link) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary_link, newname) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(error);
+    }
     std::fs::remove_dir(&scratch)
 }
 

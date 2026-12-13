@@ -258,6 +258,7 @@ fn run_service() -> anyhow::Result<()> {
             Ok(service) => Arc::new(service),
             Err(error) => {
                 tracing::error!(%error, "failed to start core service");
+                pm_log::shutdown();
                 let _ = status_handle.set_service_status(ServiceStatus {
                     service_type: ServiceType::OWN_PROCESS,
                     current_state: ServiceState::Stopped,
@@ -324,6 +325,7 @@ fn run_service() -> anyhow::Result<()> {
         };
 
         // Notify service manager that service has stopped.
+        pm_log::shutdown();
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: ServiceState::Stopped,

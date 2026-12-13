@@ -551,8 +551,11 @@ pub fn get_adapters() -> Result<Vec<WinAdapter>> {
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH,
     };
 
+    const ERROR_NO_DATA: u32 = 232;
+    const MAX_ADAPTERS_BUF_SIZE: usize = 4 * 1024 * 1024;
+
     let mut size: u32 = 16384;
-    let mut buf: Vec<u8> = vec![0u8; size as usize];
+    let mut buf: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
     let flags = GAA_FLAG_INCLUDE_GATEWAYS;
     let mut succeeded = false;
 
@@ -566,8 +569,16 @@ pub fn get_adapters() -> Result<Vec<WinAdapter>> {
                 &mut size,
             )
         };
+        if ret == ERROR_NO_DATA {
+            return Ok(Vec::new());
+        }
         if ret == ERROR_BUFFER_OVERFLOW {
-            buf.resize(size as usize, 0);
+            if (size as usize) > MAX_ADAPTERS_BUF_SIZE {
+                return Err(TableError::Unexpected {
+                    code: ERROR_BUFFER_OVERFLOW,
+                });
+            }
+            buf.resize((size as usize).div_ceil(8), 0);
             continue;
         }
         if ret != NO_ERROR {

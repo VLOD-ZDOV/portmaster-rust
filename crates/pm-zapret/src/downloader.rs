@@ -178,15 +178,16 @@ fn write_file_atomic(dest: &Path, data: &[u8], executable: bool) -> Result<()> {
                                 tracing::warn!(%err, path = %old.display(), "zapret: failed to remove backup file");
                             }
                         }
-                        if std::fs::rename(dest, &old).is_ok()
-                            && std::fs::rename(&tmp, dest).is_ok()
-                        {
-                            if let Err(err) = std::fs::remove_file(&old) {
-                                if err.kind() != std::io::ErrorKind::NotFound {
-                                    tracing::warn!(%err, path = %old.display(), "zapret: failed to remove old backup file");
+                        if std::fs::rename(dest, &old).is_ok() {
+                            if std::fs::rename(&tmp, dest).is_ok() {
+                                if let Err(err) = std::fs::remove_file(&old) {
+                                    if err.kind() != std::io::ErrorKind::NotFound {
+                                        tracing::warn!(%err, path = %old.display(), "zapret: failed to remove old backup file");
+                                    }
                                 }
+                                return Ok(());
                             }
-                            return Ok(());
+                            let _ = std::fs::rename(&old, dest);
                         }
                     }
                     std::thread::sleep(Duration::from_millis(200));
@@ -290,7 +291,8 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(payload))
         .map_err(|e| Error::Process(format!("parse {asset_name}: {e}")))?;
 
-    let bin_prefix = format!("/binaries/{arch_dir}/");
+    let bin_prefix_rel = format!("binaries/{arch_dir}/");
+    let bin_prefix = format!("/{bin_prefix_rel}");
     let mut main_binary_installed = false;
 
     for i in 0..archive.len() {
@@ -304,37 +306,51 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             continue;
         };
         let norm = raw_name.replace('\\', "/");
+        if norm.contains("..") {
+            continue;
+        }
 
-        if let Some(pos) = norm.find(&bin_prefix) {
-            let file_name = &norm[pos + bin_prefix.len()..];
+        let bin_file = norm
+            .strip_prefix(&bin_prefix_rel)
+            .or_else(|| norm.find(&bin_prefix).map(|pos| &norm[pos + bin_prefix.len()..]));
+        let lua_file = norm
+            .strip_prefix("lua/")
+            .or_else(|| norm.find("/lua/").map(|pos| &norm[pos + 5..]));
+        let fake_file = norm
+            .strip_prefix("files/fake/")
+            .or_else(|| norm.find("/files/fake/").map(|pos| &norm[pos + 12..]));
+
+        if let Some(file_name) = bin_file {
             if file_name.is_empty() || file_name.contains('/') {
                 continue;
             }
+            let low = file_name.to_ascii_lowercase();
             let keep = if cfg!(windows) {
-                matches!(
-                    file_name,
-                    "winws2.exe" | "WinDivert.dll" | "WinDivert64.sys" | "WinDivert32.sys" | "cygwin1.dll"
-                )
+                low == "winws2.exe" || low.ends_with(".dll") || low.ends_with(".sys")
             } else {
                 file_name == "nfqws2"
             };
             if keep {
                 let buf = read_zip_entry_limited(entry, 32 * 1024 * 1024, file_name)?;
                 write_file_atomic(&bin_dest.join(file_name), &buf, true)?;
-                if file_name == "nfqws2" || file_name == "winws2.exe" {
+                if file_name == "nfqws2" || low == "winws2.exe" {
                     main_binary_installed = true;
                 }
             }
-        } else if let Some(pos) = norm.find("/lua/") {
-            let file_name = &norm[pos + 5..];
-            if !file_name.is_empty() && !file_name.contains('/') && file_name.ends_with(".lua") {
+        } else if let Some(file_name) = lua_file {
+            if !file_name.is_empty()
+                && !file_name.contains('/')
+                && file_name.to_ascii_lowercase().ends_with(".lua")
+            {
                 let label = format!("lua/{file_name}");
                 let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
                 write_file_atomic(&lua_dest.join(file_name), &buf, false)?;
             }
-        } else if let Some(pos) = norm.find("/files/fake/") {
-            let file_name = &norm[pos + 12..];
-            if !file_name.is_empty() && !file_name.contains('/') && file_name.ends_with(".bin") {
+        } else if let Some(file_name) = fake_file {
+            if !file_name.is_empty()
+                && !file_name.contains('/')
+                && file_name.to_ascii_lowercase().ends_with(".bin")
+            {
                 let label = format!("fake/{file_name}");
                 let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
                 write_file_atomic(&fake_dest.join(file_name), &buf, false)?;
@@ -355,9 +371,10 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         "digest": digest,
         "installedAt": now_unix(),
     });
-    if let Err(err) = std::fs::write(
-        data_dir.join("zapret/.zapret2_meta.json"),
-        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+    if let Err(err) = write_file_atomic(
+        &data_dir.join("zapret/.zapret2_meta.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        false,
     ) {
         tracing::warn!(%err, "zapret: failed to write .zapret2_meta.json");
     }
@@ -397,18 +414,9 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             .map_err(|e| Error::Process(format!("create {}: {e}", d.display())))?;
     }
 
-    // Remove stale Flowseal executables and .bat profiles from previous releases
-    // while keeping user-editable lists in `lists/*-user.txt`.
-    for exe_name in ["winws.exe", "winws2.exe"] {
-        let old_exe = bin_dest.join(exe_name);
-        if old_exe.exists() {
-            if let Err(err) = std::fs::remove_file(&old_exe) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(%err, path = %old_exe.display(), "zapret: failed to remove stale executable");
-                }
-            }
-        }
-    }
+    // Remove stale Flowseal .bat profiles before extracting the new release.
+    // Executable cleanup happens after extraction succeeds so a corrupt archive
+    // never leaves an existing install without winws/winws2.
     if let Ok(existing) = std::fs::read_dir(&data_dest) {
         for entry in existing.flatten() {
             let fname = entry.file_name().to_string_lossy().into_owned();
@@ -426,7 +434,7 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(payload))
         .map_err(|e| Error::Process(format!("parse {asset_name}: {e}")))?;
 
-    let mut winws_installed = false;
+    let mut installed_winws_name: Option<String> = None;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
@@ -453,7 +461,7 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             if low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".sys") {
                 write_file_atomic(&bin_dest.join(file_name), &buf, true)?;
                 if low == "winws2.exe" || low == "winws.exe" {
-                    winws_installed = true;
+                    installed_winws_name = Some(low);
                 }
             } else if low.ends_with(".bin") {
                 write_file_atomic(&data_bin_dest.join(file_name), &buf, false)?;
@@ -468,9 +476,13 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             && (file_name.to_ascii_lowercase().ends_with(".txt")
                 || file_name.to_ascii_lowercase().ends_with(".lst"))
         {
+            let target_list = lists_dest.join(file_name);
+            if file_name.to_ascii_lowercase().ends_with("-user.txt") && target_list.exists() {
+                continue;
+            }
             let label = format!("lists/{file_name}");
             let buf = read_zip_entry_limited(entry, 8 * 1024 * 1024, &label)?;
-            write_file_atomic(&lists_dest.join(file_name), &buf, false)?;
+            write_file_atomic(&target_list, &buf, false)?;
         } else if file_name.to_ascii_lowercase().starts_with("general")
             && file_name.to_ascii_lowercase().ends_with(".bat")
         {
@@ -493,10 +505,18 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         }
     }
 
-    if !winws_installed {
+    let Some(installed_exe) = installed_winws_name else {
         return Err(Error::Process(format!(
             "winws2.exe missing inside {asset_name}"
         )));
+    };
+    for exe_name in ["winws.exe", "winws2.exe"] {
+        if exe_name != installed_exe {
+            let stale = bin_dest.join(exe_name);
+            if stale.exists() {
+                let _ = std::fs::remove_file(&stale);
+            }
+        }
     }
 
     let meta = json!({
@@ -506,9 +526,10 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         "digest": digest,
         "installedAt": now_unix(),
     });
-    if let Err(err) = std::fs::write(
-        data_dir.join("zapret/.flowseal_meta.json"),
-        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+    if let Err(err) = write_file_atomic(
+        &data_dir.join("zapret/.flowseal_meta.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        false,
     ) {
         tracing::warn!(%err, "zapret: failed to write .flowseal_meta.json");
     }
@@ -574,7 +595,11 @@ pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
                 obj["latestTag"] = json!(tag);
                 if installed {
                     if let Some((_, latest_digest)) = select_fn(&assets) {
-                        let avail = !installed_digest.eq_ignore_ascii_case(&latest_digest);
+                        let avail = if !latest_digest.is_empty() {
+                            !installed_digest.eq_ignore_ascii_case(&latest_digest)
+                        } else {
+                            !installed_tag.is_empty() && installed_tag != tag
+                        };
                         obj["updateAvailable"] = json!(avail);
                         obj["status"] = json!(if avail { "update-available" } else { "up-to-date" });
                     }

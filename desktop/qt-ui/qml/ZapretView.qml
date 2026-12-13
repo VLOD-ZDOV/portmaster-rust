@@ -51,18 +51,63 @@ Item {
         root.editTcpPorts = prof.tcpPorts || "80,443"
         root.editUdpPorts = prof.udpPorts || "443"
         var arr = prof.args || []
-        root.editArgs = arr.join(" ")
+        var formatted = []
+        for (var i = 0; i < arr.length; i++) {
+            var tok = String(arr[i])
+            if (/\s/.test(tok)) {
+                formatted.push('"' + tok.replace(/"/g, '\\"') + '"')
+            } else {
+                formatted.push(tok)
+            }
+        }
+        root.editArgs = formatted.join(" ")
         root.showEditorDrawer = true
+    }
+
+    function tokenizeArgs(input) {
+        var out = []
+        var cur = ""
+        var quote = ""
+        var inToken = false
+        for (var i = 0; i < input.length; i++) {
+            var ch = input.charAt(i)
+            if (quote !== "") {
+                if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+                    var nextCh = input.charAt(i + 1)
+                    if (nextCh === '"' || nextCh === "\\") {
+                        cur += nextCh
+                        i++
+                        continue
+                    }
+                }
+                if (ch === quote) {
+                    quote = ""
+                } else {
+                    cur += ch
+                }
+                inToken = true
+            } else if (ch === '"' || ch === "'") {
+                quote = ch
+                inToken = true
+            } else if (/\s/.test(ch)) {
+                if (inToken) {
+                    out.push(cur)
+                    cur = ""
+                    inToken = false
+                }
+            } else {
+                cur += ch
+                inToken = true
+            }
+        }
+        if (inToken) out.push(cur)
+        return out
     }
 
     function saveEditorProfile() {
         var nm = root.editName.trim()
         if (nm === "") return
-        var rawTokens = root.editArgs.trim().split(/\s+/)
-        var argsArr = []
-        for (var i = 0; i < rawTokens.length; i++) {
-            if (rawTokens[i] !== "") argsArr.push(rawTokens[i])
-        }
+        var argsArr = tokenizeArgs(root.editArgs.trim())
         var payload = {
             id: root.editId.trim(),
             name: nm,
@@ -834,6 +879,28 @@ Item {
                             : "Assign independent strategies, disable bypass, or pass custom arguments per application in Apps -> App Details."
                         color: "#80808a"
                         font.pixelSize: 11
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: (pm.zapretStatus.perAppIsolation || "") === "global-only"
+                        radius: 6
+                        color: "#1ff59e0b"
+                        border.color: "#44f59e0b"
+                        border.width: 1
+                        implicitHeight: winWarnLabel.implicitHeight + 14
+
+                        Label {
+                            id: winWarnLabel
+                            anchors.fill: parent
+                            anchors.margins: 7
+                            wrapMode: Text.WordWrap
+                            color: "#fbbf24"
+                            font.pixelSize: 11
+                            text: pm.isRu
+                                ? "На Windows сейчас работает одна глобальная стратегия winws2 для всей системы. Разделение по приложениям доступно только на Linux (nfqueue)."
+                                : "Windows currently runs a single global winws2 strategy across the system. Per-app isolation is only supported on Linux (nfqueue)."
+                        }
                     }
 
                     Item {

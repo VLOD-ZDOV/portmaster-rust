@@ -237,12 +237,18 @@ impl Environment for SystemEnvironment {
         #[cfg(windows)]
         {
             match pm_winplatform::iphelper::get_adapters() {
-                Ok(adapters) => {
+                Ok(mut adapters) => {
+                    adapters.retain(|a| a.oper_status_up && !a.is_loopback);
+                    // Prefer adapters with a default gateway and lower interface metric
+                    // so virtual/WSL/Hyper-V adapters do not shadow primary uplink DNS.
+                    adapters.sort_by_key(|a| {
+                        (
+                            a.gateways.is_empty(),
+                            a.ipv4_metric.min(a.ipv6_metric),
+                        )
+                    });
                     let mut list = Vec::new();
                     for adapter in adapters {
-                        if !adapter.oper_status_up || adapter.is_loopback {
-                            continue;
-                        }
                         for ip in adapter.dns_servers {
                             let canonical = ip.to_canonical();
                             if !canonical.is_loopback() && !canonical.is_unspecified() {

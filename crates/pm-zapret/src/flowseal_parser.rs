@@ -100,11 +100,25 @@ pub fn parse_flowseal_bat(
         logical_lines.push(current);
     }
 
-    // Locate the command line invoking winws2.exe or winws.exe.
-    let cmd_idx = logical_lines.iter().position(|line| {
-        let low = line.to_ascii_lowercase();
-        low.contains("winws2.exe") || low.contains("winws.exe")
-    })?;
+    // Locate the command line invoking winws2.exe or winws.exe (prefer the actual
+    // launch line with `--` flags rather than helper lines such as `taskkill`).
+    let cmd_idx = logical_lines
+        .iter()
+        .position(|line| {
+            let low = line.to_ascii_lowercase();
+            let trimmed = low.trim_start();
+            (low.contains("winws2.exe") || low.contains("winws.exe"))
+                && low.contains("--")
+                && !trimmed.starts_with("taskkill")
+                && !trimmed.starts_with("if ")
+                && !trimmed.starts_with("sc ")
+        })
+        .or_else(|| {
+            logical_lines.iter().position(|line| {
+                let low = line.to_ascii_lowercase();
+                low.contains("winws2.exe") || low.contains("winws.exe")
+            })
+        })?;
     let mut vars = collect_bat_vars(&logical_lines[..cmd_idx]);
     let cmd_line = logical_lines.swap_remove(cmd_idx);
 
@@ -262,6 +276,7 @@ fn collect_bat_vars(lines: &[String]) -> HashMap<String, String> {
 }
 
 fn expand_batch_vars(input: &str, vars: &HashMap<String, String>) -> String {
+    const PERCENT_SENTINEL: char = '\x01';
     let mut current = input.to_string();
     // Two passes handle simple nested references such as `%~dp0bin\` inside `set` values.
     for _ in 0..2 {
@@ -272,7 +287,8 @@ fn expand_batch_vars(input: &str, vars: &HashMap<String, String>) -> String {
         while i < bytes.len() {
             if bytes[i] == b'%' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                    out.push('%');
+                    // Defer unescaping `%%` until after all passes so `%%var%%` stays literal.
+                    out.push(PERCENT_SENTINEL);
                     i += 2;
                     changed = true;
                     continue;
@@ -298,7 +314,7 @@ fn expand_batch_vars(input: &str, vars: &HashMap<String, String>) -> String {
             break;
         }
     }
-    current
+    current.replace(PERCENT_SENTINEL, "%")
 }
 
 fn split_windows_cmdline(input: &str) -> Vec<String> {
@@ -410,5 +426,26 @@ start "zapret: alt" /min "%bin%winws2.exe" --wf-tcp=80,443,%gamefilter% --filter
             .args
             .iter()
             .any(|a| a.contains("list-general.txt") && a.contains("lists")));
+    }
+
+    #[test]
+    fn skips_taskkill_winws_line_and_preserves_double_percent() {
+        let bat = r#"@echo off
+taskkill /f /im winws2.exe >nul 2>&1
+set "BIN=%~dp0bin\"
+set "FOO=expanded"
+start "zapret" "%BIN%winws2.exe" --wf-tcp-out=443 --filter-tcp=443 --lua-init="print('%%FOO%%')" --dpi-desync=fake
+"#;
+        let profile = parse_flowseal_bat(
+            "general (ALT3).bat",
+            bat,
+            Path::new("/tmp/fs/bin"),
+            Path::new("/tmp/fs/lists"),
+            Path::new("/tmp/fs/lua"),
+            false,
+        )
+        .expect("should parse real launch line");
+        assert!(profile.args.contains(&"--filter-tcp=443".to_string()));
+        assert!(profile.args.contains(&"--lua-init=print('%FOO%')".to_string()));
     }
 }

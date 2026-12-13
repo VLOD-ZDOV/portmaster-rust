@@ -206,9 +206,12 @@ fn dns_client_script(interface_index: &str) -> Option<String> {
 /// Queries and parses the current default interface.
 #[cfg(windows)]
 fn default_interface() -> Result<DefaultNetInterface, String> {
-    const INTERFACE_SCRIPT: &str = "Get-NetRoute -DestinationPrefix '0.0.0.0/0' \
-         | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } \
-         | Select-Object -First 1 | Get-NetIPConfiguration | Format-List";
+    const INTERFACE_SCRIPT: &str = "\
+        $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue \
+        | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; \
+        if (-not $r) { $r = Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue \
+        | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1 }; \
+        if ($r) { $r | Get-NetIPConfiguration | Format-List }";
 
     let output = run_powershell(INTERFACE_SCRIPT)?;
     let mut default_if = parse_interface_list(&output);

@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::packet::{IpProtocol, IpVersion, PacketInfo};
 use crate::proc::{ProcFs, Stack};
 use crate::scope::is_local_multicast;
-use crate::socket::{Address, BindInfo, ConnectionInfo, SocketInfo, UNDEFINED_PROCESS_ID};
+use crate::socket::{Address, BindInfo, ConnectionInfo, SocketInfo};
+#[cfg(not(windows))]
+use crate::socket::UNDEFINED_PROCESS_ID;
 
 /// Duration after which an unseen UDP connection counts as ended.
 pub const UDP_CONNECTION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -31,7 +33,9 @@ pub const UDP_STATES_CLEAN_INTERVAL: Duration = Duration::from_secs(30);
 const MIN_DURATION_BETWEEN_TABLE_UPDATES: Duration = Duration::from_millis(10);
 const LOOKUP_TRIES: usize = 5;
 const FAST_LOOKUP_TRIES: usize = 2;
+#[cfg(not(windows))]
 const CHECK_PID_TRIES: usize = 5;
+#[cfg(not(windows))]
 const CHECK_PID_BASE_WAIT: Duration = Duration::from_millis(5);
 const ERROR_LOG_RATE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -674,18 +678,25 @@ impl NetState {
     }
 
     fn check_pid(&self, socket: &dyn SocketInfo) -> i32 {
-        let mut pid = socket.pid();
-        for attempt in 1..=CHECK_PID_TRIES {
-            pid = self.procfs.pid_for(socket);
-            if pid != UNDEFINED_PROCESS_ID {
-                break;
-            }
-            if attempt < CHECK_PID_TRIES {
-                // The kernel may not have created the fd yet; back off.
-                std::thread::sleep(CHECK_PID_BASE_WAIT * attempt as u32);
-            }
+        #[cfg(windows)]
+        {
+            socket.pid()
         }
-        pid
+        #[cfg(not(windows))]
+        {
+            let mut pid = socket.pid();
+            for attempt in 1..=CHECK_PID_TRIES {
+                pid = self.procfs.pid_for(socket);
+                if pid != UNDEFINED_PROCESS_ID {
+                    break;
+                }
+                if attempt < CHECK_PID_TRIES {
+                    // The kernel may not have created the fd yet; back off.
+                    std::thread::sleep(CHECK_PID_BASE_WAIT * attempt as u32);
+                }
+            }
+            pid
+        }
     }
 }
 

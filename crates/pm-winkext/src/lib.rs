@@ -244,6 +244,17 @@ impl Kext {
         }
     }
 
+    /// Cancels any pending overlapped I/O on the kext device handle so blocked
+    /// verdict reader threads can exit immediately during shutdown.
+    pub fn cancel_io(&self) {
+        #[cfg(windows)]
+        {
+            if let Some(file) = self.file.as_ref() {
+                file.cancel_io();
+            }
+        }
+    }
+
     /// Clears the driver's connection verdict cache.
     pub fn clear_cache(&self) -> Result<()> {
         #[cfg(windows)]

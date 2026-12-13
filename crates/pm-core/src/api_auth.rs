@@ -38,9 +38,9 @@ const CHECK_LEVELS: usize = 2;
 #[cfg(windows)]
 fn is_path_within_root(path: &Path, root: &Path) -> bool {
     let norm = |p: &Path| -> String {
-        let s = p.to_string_lossy();
+        let s = p.to_string_lossy().replace('/', r"\");
         let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+        trimmed.trim_end_matches('\\').to_ascii_lowercase()
     };
     let p = norm(path);
     let r = norm(root);
@@ -55,7 +55,7 @@ fn is_path_within_root(path: &Path, root: &Path) -> bool {
 #[cfg(windows)]
 fn paths_equal_platform(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| -> String {
-        let s = p.to_string_lossy();
+        let s = p.to_string_lossy().replace('/', r"\");
         s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
     };
     norm(a) == norm(b)
@@ -414,15 +414,17 @@ impl ProcessLookup for SystemLookup {
         #[cfg(windows)]
         {
             use pm_winplatform::iphelper::{get_table, IPV4, IPV6, TCP};
-            let version = match client.ip() {
+            let client_ip = client.ip().to_canonical();
+            let server_ip = server.ip().to_canonical();
+            let version = match client_ip {
                 IpAddr::V4(_) => IPV4,
                 IpAddr::V6(_) => IPV6,
             };
             if let Ok(table) = get_table(version, TCP) {
                 for conn in &table.connections {
-                    if conn.local.ip == client.ip()
+                    if conn.local.ip.to_canonical() == client_ip
                         && conn.local.port == client.port()
-                        && conn.remote.ip == server.ip()
+                        && conn.remote.ip.to_canonical() == server_ip
                         && conn.remote.port == server.port()
                     {
                         return conn.pid;

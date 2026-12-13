@@ -231,7 +231,15 @@ mod windows_impl {
 
         if pending {
             let wait_res = unsafe { sys::WaitForSingleObject(ev.overlapped.h_event, timeout_ms) };
-            if wait_res == sys::WAIT_TIMEOUT {
+            if wait_res != sys::WAIT_OBJECT_0 {
+                let wait_err = if wait_res == sys::WAIT_TIMEOUT {
+                    Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "windows kext ioctl timed out",
+                    ))
+                } else {
+                    sys::last_error()
+                };
                 unsafe {
                     sys::CancelIoEx(handle, &mut ev.overlapped);
                 }
@@ -239,13 +247,7 @@ mod windows_impl {
                 unsafe {
                     sys::GetOverlappedResult(handle, &mut ev.overlapped, &mut cancelled_bytes, 1);
                 }
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "windows kext ioctl timed out",
-                )));
-            }
-            if wait_res != sys::WAIT_OBJECT_0 {
-                return Err(sys::last_error());
+                return Err(wait_err);
             }
         }
 

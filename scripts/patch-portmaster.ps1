@@ -597,11 +597,11 @@ function Invoke-PortmasterPatch {
         Write-Host "[*] Locking directory ACLs on $DataDir..." -ForegroundColor Gray
         $logsDir = Join-Path $DataDir "logs"
         New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
-        foreach ($privSub in @("databases", "logs", "xray")) {
+        foreach ($privSub in @("databases", "logs", "xray", "zapret")) {
             New-Item -ItemType Directory -Path (Join-Path $DataDir $privSub) -Force | Out-Null
         }
         & icacls.exe $DataDir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
-        foreach ($privSub in @("databases", "logs", "xray")) {
+        foreach ($privSub in @("databases", "logs", "xray", "zapret")) {
             $privPath = Join-Path $DataDir $privSub
             & icacls.exe $privPath /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" | Out-Null
         }

@@ -316,10 +316,18 @@ impl Zapret {
             for p in &mut out {
                 p.game_filter = true;
                 if !p.tcp_ports.contains("1024-65535") {
-                    p.tcp_ports = format!("{},1024-65535", p.tcp_ports);
+                    if p.tcp_ports.trim().is_empty() {
+                        p.tcp_ports = "1024-65535".to_string();
+                    } else {
+                        p.tcp_ports = format!("{},1024-65535", p.tcp_ports);
+                    }
                 }
                 if !p.udp_ports.contains("1024-65535") {
-                    p.udp_ports = format!("{},1024-65535", p.udp_ports);
+                    if p.udp_ports.trim().is_empty() {
+                        p.udp_ports = "1024-65535".to_string();
+                    } else {
+                        p.udp_ports = format!("{},1024-65535", p.udp_ports);
+                    }
                 }
             }
         }
@@ -624,6 +632,9 @@ impl Zapret {
                 }
             } else {
                 self.global_slot_active.store(false, Ordering::Release);
+                if let Ok(mut guard) = self.app_slots.write() {
+                    guard.clear();
+                }
                 self.manager.stop();
                 *applied = None;
             }
@@ -689,6 +700,11 @@ impl Zapret {
             .into_iter()
             .find(|p| p.id == id && flavor_opt.is_none_or(|f| f == p.flavor))
             .ok_or_else(|| Error::ProfileNotFound(id.to_string()))?;
+        if found.flavor == ZapretFlavor::Flowseal && !cfg!(windows) {
+            return Err(Error::InvalidRequest(
+                "Flowseal zapret only supports Windows".into(),
+            ));
+        }
 
         let mut routing_changed = false;
         {
@@ -749,7 +765,13 @@ impl Zapret {
     pub fn download_and_install(&self, flavor: ZapretFlavor) -> Result<String> {
         let was_running = self.manager.is_running() && self.flavor() == flavor;
         if was_running {
-            self.manager.stop();
+            {
+                let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
+                self.global_slot_active.store(false, Ordering::Release);
+                self.manager.stop();
+                *applied = None;
+            }
+            self.notify_routing_changed();
         }
         let download_res = match flavor {
             ZapretFlavor::Zapret2 => download_zapret2(&self.bin_dir, &self.data_dir),
@@ -759,7 +781,7 @@ impl Zapret {
             Ok(tag) => tag,
             Err(err) => {
                 if was_running {
-                    if let Err(error) = self.start() {
+                    if let Err(error) = self.restart() {
                         tracing::warn!(%error, "zapret: failed to restore running state after download failure");
                     }
                 }
@@ -770,7 +792,7 @@ impl Zapret {
             *cache = None;
         }
         if was_running {
-            if let Err(error) = self.start() {
+            if let Err(error) = self.restart() {
                 tracing::warn!(%error, "zapret: failed to restart after binary install");
             }
         }
@@ -807,10 +829,21 @@ impl Zapret {
         if now_unix().saturating_sub(last) < 6 * 3600 {
             return;
         }
-        let _ = std::fs::create_dir_all(self.data_dir.join("zapret"));
-        let _ = std::fs::write(&stamp_path, now_unix().to_string().as_bytes());
 
         let updates = self.check_updates(true);
+        let z2_ok = updates
+            .pointer("/zapret2/status")
+            .and_then(Value::as_str)
+            != Some("error");
+        let fs_ok = !cfg!(windows)
+            || updates
+                .pointer("/flowseal/status")
+                .and_then(Value::as_str)
+                != Some("error");
+        if z2_ok || fs_ok {
+            let _ = std::fs::create_dir_all(self.data_dir.join("zapret"));
+            let _ = std::fs::write(&stamp_path, now_unix().to_string().as_bytes());
+        }
         if updates
             .pointer("/zapret2/updateAvailable")
             .and_then(Value::as_bool)
@@ -1135,6 +1168,68 @@ mod tests {
 
         z.stop();
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn select_profile_rejects_flowseal_off_windows() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-flowseal-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        let fs_dir = data_dir.join("zapret").join("flowseal");
+        std::fs::create_dir_all(&fs_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            fs_dir.join("general.bat"),
+            "@echo off\r\nstart \"zapret\" winws2.exe --wf-tcp-out=80,443 --filter-tcp=443 --lua-desync=fake\r\n",
+        )
+        .unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        let res = z.select_profile("flowseal-general", Some(ZapretFlavor::Flowseal), false);
+        if cfg!(windows) {
+            assert!(res.is_ok());
+        } else {
+            assert!(matches!(res, Err(Error::InvalidRequest(_))));
+        }
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn download_and_install_failure_does_not_enable_zapret() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-dl-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        assert!(!z.is_enabled());
+        // Flowseal on non-Windows fails deterministically without network access.
+        if !cfg!(windows) {
+            assert!(z.download_and_install(ZapretFlavor::Flowseal).is_err());
+            assert!(!z.is_enabled());
+        }
 
         let _ = std::fs::remove_dir_all(&temp);
     }

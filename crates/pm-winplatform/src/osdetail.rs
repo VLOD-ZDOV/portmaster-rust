@@ -109,7 +109,7 @@ pub fn parse_svchost_tasklist(output: &str) -> HashMap<i32, Vec<String>> {
         }
 
         let mut rest: &[&str] = &fields;
-        if fields[0] == "svchost.exe" {
+        if fields[0].eq_ignore_ascii_case("svchost.exe") {
             if pid != 0 {
                 collection.insert(pid, std::mem::take(&mut services));
             }
@@ -256,6 +256,12 @@ mod ffi {
         pub(crate) fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
         pub(crate) fn GetVersionExW(info: *mut OsVersionInfoW) -> i32;
     }
+
+    #[allow(unsafe_code)]
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        pub(crate) fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
 }
 
 #[cfg(windows)]
@@ -266,9 +272,13 @@ const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 #[allow(unsafe_code)]
 pub fn windows_nt_version() -> Result<String> {
     let mut info = ffi::OsVersionInfoW::new();
-    let ok = unsafe { ffi::GetVersionExW(&mut info) };
-    if ok == 0 {
-        return Err(OsError::Command("failed to obtain Windows version".into()));
+    // RtlGetVersion reports the true Windows 10/11 build without an application manifest.
+    let nt_status = unsafe { ffi::RtlGetVersion(&mut info) };
+    if nt_status != 0 {
+        let ok = unsafe { ffi::GetVersionExW(&mut info) };
+        if ok == 0 {
+            return Err(OsError::Command("failed to obtain Windows version".into()));
+        }
     }
     Ok(format!(
         "{}.{}.{}",
@@ -511,10 +521,14 @@ pub fn stop_service(name: &str) -> Result<()> {
     use std::{thread, time::Duration};
 
     let mut pending_count = 0;
-    loop {
+    let mut stop_sent_ticks: u32 = 0;
+    for _ in 0..100 {
         match get_service_status(name)? {
             ServiceStatus::RunningStoppable => {
-                run_cmd(&["sc".into(), "stop".into(), name.into()])?;
+                if stop_sent_ticks == 0 || stop_sent_ticks % 10 == 0 {
+                    run_cmd(&["sc".into(), "stop".into(), name.into()])?;
+                }
+                stop_sent_ticks += 1;
             }
             ServiceStatus::RunningNotStoppable => return Err(OsError::ServiceNotStoppable),
             ServiceStatus::StartPending | ServiceStatus::StopPending => {
@@ -528,6 +542,7 @@ pub fn stop_service(name: &str) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(100));
     }
+    Err(OsError::Command("timed out waiting for service to stop".into()))
 }
 
 #[cfg(not(windows))]
@@ -541,7 +556,8 @@ pub fn start_service(name: &str) -> Result<()> {
     use std::{thread, time::Duration};
 
     let mut pending_count = 0;
-    loop {
+    let mut start_sent_ticks: u32 = 0;
+    for _ in 0..100 {
         match get_service_status(name)? {
             ServiceStatus::RunningStoppable | ServiceStatus::RunningNotStoppable => return Ok(()),
             ServiceStatus::StartPending | ServiceStatus::StopPending => {
@@ -551,12 +567,16 @@ pub fn start_service(name: &str) -> Result<()> {
                 }
             }
             ServiceStatus::Stopped => {
-                run_cmd(&["sc".into(), "start".into(), name.into()])?;
+                if start_sent_ticks == 0 || start_sent_ticks % 10 == 0 {
+                    run_cmd(&["sc".into(), "start".into(), name.into()])?;
+                }
+                start_sent_ticks += 1;
             }
             ServiceStatus::Unknown => return Err(OsError::UnknownServiceStatus),
         }
         thread::sleep(Duration::from_millis(100));
     }
+    Err(OsError::Command("timed out waiting for service to start".into()))
 }
 
 #[cfg(not(windows))]
@@ -564,26 +584,16 @@ pub fn start_service(_name: &str) -> Result<()> {
     Err(OsError::NotSupported)
 }
 
-/// Returns all `svchost.exe` service names, cached like Go `GetAllServiceNames`.
+/// Returns all `svchost.exe` service names freshly queried via `tasklist`, like Go `GetAllServiceNames`.
 #[cfg(windows)]
 pub fn get_all_service_names() -> Result<HashMap<i32, Vec<String>>> {
-    use std::sync::Mutex;
-
-    static SERVICE_NAMES: Mutex<Option<HashMap<i32, Vec<String>>>> = Mutex::new(None);
-    let mut cache = SERVICE_NAMES.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(names) = cache.as_ref() {
-        return Ok(names.clone());
-    }
-
     let output = run_cmd(&[
         "tasklist".into(),
         "/svc".into(),
         "/fi".into(),
         "imagename eq svchost.exe".into(),
     ])?;
-    let names = parse_svchost_tasklist(&String::from_utf8_lossy(&output));
-    *cache = Some(names.clone());
-    Ok(names)
+    Ok(parse_svchost_tasklist(&String::from_utf8_lossy(&output)))
 }
 
 #[cfg(not(windows))]
@@ -591,12 +601,22 @@ pub fn get_all_service_names() -> Result<HashMap<i32, Vec<String>>> {
     Err(OsError::NotSupported)
 }
 
-/// Returns the services hosted by the `svchost.exe` with the given PID.
+/// Returns the services hosted by the `svchost.exe` with the given PID,
+/// caching lookups and refreshing on cache miss like Go `GetServiceNames`.
 #[cfg(windows)]
 pub fn get_service_names(pid: i32) -> Result<Vec<String>> {
-    get_all_service_names()?
-        .remove(&pid)
-        .ok_or(OsError::ServiceNotFound)
+    use std::sync::Mutex;
+
+    static SERVICE_NAMES: Mutex<Option<HashMap<i32, Vec<String>>>> = Mutex::new(None);
+    let mut cache = SERVICE_NAMES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(names) = cache.as_ref().and_then(|map| map.get(&pid)) {
+        return Ok(names.clone());
+    }
+
+    let fresh = get_all_service_names()?;
+    let found = fresh.get(&pid).cloned();
+    *cache = Some(fresh);
+    found.ok_or(OsError::ServiceNotFound)
 }
 
 #[cfg(not(windows))]
@@ -632,6 +652,14 @@ svchost.exe                   1104   CDPUserSvc_1bf5729, WpnUserSvc_1bf5729
                 "WpnUserSvc_1bf5729".to_string(),
             ])
         );
+
+        let upper = "\
+Image Name                     PID Services
+============================= ===== ==========================================
+SVCHOST.EXE                    1234   Dnscache
+";
+        let upper_map = parse_svchost_tasklist(upper);
+        assert_eq!(upper_map.get(&1234), Some(&vec!["Dnscache".to_string()]));
     }
 
     #[test]

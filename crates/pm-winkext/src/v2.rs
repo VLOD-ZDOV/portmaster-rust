@@ -21,6 +21,8 @@ mod windows_impl {
     use crate::{Error, Result};
 
     const ERROR_IO_PENDING: i32 = 997;
+    const READ_TIMEOUT_MS: u32 = 2_000;
+    const WRITE_TIMEOUT_MS: u32 = 30_000;
     /// Default read buffer size used by Go's `service.OpenFile(1024)`.
     pub(crate) const DEFAULT_READ_BUFFER: usize = 1024;
 
@@ -72,17 +74,48 @@ mod windows_impl {
             sys::check(unsafe { sys::CloseHandle(handle) })
         }
 
+        /// Cancels any pending overlapped I/O on the device handle so blocked
+        /// reader/writer threads wake up cleanly during shutdown.
+        pub fn cancel_io(&self) {
+            if !sys::is_invalid(self.handle) {
+                unsafe {
+                    sys::CancelIoEx(self.handle, std::ptr::null_mut());
+                }
+            }
+        }
+
         /// Reads exactly `out.len()` bytes, refilling from the driver as
         /// needed. Returns `Ok(false)` at a clean end of stream.
         fn read_exact(&self, out: &mut [u8]) -> Result<bool> {
             let mut state = self.reader.lock().unwrap_or_else(|e| e.into_inner());
             let mut filled = 0;
+            let mut mid_frame_timeouts = 0u32;
             while filled < out.len() {
-                if state.pending.is_empty() && !self.refill(&mut state)? {
-                    if filled == 0 {
-                        return Ok(false);
+                if state.pending.is_empty() {
+                    match self.refill(&mut state) {
+                        Ok(true) => {
+                            mid_frame_timeouts = 0;
+                        }
+                        Ok(false) => {
+                            if filled == 0 {
+                                return Ok(false);
+                            }
+                            return Err(Error::UnexpectedRead("truncated info frame".into()));
+                        }
+                        Err(Error::Io(ref e))
+                            if e.kind() == std::io::ErrorKind::TimedOut && filled > 0 =>
+                        {
+                            mid_frame_timeouts += 1;
+                            if mid_frame_timeouts >= 5 {
+                                return Err(Error::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "windows kext read timed out mid-frame",
+                                )));
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    return Err(Error::UnexpectedRead("truncated info frame".into()));
                 }
                 let available = state.pending.len().min(out.len() - filled);
                 out[filled..filled + available].copy_from_slice(&state.pending[..available]);
@@ -95,37 +128,83 @@ mod windows_impl {
         /// Reads the next chunk from the driver into `pending`.
         fn refill(&self, state: &mut ReadBuffer) -> Result<bool> {
             let mut ev = OverlappedEvent::new()?;
-            let mut count = 0_u32;
             let buffer_len = state.buffer.len() as u32;
             // SAFETY: the buffer is owned by self and stays alive for the
-            // (possibly overlapped) read; `count` and `ev.overlapped` outlive the call/wait.
+            // (possibly overlapped) read; `ev.overlapped` outlives the call/wait.
             let result = unsafe {
                 sys::ReadFile(
                     self.handle,
                     state.buffer.as_mut_ptr().cast::<c_void>(),
                     buffer_len,
-                    &mut count,
+                    std::ptr::null_mut(),
                     &mut ev.overlapped,
                 )
             };
+            let mut pending = false;
             if result == 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() != Some(ERROR_IO_PENDING) {
                     return Err(error.into());
                 }
-                let mut transferred = 0_u32;
-                // SAFETY: `ev.overlapped` describes the read issued above.
-                sys::check(unsafe {
-                    sys::GetOverlappedResult(self.handle, &mut ev.overlapped, &mut transferred, 1)
-                })?;
-                count = transferred;
+                pending = true;
             }
-            if count == 0 {
+
+            if pending {
+                let wait_res =
+                    unsafe { sys::WaitForSingleObject(ev.overlapped.h_event, READ_TIMEOUT_MS) };
+                if wait_res == sys::WAIT_TIMEOUT {
+                    unsafe {
+                        sys::CancelIoEx(self.handle, &mut ev.overlapped);
+                    }
+                    let mut transferred = 0_u32;
+                    let res = unsafe {
+                        sys::GetOverlappedResult(
+                            self.handle,
+                            &mut ev.overlapped,
+                            &mut transferred,
+                            1,
+                        )
+                    };
+                    if res != 0 && transferred > 0 {
+                        state
+                            .pending
+                            .extend_from_slice(&state.buffer[..transferred as usize]);
+                        return Ok(true);
+                    }
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "windows kext read timed out",
+                    )));
+                }
+                if wait_res != sys::WAIT_OBJECT_0 {
+                    let err = sys::last_error();
+                    unsafe {
+                        sys::CancelIoEx(self.handle, &mut ev.overlapped);
+                    }
+                    let mut cancelled_bytes = 0_u32;
+                    unsafe {
+                        sys::GetOverlappedResult(
+                            self.handle,
+                            &mut ev.overlapped,
+                            &mut cancelled_bytes,
+                            1,
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+
+            let mut transferred = 0_u32;
+            // SAFETY: `ev.overlapped` describes the read issued above.
+            sys::check(unsafe {
+                sys::GetOverlappedResult(self.handle, &mut ev.overlapped, &mut transferred, 1)
+            })?;
+            if transferred == 0 {
                 return Ok(false);
             }
             state
                 .pending
-                .extend_from_slice(&state.buffer[..count as usize]);
+                .extend_from_slice(&state.buffer[..transferred as usize]);
             Ok(true)
         }
 
@@ -133,33 +212,75 @@ mod windows_impl {
         fn write_all(&self, bytes: &[u8]) -> Result<()> {
             let _guard = self.writer.lock().map_err(|_| Error::KextNotReady)?;
             let mut ev = OverlappedEvent::new()?;
-            let mut written = 0_u32;
-            // SAFETY: `bytes` is a live slice, `written` and `ev.overlapped` outlive the call/wait.
+            // SAFETY: `bytes` is a live slice and `ev.overlapped` outlives the call/wait.
             let result = unsafe {
                 sys::WriteFile(
                     self.handle,
                     bytes.as_ptr().cast::<c_void>(),
                     bytes.len() as u32,
-                    &mut written,
+                    std::ptr::null_mut(),
                     &mut ev.overlapped,
                 )
             };
+            let mut pending = false;
             if result == 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() != Some(ERROR_IO_PENDING) {
                     return Err(error.into());
                 }
-                let mut transferred = 0_u32;
-                // SAFETY: `ev.overlapped` describes the write issued above.
-                sys::check(unsafe {
-                    sys::GetOverlappedResult(self.handle, &mut ev.overlapped, &mut transferred, 1)
-                })?;
-                written = transferred;
+                pending = true;
             }
+
+            if pending {
+                let wait_res =
+                    unsafe { sys::WaitForSingleObject(ev.overlapped.h_event, WRITE_TIMEOUT_MS) };
+                if wait_res != sys::WAIT_OBJECT_0 {
+                    let wait_err = if wait_res == sys::WAIT_TIMEOUT {
+                        Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "windows kext write timed out",
+                        ))
+                    } else {
+                        sys::last_error()
+                    };
+                    unsafe {
+                        sys::CancelIoEx(self.handle, &mut ev.overlapped);
+                    }
+                    let mut cancelled_bytes = 0_u32;
+                    unsafe {
+                        sys::GetOverlappedResult(
+                            self.handle,
+                            &mut ev.overlapped,
+                            &mut cancelled_bytes,
+                            1,
+                        );
+                    }
+                    return Err(wait_err);
+                }
+            }
+
+            let mut written = 0_u32;
+            // SAFETY: `ev.overlapped` describes the write issued above.
+            sys::check(unsafe {
+                sys::GetOverlappedResult(self.handle, &mut ev.overlapped, &mut written, 1)
+            })?;
             if written as usize != bytes.len() {
                 return Err(Error::UnexpectedRead("short kext write".into()));
             }
             Ok(())
+        }
+    }
+
+    impl Drop for KextFile {
+        fn drop(&mut self) {
+            if !sys::is_invalid(self.handle) {
+                let handle = self.handle;
+                self.handle = sys::INVALID_HANDLE_VALUE;
+                // SAFETY: `handle` is still owned by this KextFile and not yet closed.
+                unsafe {
+                    sys::CloseHandle(handle);
+                }
+            }
         }
     }
 

@@ -137,11 +137,16 @@ impl Service {
             if let Err(error) = pm_database::ensure_directory(&xray_dir) {
                 tracing::warn!(%error, path = %xray_dir.display(), "xray: failed to create xray data directory");
             }
+            let zapret_dir = data_dir.join("zapret");
+            if let Err(error) = pm_database::ensure_directory(&zapret_dir) {
+                tracing::warn!(%error, path = %zapret_dir.display(), "zapret: failed to create zapret data directory");
+            }
             for (dir, admin_only) in [
                 (&data_dir, false),
                 (&databases_dir, true),
                 (&options.log_dir, true),
                 (&xray_dir, true),
+                (&zapret_dir, true),
             ] {
                 if let Err(error) = pm_winplatform::acl::lock_directory(dir, admin_only) {
                     tracing::warn!(%error, path = %dir.display(), "acl: failed to lock Windows directory permissions");
@@ -1523,9 +1528,6 @@ impl Service {
                 );
                 loop {
                     interval.tick().await;
-                    if !updater.config().auto_check {
-                        continue;
-                    }
                     let updater = Arc::clone(&updater);
                     let module = Arc::clone(&module);
                     let lists = Arc::clone(&lists);
@@ -1534,13 +1536,18 @@ impl Service {
                     let profs = Arc::clone(&profs);
                     let xray_geo = Arc::clone(&xray_geo);
                     let zapret_upd = Arc::clone(&zapret_upd);
+                    let intel_auto = updater.config().auto_check;
                     let result = tokio::task::spawn_blocking(move || {
-                        let res = module.handle_resources_updated(|| {
-                            updater
-                                .update_check()
-                                .map_err(|error| error.to_string())?;
-                            apply_intel_update(&updater, &lists, &geoip, Some(&pcfg), Some(&profs))
-                        });
+                        let res = if intel_auto {
+                            module.handle_resources_updated(|| {
+                                updater
+                                    .update_check()
+                                    .map_err(|error| error.to_string())?;
+                                apply_intel_update(&updater, &lists, &geoip, Some(&pcfg), Some(&profs))
+                            })
+                        } else {
+                            Ok(())
+                        };
                         xray_geo.maybe_update_geodata_if_due();
                         xray_geo.maybe_auto_update();
                         zapret_upd.maybe_auto_update();

@@ -1677,6 +1677,7 @@ impl Firewall {
     /// Flushes Zapret and `AcceptAlways` conntrack entries (and Windows kext
     /// verdict cache) so updated Zapret slot routing takes effect on active flows.
     pub fn reset_zapret_flows(&self) {
+        #[cfg(target_os = "linux")]
         if let Err(error) = self.conntrack.delete_zapret_marked(self.env.ipv6_enabled()) {
             tracing::warn!(%error, "filter: failed to delete zapret conntrack entries");
         }
@@ -1687,15 +1688,20 @@ impl Firewall {
     /// optionally unmarked) OS conntrack / kext entries so routing changes apply live.
     pub fn reset_routing_flows(&self, include_unmarked: bool) {
         self.handler.reset_all_connection_verdicts();
-        let ipv6 = self.env.ipv6_enabled();
-        if let Err(error) = self.conntrack.delete_all_marked(ipv6) {
-            tracing::warn!(%error, "filter: failed to delete marked conntrack entries");
-        }
-        if include_unmarked {
-            if let Err(error) = self.conntrack.delete_unmarked(ipv6) {
-                tracing::warn!(%error, "filter: failed to delete unmarked conntrack entries");
+        #[cfg(target_os = "linux")]
+        {
+            let ipv6 = self.env.ipv6_enabled();
+            if let Err(error) = self.conntrack.delete_all_marked(ipv6) {
+                tracing::warn!(%error, "filter: failed to delete marked conntrack entries");
+            }
+            if include_unmarked {
+                if let Err(error) = self.conntrack.delete_unmarked(ipv6) {
+                    tracing::warn!(%error, "filter: failed to delete unmarked conntrack entries");
+                }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = include_unmarked;
         self.clear_winkext_cache();
     }
 
@@ -2140,11 +2146,44 @@ impl Firewall {
                         () = cancel_bw.cancelled() => break,
                         _ = interval.tick() => {
                             let _ = kext_bw.send_bandwidth_stats_request();
+                            let _ = kext_bw.send_log_request();
                         }
                     }
                 }
             })
         });
+
+        let clean_ended_worker = matches!(kext.backend(), Some(pm_winkext::Backend::V2)).then(|| {
+            let kext_clean = Arc::clone(&kext);
+            let cancel_clean = cancel.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    tokio::select! {
+                        () = cancel_clean.cancelled() => break,
+                        _ = interval.tick() => {
+                            let _ = kext_clean.send_clean_ended_connections();
+                        }
+                    }
+                }
+            })
+        });
+
+        let metrics_writer = {
+            let metrics = Arc::clone(&self.metrics);
+            let cancel_metrics = cancel.clone();
+            if self.metrics_enabled {
+                match metrics.enable() {
+                    Ok(()) => Some(tokio::spawn(async move { metrics.run(cancel_metrics).await })),
+                    Err(error) => {
+                        tracing::warn!(%error, "filter: failed to enable packet metrics");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
 
         let udp_cleaner = {
             let netstate = Arc::clone(&self.netstate);
@@ -2174,6 +2213,12 @@ impl Firewall {
         if let Some(bw_task) = bw_poller {
             tasks.push(bw_task);
         }
+        if let Some(clean_task) = clean_ended_worker {
+            tasks.push(clean_task);
+        }
+        if let Some(task) = metrics_writer {
+            tasks.push(task);
+        }
         tasks.push(udp_cleaner);
 
         Ok(())
@@ -2187,6 +2232,7 @@ impl Firewall {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .cancel();
+        self.metrics.disable();
         let tasks: Vec<_> = std::mem::take(
             &mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()),
         );
@@ -2204,6 +2250,7 @@ impl Firewall {
 
         if let Some(kext) = kext {
             let _ = kext.shutdown();
+            kext.cancel_io();
             let mut unwrapped = Arc::try_unwrap(kext);
             if unwrapped.is_err() {
                 for _ in 0..50 {
@@ -2251,6 +2298,7 @@ impl Firewall {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .cancel();
+        self.metrics.disable();
         let tasks: Vec<_> = std::mem::take(
             &mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()),
         );
@@ -2268,6 +2316,7 @@ impl Firewall {
 
         if let Some(kext) = kext {
             let _ = kext.shutdown();
+            kext.cancel_io();
             let mut unwrapped = Arc::try_unwrap(kext);
             if unwrapped.is_err() {
                 for _ in 0..50 {
@@ -2529,13 +2578,48 @@ fn ensure_jump_rules_at_top(ipv6: bool) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn win_packet_payload_layout(
+    protocol: u8,
+    payload_layer: u8,
+    raw: &[u8],
+) -> (Option<usize>, pm_firewall::packet::IcmpType) {
+    if raw.is_empty() {
+        return (None, pm_firewall::packet::IcmpType::NoLayer);
+    }
+    match payload_layer {
+        3 => {
+            let offset = pm_interception::packet::parse_layer3(raw)
+                .ok()
+                .and_then(|p| p.payload_offset);
+            let icmp = pm_interception::packet::icmp_type(raw).map_or(
+                pm_firewall::packet::IcmpType::NoLayer,
+                pm_firewall::packet::IcmpType::Type,
+            );
+            (offset, icmp)
+        }
+        4 => {
+            let offset = pm_interception::packet::parse_layer4_payload_offset(protocol, raw);
+            let icmp = pm_interception::packet::icmp_type_layer4(protocol, raw).map_or(
+                pm_firewall::packet::IcmpType::NoLayer,
+                pm_firewall::packet::IcmpType::Type,
+            );
+            (offset, icmp)
+        }
+        _ => (None, pm_firewall::packet::IcmpType::NoLayer),
+    }
+}
+
 #[cfg(windows)]
 struct WinPacket {
     info: pm_network::PacketInfo,
     raw: Vec<u8>,
+    payload_layer: u8,
+    payload_offset: Option<usize>,
     cached_icmp: pm_firewall::packet::IcmpType,
     id: u64,
     info_only: bool,
+    fast_tracked: bool,
     kext: Arc<pm_winkext::Kext>,
     verdict_set: AtomicBool,
     started: std::time::Instant,
@@ -2544,9 +2628,52 @@ struct WinPacket {
 }
 
 #[cfg(windows)]
+impl WinPacket {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        info: pm_network::PacketInfo,
+        raw: Vec<u8>,
+        payload_layer: u8,
+        id: u64,
+        info_only: bool,
+        fast_tracked: bool,
+        kext: Arc<pm_winkext::Kext>,
+        metrics: Option<pm_firewall::packet::VerdictRecorder>,
+    ) -> Self {
+        let (payload_offset, cached_icmp) =
+            win_packet_payload_layout(info.protocol, payload_layer, &raw);
+        Self {
+            info,
+            raw,
+            payload_layer,
+            payload_offset,
+            cached_icmp,
+            id,
+            info_only,
+            fast_tracked,
+            kext,
+            verdict_set: AtomicBool::new(false),
+            started: std::time::Instant::now(),
+            started_unix_nanos: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |e| e.as_nanos().min(i64::MAX as u128) as i64),
+            metrics,
+        }
+    }
+}
+
+#[cfg(windows)]
 impl pm_firewall::packet::QueuedPacket for WinPacket {
     fn info(&self) -> &pm_network::PacketInfo {
         &self.info
+    }
+
+    fn info_only(&self) -> bool {
+        self.info_only
+    }
+
+    fn fast_tracked_by_integration(&self) -> bool {
+        self.fast_tracked
     }
 
     fn verdict_set(&self) -> bool {
@@ -2554,15 +2681,15 @@ impl pm_firewall::packet::QueuedPacket for WinPacket {
     }
 
     fn payload(&self) -> Option<&[u8]> {
-        if self.raw.is_empty() {
-            None
-        } else {
-            Some(&self.raw)
-        }
+        self.payload_offset.and_then(|off| self.raw.get(off..))
     }
 
     fn raw(&self) -> &[u8] {
-        &self.raw
+        if self.payload_layer == 3 {
+            &self.raw
+        } else {
+            &[]
+        }
     }
 
     fn icmp_type(&self) -> pm_firewall::packet::IcmpType {
@@ -2572,6 +2699,10 @@ impl pm_firewall::packet::QueuedPacket for WinPacket {
     fn set_verdict(&self, verdict: pm_interception::Verdict) -> Result<(), pm_firewall::packet::VerdictError> {
         if self.verdict_set.swap(true, Ordering::AcqRel) {
             return Err(pm_firewall::packet::VerdictError::AlreadySet);
+        }
+
+        if self.info_only || self.fast_tracked || self.id == 0 {
+            return Ok(());
         }
 
         let kext_verdict = match verdict {
@@ -2609,13 +2740,18 @@ impl pm_firewall::packet::QueuedPacket for WinPacket {
 #[cfg(windows)]
 impl Drop for WinPacket {
     fn drop(&mut self) {
-        if !self.info_only && !self.verdict_set.load(Ordering::Acquire) {
+        if !self.info_only
+            && !self.fast_tracked
+            && self.id != 0
+            && !self.verdict_set.load(Ordering::Acquire)
+        {
             let _ = self.set_verdict(pm_interception::Verdict::Block);
         }
     }
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn end_windows_connection(
     network: &Network,
     netquery: &pm_netquery::Manager,
@@ -2624,16 +2760,28 @@ fn end_windows_connection(
     local_port: u16,
     remote_ip: IpAddr,
     remote_port: u16,
+    inbound: bool,
 ) {
-    let conn_id = pm_network::create_connection_id(
+    let primary_id = pm_network::create_connection_id(
         protocol,
         Some(local_ip),
         local_port,
         Some(remote_ip),
         remote_port,
-        false,
+        inbound,
     );
-    if let Some(shared) = network.get_connection(&conn_id) {
+    let shared = network.get_connection(&primary_id).or_else(|| {
+        let fallback_id = pm_network::create_connection_id(
+            protocol,
+            Some(local_ip),
+            local_port,
+            Some(remote_ip),
+            remote_port,
+            !inbound,
+        );
+        network.get_connection(&fallback_id)
+    });
+    if let Some(shared) = shared {
         let mut conn = shared.lock().unwrap_or_else(|e| e.into_inner());
         if conn.ended == 0 {
             conn.ended = pm_database::now();
@@ -2642,6 +2790,31 @@ fn end_windows_connection(
             netquery.push_connection(&shared);
         }
     }
+}
+
+#[cfg(windows)]
+fn lookup_windows_connection(
+    network: &Network,
+    protocol: u8,
+    local_ip: IpAddr,
+    local_port: u16,
+    remote_ip: IpAddr,
+    remote_port: u16,
+) -> Option<(String, SharedConnection)> {
+    for inbound in [false, true] {
+        let conn_id = pm_network::create_connection_id(
+            protocol,
+            Some(local_ip),
+            local_port,
+            Some(remote_ip),
+            remote_port,
+            inbound,
+        );
+        if let Some(shared) = network.get_connection(&conn_id) {
+            return Some((conn_id, shared));
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -2657,15 +2830,14 @@ fn handle_windows_bandwidth_stats(
         if v.received_bytes == 0 && v.transmitted_bytes == 0 {
             continue;
         }
-        let conn_id = pm_network::create_connection_id(
+        if let Some((conn_id, shared)) = lookup_windows_connection(
+            network,
             stats.protocol,
-            Some(IpAddr::V4(v.local_ip.into())),
+            IpAddr::V4(v.local_ip.into()),
             v.local_port,
-            Some(IpAddr::V4(v.remote_ip.into())),
+            IpAddr::V4(v.remote_ip.into()),
             v.remote_port,
-            false,
-        );
-        if let Some(shared) = network.get_connection(&conn_id) {
+        ) {
             updates.push(BandwidthUpdate {
                 conn_id,
                 bytes_received: v.received_bytes,
@@ -2679,15 +2851,14 @@ fn handle_windows_bandwidth_stats(
         if v.received_bytes == 0 && v.transmitted_bytes == 0 {
             continue;
         }
-        let conn_id = pm_network::create_connection_id(
+        if let Some((conn_id, shared)) = lookup_windows_connection(
+            network,
             stats.protocol,
-            Some(IpAddr::V6(v.local_ip.into())),
+            IpAddr::V6(v.local_ip.into()),
             v.local_port,
-            Some(IpAddr::V6(v.remote_ip.into())),
+            IpAddr::V6(v.remote_ip.into()),
             v.remote_port,
-            false,
-        );
-        if let Some(shared) = network.get_connection(&conn_id) {
+        ) {
             updates.push(BandwidthUpdate {
                 conn_id,
                 bytes_received: v.received_bytes,
@@ -2747,23 +2918,16 @@ fn windows_verdict_loop(
                     let mut info = pm_network::PacketInfo::new(conn.protocol, src, src_port, dst, dst_port, inbound);
                     info.pid = pid;
 
-                    let cached_icmp = pm_interception::packet::icmp_type(&conn.payload)
-                        .map_or(pm_firewall::packet::IcmpType::NoLayer, pm_firewall::packet::IcmpType::Type);
-
-                    let packet = WinPacket {
+                    let packet = WinPacket::new(
                         info,
-                        raw: conn.payload,
-                        cached_icmp,
-                        id: conn.id,
-                        info_only: false,
-                        kext: Arc::clone(&kext),
-                        verdict_set: AtomicBool::new(false),
-                        started: std::time::Instant::now(),
-                        started_unix_nanos: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |e| e.as_nanos().min(i64::MAX as u128) as i64),
-                        metrics: recorder.clone(),
-                    };
+                        conn.payload,
+                        conn.payload_layer,
+                        conn.id,
+                        false,
+                        false,
+                        Arc::clone(&kext),
+                        recorder.clone(),
+                    );
 
                     handler.dispatch(Box::new(packet));
                 }
@@ -2787,29 +2951,27 @@ fn windows_verdict_loop(
                     let mut info = pm_network::PacketInfo::new(conn.protocol, src, src_port, dst, dst_port, inbound);
                     info.pid = pid;
 
-                    let cached_icmp = pm_interception::packet::icmp_type(&conn.payload)
-                        .map_or(pm_firewall::packet::IcmpType::NoLayer, pm_firewall::packet::IcmpType::Type);
-
-                    let packet = WinPacket {
+                    let packet = WinPacket::new(
                         info,
-                        raw: conn.payload,
-                        cached_icmp,
-                        id: conn.id,
-                        info_only: false,
-                        kext: Arc::clone(&kext),
-                        verdict_set: AtomicBool::new(false),
-                        started: std::time::Instant::now(),
-                        started_unix_nanos: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |e| e.as_nanos().min(i64::MAX as u128) as i64),
-                        metrics: recorder.clone(),
-                    };
+                        conn.payload,
+                        conn.payload_layer,
+                        conn.id,
+                        false,
+                        false,
+                        Arc::clone(&kext),
+                        recorder.clone(),
+                    );
 
                     handler.dispatch(Box::new(packet));
                 }
-                Ok(Some(pm_winkext::Info::LogLine(line))) => {
-                    tracing::debug!(line = %line.line, "kext");
-                }
+                Ok(Some(pm_winkext::Info::LogLine(line))) => match line.severity {
+                    1 => tracing::trace!(line = %line.line, "kext"),
+                    2 => tracing::debug!(line = %line.line, "kext"),
+                    3 => tracing::info!(line = %line.line, "kext"),
+                    4 => tracing::warn!(line = %line.line, "kext"),
+                    5 | 6 => tracing::error!(line = %line.line, "kext"),
+                    _ => tracing::debug!(severity = line.severity, line = %line.line, "kext"),
+                },
                 Ok(Some(pm_winkext::Info::ConnectionEndV4(end))) => {
                     end_windows_connection(
                         &network,
@@ -2819,6 +2981,7 @@ fn windows_verdict_loop(
                         end.local_port,
                         IpAddr::V4(end.remote_ip.into()),
                         end.remote_port,
+                        end.direction > 0,
                     );
                 }
                 Ok(Some(pm_winkext::Info::ConnectionEndV6(end))) => {
@@ -2830,6 +2993,7 @@ fn windows_verdict_loop(
                         end.local_port,
                         IpAddr::V6(end.remote_ip.into()),
                         end.remote_port,
+                        end.direction > 0,
                     );
                 }
                 Ok(Some(pm_winkext::Info::BandwidthStats(stats))) => {
@@ -2838,6 +3002,9 @@ fn windows_verdict_loop(
                 Ok(None) => {
                     tracing::info!("filter: windows kext connection closed");
                     break;
+                }
+                Err(pm_winkext::Error::Io(ref err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                    continue;
                 }
                 Err(error) => {
                     if cancel.is_cancelled() {
@@ -2903,23 +3070,16 @@ fn windows_verdict_loop(
                         Vec::new()
                     };
 
-                    let cached_icmp = pm_interception::packet::icmp_type(&raw)
-                        .map_or(pm_firewall::packet::IcmpType::NoLayer, pm_firewall::packet::IcmpType::Type);
-
-                    let packet = WinPacket {
+                    let packet = WinPacket::new(
                         info,
                         raw,
-                        cached_icmp,
-                        id: req.id as u64,
-                        info_only: req.info_only(),
-                        kext: Arc::clone(&kext),
-                        verdict_set: AtomicBool::new(false),
-                        started: std::time::Instant::now(),
-                        started_unix_nanos: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |e| e.as_nanos().min(i64::MAX as u128) as i64),
-                        metrics: recorder.clone(),
-                    };
+                        3,
+                        req.id as u64,
+                        req.info_only(),
+                        req.fast_tracked_by_integration(),
+                        Arc::clone(&kext),
+                        recorder.clone(),
+                    );
 
                     handler.dispatch(Box::new(packet));
                 }
@@ -3089,5 +3249,36 @@ mod tests {
             assert_eq!(id, &ids[0]);
         }
         assert_eq!(profiles.store().all(SOURCE_LOCAL).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn windows_packet_payload_layout_handles_layer3_and_layer4() {
+        // Layer 4 UDP: 8-byte header + 4-byte payload
+        let udp_l4 = [0x13, 0x88, 0x00, 0x35, 0x00, 0x0c, 0x00, 0x00, 1, 2, 3, 4];
+        let (off, icmp) = win_packet_payload_layout(pm_interception::packet::PROTO_UDP, 4, &udp_l4);
+        assert_eq!(off, Some(8));
+        assert_eq!(icmp, pm_firewall::packet::IcmpType::NoLayer);
+        assert_eq!(&udp_l4[off.unwrap()..], &[1, 2, 3, 4]);
+
+        // Layer 4 ICMP: type 8
+        let icmp_l4 = [8, 0, 0, 0];
+        let (off, icmp) = win_packet_payload_layout(pm_interception::packet::PROTO_ICMP, 4, &icmp_l4);
+        assert_eq!(off, None);
+        assert_eq!(icmp, pm_firewall::packet::IcmpType::Type(8));
+
+        // Layer 3 IPv4 UDP: 20-byte IP + 8-byte UDP + 4-byte payload
+        let mut ip_l3 = vec![
+            0x45, 0, 0, 32, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 1, 1, 1, 1,
+        ];
+        ip_l3.extend_from_slice(&udp_l4);
+        let (off, icmp) = win_packet_payload_layout(pm_interception::packet::PROTO_UDP, 3, &ip_l3);
+        assert_eq!(off, Some(28));
+        assert_eq!(icmp, pm_firewall::packet::IcmpType::NoLayer);
+        assert_eq!(&ip_l3[off.unwrap()..], &[1, 2, 3, 4]);
+
+        // Empty payload
+        let (off, icmp) = win_packet_payload_layout(pm_interception::packet::PROTO_TCP, 4, &[]);
+        assert_eq!(off, None);
+        assert_eq!(icmp, pm_firewall::packet::IcmpType::NoLayer);
     }
 }
