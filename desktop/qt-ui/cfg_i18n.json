@@ -239,7 +239,9 @@
     "cfg.zapret/profileId.name": "Стратегия Zapret приложения",
     "cfg.zapret/profileId.desc": "Отдельная стратегия Zapret для трафика этого приложения (пусто — глобальная стратегия).",
     "cfg.zapret/customArgs.name": "Свои аргументы Zapret",
-    "cfg.zapret/customArgs.desc": "Переопределение аргументов командной строки nfqws2/winws2 для этого приложения."
+    "cfg.zapret/customArgs.desc": "Переопределение аргументов командной строки nfqws2/winws2 для этого приложения.",
+    "cfg.filter/notifyNewApps.name": "Уведомления о новых приложениях",
+    "cfg.filter/notifyNewApps.desc": "Показывать уведомление при автоматическом обнаружении и создании профиля нового приложения."
   },
   "en": {
     "cfg.badge.beta": "Beta",
@@ -481,6 +483,8 @@
     "cfg.zapret/profileId.name": "Per-App Zapret Profile",
     "cfg.zapret/profileId.desc": "Dedicated Zapret strategy profile for this app (empty uses global strategy).",
     "cfg.zapret/customArgs.name": "Per-App Zapret Custom Args",
-    "cfg.zapret/customArgs.desc": "Custom nfqws2/winws2 command-line arguments override for this application."
+    "cfg.zapret/customArgs.desc": "Custom nfqws2/winws2 command-line arguments override for this application.",
+    "cfg.filter/notifyNewApps.name": "New App Detected Notifications",
+    "cfg.filter/notifyNewApps.desc": "Show a notification whenever a new application profile is automatically detected and created."
   }
 }

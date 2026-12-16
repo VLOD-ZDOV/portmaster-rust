@@ -48,24 +48,24 @@ Rectangle {
         }
     }
 
-    implicitHeight: stCol.implicitHeight + 24
+    implicitHeight: stCol.implicitHeight + 18
     radius: 5
-    color: "#1a1a1d"
-    border.color: !!st.modified ? "#2b4263" : "#26262b"
+    color: pm.theme.card || "#1a1a1d"
+    border.color: !!st.modified ? "#2b4263" : (pm.theme.border || "#26262b")
 
     // Left accent strip when overridden globally or per-app
     Rectangle {
         visible: !!st.modified
         width: 3
         anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
-        color: "#4e97fa"
+        color: pm.theme.accent || "#4e97fa"
     }
 
     ColumnLayout {
         id: stCol
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-        anchors.margins: 12; anchors.leftMargin: 16
-        spacing: 8
+        anchors.margins: 10; anchors.leftMargin: 14
+        spacing: 6
 
         RowLayout {
             Layout.fillWidth: true
@@ -81,7 +81,7 @@ Rectangle {
 
                     Label {
                         text: st.name || st.key || ""
-                        color: "#ffffff"
+                        color: pm.theme.textPrimary || "#ffffff"
                         font.pixelSize: 13
                         font.bold: true
                     }
@@ -281,6 +281,7 @@ Rectangle {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
+                readonly property bool isRuleListKey: st.key === "xray/rules" || st.key === "filter/endpoints" || st.key === "filter/serviceEndpoints" || st.key === "spn/usagePolicy" || st.key === "splittun/usagePolicy"
                 TextField {
                     id: arrInput
                     Layout.fillWidth: true
@@ -288,27 +289,51 @@ Rectangle {
                                      ? (pm.isRu ? "Добавить DNS (напр. doq://..., dot://1.1.1.1, https://.../dns-query, 9.9.9.9)..." : "Add DNS URL or IP (doq://..., dot://..., https://..., 9.9.9.9)...")
                                      : (pm.isRu ? "Добавить значение..." : "Add value...")
                     placeholderTextColor: "#66666e"
-                    color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
-                    background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
-                    function submitItem() {
+                    color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 11; font.family: "monospace"
+                    background: Rectangle { color: pm.theme.inputBg || "#121213"; radius: 4; border.color: pm.theme.border || "#2e2e32" }
+                    function submitItem(prefix) {
                         var v = arrInput.text.trim()
                         if (v === "") return
+                        if (prefix && !v.startsWith("+") && !v.startsWith("-")) {
+                            v = prefix + " " + v
+                        }
                         card.applyArrPreset([v], true)
                         arrInput.text = ""
                     }
-                    onAccepted: submitItem()
+                    onAccepted: submitItem("")
                 }
                 Rectangle {
+                    visible: !parent.isRuleListKey
                     height: 28; radius: 4; color: "#4e97fa"
                     implicitWidth: arrAddLbl.implicitWidth + 16
                     Label { id: arrAddLbl; anchors.centerIn: parent; text: "+"; color: "#ffffff"; font.pixelSize: 13; font.bold: true }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: arrInput.submitItem()
+                        onClicked: arrInput.submitItem("")
                     }
                 }
                 Rectangle {
-                    visible: st.key === "xray/rules" || st.key === "filter/endpoints" || st.key === "filter/serviceEndpoints" || st.key === "spn/usagePolicy" || st.key === "splittun/usagePolicy"
+                    visible: parent.isRuleListKey
+                    height: 28; radius: 4; color: "#136734"; border.color: "#1de966"
+                    implicitWidth: arrAllowLbl.implicitWidth + 14
+                    Label { id: arrAllowLbl; anchors.centerIn: parent; text: pm.isRu ? "+ Разр." : "+ Allow"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: arrInput.submitItem("+")
+                    }
+                }
+                Rectangle {
+                    visible: parent.isRuleListKey
+                    height: 28; radius: 4; color: "#7a1515"; border.color: "#e01d1d"
+                    implicitWidth: arrBlockLbl.implicitWidth + 14
+                    Label { id: arrBlockLbl; anchors.centerIn: parent; text: pm.isRu ? "- Блок" : "- Block"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: arrInput.submitItem("-")
+                    }
+                }
+                Rectangle {
+                    visible: parent.isRuleListKey
                     height: 28; radius: 4; color: "#1c283a"; border.color: "#4e97fa"
                     implicitWidth: scRbLbl.implicitWidth + 14
                     Label { id: scRbLbl; anchors.centerIn: parent; text: pm.isRu ? "⚙ Конструктор" : "⚙ Builder"; color: "#89b7ff"; font.pixelSize: 10; font.bold: true }

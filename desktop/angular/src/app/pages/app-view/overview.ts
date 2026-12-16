@@ -12,6 +12,7 @@ import {
   ConfigService,
   getAppSetting,
   Netquery,
+  PortapiService,
   setAppSetting,
   trackById,
 } from '@safing/portmaster-api';
@@ -34,6 +35,10 @@ import {
   ImportConfig,
   ImportDialogComponent,
 } from 'src/app/shared/config/import-dialog/import-dialog.component';
+import {
+  ExportConfig,
+  ExportDialogComponent,
+} from 'src/app/shared/config/export-dialog/export-dialog.component';
 import { XrayNode, XrayService } from 'src/app/shared/xray';
 
 type AppVpnOverride = 'default' | 'vpn' | 'direct';
@@ -47,6 +52,48 @@ interface LocalAppProfile extends AppProfile {
   effectiveVpn: boolean;
   splitOverride: boolean | null;
   effectiveSplitTun: boolean;
+  parentDir: string;
+  dirColor: string;
+}
+
+const DIR_PALETTE = [
+  '#5b8def',
+  '#4ca888',
+  '#b8864b',
+  '#9575cd',
+  '#4da6b8',
+  '#c46d6d',
+  '#7f9a5b',
+  '#7e8aa2',
+];
+
+function extractParentDir(profile: AppProfile): string {
+  let raw = (profile.PresentationPath || profile.LinkedPath || '').trim();
+  if (!raw && Array.isArray(profile.Fingerprints)) {
+    const fp = profile.Fingerprints.find(f => f.Type === 'path' && !!f.Value);
+    if (fp) {
+      raw = fp.Value.trim();
+    }
+  }
+  if (!raw) {
+    return '';
+  }
+  const normalized = raw.replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx > 0 ? normalized.slice(0, idx) : '';
+}
+
+function hashDirColor(dir: string): string {
+  if (!dir) {
+    return 'transparent';
+  }
+  let h = 2166136261;
+  const lower = dir.toLowerCase();
+  for (let i = 0; i < lower.length; i++) {
+    h ^= lower.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return DIR_PALETTE[(h >>> 0) % DIR_PALETTE.length];
 }
 
 @Component({
@@ -90,6 +137,7 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
     splittun: 0,
   };
   resettingRouting = false;
+  sortByFolder = false;
 
   /** Whether or not we are in profile-selection mode */
   set selectMode(v: any) {
@@ -115,6 +163,7 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
   /** Observable emitting the search term */
   private onSearch = new BehaviorSubject('');
   private onFilterChange = new BehaviorSubject<RouteFilter>('all');
+  private onSortByFolder = new BehaviorSubject<boolean>(false);
 
   /** TrackBy function for the profiles. */
   trackProfile: TrackByFunction<LocalAppProfile> = trackById;
@@ -128,6 +177,7 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
     private actionIndicator: ActionIndicatorService,
     private configService: ConfigService,
     private xrayService: XrayService,
+    private portapi: PortapiService,
     private router: Router,
     private i18n: I18nService
   ) { }
@@ -165,6 +215,39 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
       autoclose: false,
       backdrop: 'light',
     });
+  }
+
+  exportSelectedProfiles() {
+    const selected = this.profiles.filter(p => p.selected);
+    const target = selected[0] || this.profiles[0];
+    if (!target) {
+      this.actionIndicator.info('No profiles to export');
+      return;
+    }
+    this.portapi
+      .exportProfile(`${target.Source}/${target.ID}`)
+      .subscribe({
+        next: exportBlob => {
+          const exportConfig: ExportConfig = {
+            type: 'profile',
+            content: exportBlob,
+          };
+          this.dialog.create(ExportDialogComponent, {
+            data: exportConfig,
+            autoclose: false,
+            backdrop: true,
+          });
+          this.selectMode = false;
+        },
+        error: err => {
+          this.actionIndicator.error('Export Failed', this.actionIndicator.getErrorMessgae(err));
+        }
+      });
+  }
+
+  toggleSortByFolder() {
+    this.sortByFolder = !this.sortByFolder;
+    this.onSortByFolder.next(this.sortByFolder);
   }
 
   stripHtmlTags(text: string): string {
@@ -268,7 +351,8 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
         startWith([] as XrayNode[])
       ),
       this.onFilterChange,
-    ]).subscribe(([profiles, searchTerm, activeProfiles, globalSpnUse, spnEnable, splitTunEnable, globalSplitTunUse, xrayNodes, routingFilter]) => {
+      this.onSortByFolder,
+    ]).subscribe(([profiles, searchTerm, activeProfiles, globalSpnUse, spnEnable, splitTunEnable, globalSplitTunUse, xrayNodes, routingFilter, sortByFolder]) => {
       this.loading = false;
       this.globalRouteByDefault = !!globalSpnUse;
       this.xrayActive = !!spnEnable;
@@ -317,6 +401,15 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
       const sortedLocal: LocalAppProfile[] = filtered
         .map((item) => item.item)
         .sort((a, b) => {
+          if (sortByFolder) {
+            const aDir = extractParentDir(a).toLocaleLowerCase();
+            const bDir = extractParentDir(b).toLocaleLowerCase();
+            if (aDir !== bDir) {
+              if (!aDir) return 1;
+              if (!bDir) return -1;
+              return aDir.localeCompare(bDir);
+            }
+          }
           const aName = (a.Name || a.ID || '').toLocaleLowerCase();
           const bName = (b.Name || b.ID || '').toLocaleLowerCase();
 
@@ -343,6 +436,7 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
           const effectiveSplitTun =
             this.splitTunEnabled &&
             (splitOverride !== null ? splitOverride : this.globalSplitTunUse);
+          const parentDir = extractParentDir(profile);
 
           return {
             ...profile,
@@ -356,6 +450,8 @@ export class AppOverviewComponent implements OnInit, OnDestroy {
             effectiveVpn,
             splitOverride,
             effectiveSplitTun,
+            parentDir,
+            dirColor: hashDirColor(parentDir),
           };
         });
 

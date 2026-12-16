@@ -126,6 +126,8 @@ export class RuleListItemComponent implements OnInit {
       this.isAllow = true;
       this.isBlock = false;
       this._edit = true;
+    } else if (this.display === '') {
+      this._edit = true;
     }
   }
 
@@ -197,7 +199,8 @@ export class RuleListItemComponent implements OnInit {
     if (this._edit) {
       // if the user did not change anything we can immediately
       // delete it.
-      if (this._savedValue !== '') {
+      const saved = this._savedValue.trim();
+      if (saved !== '' && saved !== '+' && saved !== '-') {
         this.value = this._savedValue;
         this._edit = false;
         return;

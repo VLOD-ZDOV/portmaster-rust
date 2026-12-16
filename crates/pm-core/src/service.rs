@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.57";
+pub const PORTMASTER_VERSION: &str = "2.2.58";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -650,6 +650,7 @@ impl Service {
             Arc::clone(&zapret_pids),
         )
         .map_err(|error| anyhow::anyhow!("load local profiles: {error}"))?);
+        profiles.set_notifications(Arc::clone(&notifications));
 
         if profiles_for_updates.set(Arc::clone(&profiles)).is_err() {
             tracing::warn!("updates: profiles handle was already initialized");

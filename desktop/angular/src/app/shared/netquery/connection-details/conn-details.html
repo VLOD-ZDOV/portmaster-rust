@@ -268,7 +268,7 @@
     </div>
   </div>
 
-  <div *ngIf="!!bwData.length" class="col-span-3 block border-t border-gray-400 py-2">
+  <div *ngIf="!disableGraphs && !!bwData.length" class="col-span-3 block border-t border-gray-400 py-2">
     <h2 class="text-secondary uppercase w-full text-center text-xxs">{{ 'nq.dataUsage' | t: undefined : ('' | i18nVersion) }}</h2>
     <sfng-netquery-line-chart class="block w-full !h-36" [data]="bwData" [config]="{
       series: {
@@ -306,11 +306,13 @@
   <button *ngIf="!!process" (click)="openProcessDetails()" class="btn-outline">{{ 'nq.processDetails' | t: undefined : ('' | i18nVersion) }}</button>
   <button class="btn-outline" *appExpertiseLevel="'expert'" (click)="helper.dumpConnection(conn)">{{ 'nq.copyJSON' | t: undefined : ('' | i18nVersion) }}</button>
   <button class="btn-outline" *ngIf="(conn | isBlocked); else blockAction"
-    (click)="helper.unblockAll(conn.domain || conn.remote_ip, conn)" [disabled]="!(conn | canUseRules)">
+    [sfng-tooltip]="'Ctrl+Click: Global rule'"
+    (click)="helper.unblockAll(conn.domain || conn.remote_ip, conn, $event)" [disabled]="!(conn | canUseRules)">
     {{ 'nq.allow' | t: undefined : ('' | i18nVersion) }} {{ conn.domain ? ('nq.domain' | t: undefined : ('' | i18nVersion)) : ('nq.ip' | t: undefined : ('' | i18nVersion)) }}
   </button>
   <ng-template #blockAction>
-    <button class="btn-outline" (click)="helper.blockAll(conn.domain || conn.remote_ip, conn)"
+    <button class="btn-outline" [sfng-tooltip]="'Ctrl+Click: Global rule'"
+      (click)="helper.blockAll(conn.domain || conn.remote_ip, conn, $event)"
       [disabled]="!(conn | canUseRules)">
       {{ 'nq.block' | t: undefined : ('' | i18nVersion) }} {{ conn.domain ? ('nq.domain' | t: undefined : ('' | i18nVersion)) : ('nq.ip' | t: undefined : ('' | i18nVersion)) }}
     </button>

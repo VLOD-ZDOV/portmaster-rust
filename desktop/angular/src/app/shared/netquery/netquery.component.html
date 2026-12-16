@@ -165,7 +165,7 @@
   </div>
 </div>
 
-<div class="relative flex-shrink-0 my-1 bg-gray-200 p-2 rounded grid" [class.grid-cols-2]="featureBw$ | async">
+<div *ngIf="!disableGraphs" class="relative flex-shrink-0 my-1 bg-gray-200 p-2 rounded grid" [class.grid-cols-2]="featureBw$ | async">
   <div>
     <h2 class="text-secondary text-xxs uppercase font-light p-0 m-0 mb-1 w-full text-center">{{ 'nq.connections' | t: undefined : ('' | i18nVersion) }}</h2>
     <div class="h-32">
@@ -230,6 +230,7 @@
 
         <!-- everything else -->
         <span style="direction: rtl" *ngIf="key !== 'domain' && key !== 'profile' && key !== 'exit_node'"
+          [sfngAddToFilter]="$any(key)" [sfngAddToFilterValue]="data[key]"
           class="overflow-hidden text-primary overflow-ellipsis">
           <span style="direction: ltr; unicode-bidi: bidi-override;">
             {{ data[key] || ('common.na' | t: undefined : ('' | i18nVersion)) }}
@@ -237,6 +238,7 @@
         </span>
 
         <sfng-netquery-scope-label *ngIf="key === 'domain'" [scope]="data[key]" style="direction: rtl"
+          sfngAddToFilter="domain" [sfngAddToFilterValue]="data[key]"
           class="overflow-hidden text-primary overflow-ellipsis">
         </sfng-netquery-scope-label>
       </span>
@@ -252,13 +254,13 @@
         </app-menu>
       </div>
 
-      <ng-container *ngIf="(data._chart | async) as chartData" class="relative">
+      <ng-container *ngIf="!disableGraphs && (data._chart | async) as chartData" class="relative">
         <sfng-netquery-line-chart [data]="$any(chartData)" showAxis="false" margin="0"
           class="absolute top-0 bottom-0 right-0 w-64 bg-gray-100 bg-opacity-25 border border-gray-400 border-opacity-25 rounded-r opacity-75 shadow-inner-xs">
         </sfng-netquery-line-chart>
       </ng-container>
       <!-- placeholder for the chart -->
-      <div style="flex-basis: 14.5rem"></div>
+      <div *ngIf="!disableGraphs" style="flex-basis: 14.5rem"></div>
     </ng-template>
 
     <ng-template #connView>
@@ -275,6 +277,13 @@
     <span class="text-secondary">{{ 'nq.ofTotal' | t: {count: totalConnCount}: ('' | i18nVersion) }}</span>
   </span>
   <span class="flex-grow"></span>
+
+  <div class="flex flex-row items-center gap-1.5 text-xxs text-secondary">
+    <span>{{ 'settings.entriesPerPage' | t: undefined : ('' | i18nVersion) }}:</span>
+    <select class="!w-auto !py-0.5 !px-1.5 text-xxs" [ngModel]="entriesPerPage" (ngModelChange)="setEntriesPerPage($event)">
+      <option *ngFor="let size of entryPageSizes" [ngValue]="size">{{ size }}</option>
+    </select>
+  </div>
 
   <div class="flex flex-row items-center">
     <div class="flex flex-row">

@@ -17,6 +17,7 @@ import { SfngTagbarValue } from "./tag-bar";
 import { Parser } from "./textql";
 import { createLocalizedFieldTranslation, mergeConditions } from "./utils";
 import { createLocalizedBandwidthChartConfig } from "./line-chart/line-chart";
+import { ALLOWED_ENTRIES_PER_PAGE, UiPreferencesService } from "src/app/services";
 import { INTEGRATION_SERVICE } from "src/app/integration";
 import { I18nService, LocalizedValueService } from 'src/i18n';
 
@@ -365,7 +366,16 @@ export class SfngNetqueryViewer implements OnInit, OnDestroy, AfterViewInit {
     private actionIndicator: ActionIndicatorService,
     private route: ActivatedRoute,
     public router: Router,
+    private uiPrefs: UiPreferencesService,
   ) { }
+
+  readonly entryPageSizes = ALLOWED_ENTRIES_PER_PAGE;
+  disableGraphs = this.uiPrefs.disableGraphs;
+  entriesPerPage = this.uiPrefs.entriesPerPage;
+
+  setEntriesPerPage(size: number) {
+    this.uiPrefs.setEntriesPerPage(size);
+  }
 
   @Input()
   set filters(v: any | keyof this['models'] | (keyof this['models'])[]) {
@@ -652,7 +662,22 @@ export class SfngNetqueryViewer implements OnInit, OnDestroy, AfterViewInit {
     }
 
     // create a new paginator that will use the datasource from above.
-    this.paginator = new DynamicItemsPaginator(dataSource)
+    this.paginator = new DynamicItemsPaginator(dataSource, this.uiPrefs.entriesPerPage)
+
+    this.uiPrefs.disableGraphs$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(disabled => {
+        this.disableGraphs = disabled;
+        this.cdr.markForCheck();
+      });
+
+    this.uiPrefs.entriesPerPage$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(size => {
+        this.entriesPerPage = size;
+        this.paginator.setPageSize(size);
+        this.cdr.markForCheck();
+      });
 
     // subscribe to the search observable that emits a value each time we want to perform
     // a new query.
@@ -996,7 +1021,7 @@ export class SfngNetqueryViewer implements OnInit, OnDestroy, AfterViewInit {
                 databases: this.databases,
               }, 'netquery-viewer-group-paginator') as Observable<NetqueryConnection[]>;
             }
-          }, 25)
+          }, this.uiPrefs.entriesPerPage)
 
           paginator.reset(result[0]?.totalCount || 0)
 

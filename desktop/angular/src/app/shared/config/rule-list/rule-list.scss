@@ -63,6 +63,7 @@
 
 .new-entry {
   cursor: pointer;
+  @apply text-xs;
 
   &:hover {
     @apply text-primary;
@@ -71,5 +72,13 @@
     span {
       @apply text-primary;
     }
+  }
+
+  &.new-entry-allow:hover {
+    @apply border-green-200;
+  }
+
+  &.new-entry-block:hover {
+    @apply border-red-200;
   }
 }

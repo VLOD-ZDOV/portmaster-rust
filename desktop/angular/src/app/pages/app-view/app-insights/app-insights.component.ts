@@ -5,6 +5,7 @@ import { repeat } from 'rxjs';
 import { CircularBarChartConfig, splitQueryResult } from 'src/app/shared/netquery/circular-bar-chart/circular-bar-chart.component';
 import { createLocalizedBandwidthChartConfig } from 'src/app/shared/netquery/line-chart/line-chart';
 import { I18nService } from 'src/i18n';
+import { UiPreferencesService } from 'src/app/services';
 
 interface CountryBarData {
   series: 'country';
@@ -22,6 +23,9 @@ export class AppInsightsComponent implements OnInit {
   private readonly destroyRef = inject(DestroyRef);
   private readonly cdr = inject(ChangeDetectorRef);
   private readonly i18n = inject(I18nService);
+  private readonly uiPrefs = inject(UiPreferencesService);
+
+  disableGraphs = this.uiPrefs.disableGraphs;
 
   @Input()
   profile!: AppProfile;
@@ -48,6 +52,13 @@ export class AppInsightsComponent implements OnInit {
   }
 
   ngOnInit() {
+    this.uiPrefs.disableGraphs$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(disabled => {
+        this.disableGraphs = disabled;
+        this.cdr.markForCheck();
+      });
+
     this.i18n.language$
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(() => {

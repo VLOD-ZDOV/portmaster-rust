@@ -9,10 +9,34 @@ Item {
 
     property string searchQuery: ""
     property string routingFilter: "all" // "all" | "active" | "offline" | "vpn" | "blocked"
+    property bool sortByFolder: false
+    property bool selectMode: false
+    property var selectedKeys: ({})
+    property int selectedCount: 0
     property bool showCreateDrawer: false
     property bool showImportDrawer: false
+    property bool showMergeDrawer: false
     property var cachedFilteredMain: []
     property var cachedFilteredActive: []
+
+    function toggleSelected(k) {
+        var next = Object.assign({}, selectedKeys)
+        if (next[k]) delete next[k]
+        else next[k] = true
+        selectedKeys = next
+        selectedCount = Object.keys(next).length
+    }
+
+    function selectedKeyList() {
+        return Object.keys(selectedKeys)
+    }
+
+    function clearSelection() {
+        selectedKeys = ({})
+        selectedCount = 0
+        selectMode = false
+        showMergeDrawer = false
+    }
 
     function matchesFilter(app) {
         if (searchQuery !== "") {
@@ -40,12 +64,27 @@ Item {
         for (var j = 0; j < srcMain.length; j++) {
             if (matchesFilter(srcMain[j])) main.push(srcMain[j])
         }
+        if (sortByFolder) {
+            var cmpFolder = function(a, b) {
+                var da = (a.parentDir || "").toLowerCase()
+                var db = (b.parentDir || "").toLowerCase()
+                if (da !== db) {
+                    if (da === "") return 1
+                    if (db === "") return -1
+                    return da.localeCompare(db)
+                }
+                return (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
+            }
+            act.sort(cmpFolder)
+            main.sort(cmpFolder)
+        }
         cachedFilteredActive = act
         cachedFilteredMain = main
     }
 
     onSearchQueryChanged: recompute()
     onRoutingFilterChanged: recompute()
+    onSortByFolderChanged: recompute()
     Component.onCompleted: recompute()
     Connections {
         target: pm
@@ -55,11 +94,21 @@ Item {
 
     component AppCard: Rectangle {
         property var app: ({})
+        readonly property bool isSelected: !!root.selectedKeys[app.key]
         width: 340
         height: 62
         radius: 5
-        color: cardMa.containsMouse ? "#27272c" : "#1d1d20"
-        border.color: cardMa.containsMouse ? "#3b3b42" : "#27272c"
+        color: cardMa.containsMouse ? (pm.theme.cardHover || "#27272c") : (pm.theme.card || "#1d1d20")
+        border.color: isSelected ? "#e9d81d" : (cardMa.containsMouse ? (pm.theme.borderStrong || "#3b3b42") : (pm.theme.border || "#27272c"))
+
+        // Subtle 3px parent-directory color strip
+        Rectangle {
+            visible: (app.parentDir || "") !== ""
+            width: 3
+            anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+            radius: 2
+            color: app.dirColor || "transparent"
+        }
 
         // Top-right blue dot when customized (1:1 Angular card-header)
         Rectangle {
@@ -213,7 +262,18 @@ Item {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: root.openApp(app.key)
+            onClicked: function(m) {
+                if (m.modifiers & Qt.ShiftModifier) {
+                    root.selectMode = true
+                    root.toggleSelected(app.key)
+                    return
+                }
+                if (root.selectMode) {
+                    root.toggleSelected(app.key)
+                    return
+                }
+                root.openApp(app.key)
+            }
         }
     }
 
@@ -247,34 +307,99 @@ Item {
             Item { Layout.fillWidth: true }
 
             TextField {
-                Layout.preferredWidth: 260
+                Layout.preferredWidth: 210
                 height: 32
                 placeholderText: pm.t("apps.search", pm.lang)
                 placeholderTextColor: "#66666e"
-                color: "#ffffff"
+                color: pm.theme.textPrimary || "#ffffff"
                 font.pixelSize: 12
                 onTextChanged: root.searchQuery = text
-                background: Rectangle { color: "#1b1b1d"; border.color: parent.activeFocus ? "#4e97fa" : "#2c2c30"; radius: 4 }
+                background: Rectangle { color: pm.theme.surface || "#1b1b1d"; border.color: parent.activeFocus ? "#4e97fa" : (pm.theme.border || "#2c2c30"); radius: 4 }
             }
 
             Rectangle {
-                height: 32; radius: 4; color: "#1e1e22"; border.color: "#323238"
-                implicitWidth: npLbl.implicitWidth + 18
-                Label { id: npLbl; anchors.centerIn: parent; text: pm.t("apps.newProfile", pm.lang); color: "#dcdce2"; font.pixelSize: 11 }
+                height: 30; radius: 4
+                color: root.sortByFolder ? (pm.theme.accentBg || "#1c3354") : (pm.theme.card || "#1e1e22")
+                border.color: root.sortByFolder ? (pm.theme.accent || "#4e97fa") : (pm.theme.border || "#323238")
+                implicitWidth: fldrLbl.implicitWidth + 14
+                Label { id: fldrLbl; anchors.centerIn: parent; text: pm.isRu ? "По папкам" : "Folder"; color: root.sortByFolder ? "#ffffff" : (pm.theme.textSecondary || "#dcdce2"); font.pixelSize: 10; font.bold: root.sortByFolder }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.sortByFolder = !root.sortByFolder }
+            }
+
+            Rectangle {
+                height: 30; radius: 4; color: pm.theme.card || "#1e1e22"; border.color: pm.theme.border || "#323238"
+                implicitWidth: npLbl.implicitWidth + 14
+                Label { id: npLbl; anchors.centerIn: parent; text: "+ " + pm.t("apps.newProfile", pm.lang); color: pm.theme.textPrimary || "#dcdce2"; font.pixelSize: 10 }
                 MouseArea {
                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                    onClicked: { root.showCreateDrawer = !root.showCreateDrawer; root.showImportDrawer = false }
+                    onClicked: { root.showCreateDrawer = !root.showCreateDrawer; root.showImportDrawer = false; root.showMergeDrawer = false }
                 }
             }
 
             Rectangle {
-                height: 32; radius: 4; color: "#1a2230"; border.color: "#354b6e"
-                implicitWidth: impLbl.implicitWidth + 18
-                Label { id: impLbl; anchors.centerIn: parent; text: pm.t("apps.import", pm.lang); color: "#89b7ff"; font.pixelSize: 11; font.bold: true }
+                height: 30; radius: 4; color: "#1a2230"; border.color: "#354b6e"
+                implicitWidth: impLbl.implicitWidth + 14
+                Label { id: impLbl; anchors.centerIn: parent; text: pm.t("apps.import", pm.lang); color: "#89b7ff"; font.pixelSize: 10; font.bold: true }
                 MouseArea {
                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                    onClicked: { root.showImportDrawer = !root.showImportDrawer; root.showCreateDrawer = false }
+                    onClicked: { root.showImportDrawer = !root.showImportDrawer; root.showCreateDrawer = false; root.showMergeDrawer = false }
                 }
+            }
+
+            Rectangle {
+                height: 30; radius: 4; color: pm.theme.card || "#1e1e22"; border.color: pm.theme.border || "#323238"
+                implicitWidth: expAllLbl.implicitWidth + 14
+                Label { id: expAllLbl; anchors.centerIn: parent; text: pm.t("app.export", pm.lang); color: pm.theme.textPrimary || "#dcdce2"; font.pixelSize: 10 }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: pm.exportProfiles(root.selectedCount > 0 ? root.selectedKeyList() : [])
+                }
+            }
+
+            Rectangle {
+                height: 30; radius: 4
+                color: root.selectMode ? "#1c3354" : (pm.theme.card || "#1e1e22")
+                border.color: root.selectMode ? "#4e97fa" : (pm.theme.border || "#323238")
+                implicitWidth: mrgLbl.implicitWidth + 14
+                Label {
+                    id: mrgLbl; anchors.centerIn: parent
+                    text: root.selectMode ? (pm.isRu ? ("Объед. (" + root.selectedCount + ")") : ("Merge (" + root.selectedCount + ")")) : (pm.isRu ? "Объединить" : "Merge")
+                    color: "#ffffff"; font.pixelSize: 10
+                }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        if (!root.selectMode) { root.selectMode = true; return }
+                        if (root.selectedCount >= 2) root.showMergeDrawer = !root.showMergeDrawer
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 30; radius: 4; color: "#2b1616"; border.color: "#7a2525"
+                implicitWidth: delSelLbl.implicitWidth + 14
+                Label {
+                    id: delSelLbl; anchors.centerIn: parent
+                    text: root.selectMode ? (pm.isRu ? ("Удалить (" + root.selectedCount + ")") : ("Delete (" + root.selectedCount + ")")) : pm.t("app.delete", pm.lang)
+                    color: "#ff9e9e"; font.pixelSize: 10
+                }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        if (!root.selectMode) { root.selectMode = true; return }
+                        var keys = root.selectedKeyList()
+                        for (var i = 0; i < keys.length; i++) pm.deleteProfile(keys[i])
+                        root.clearSelection()
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: root.selectMode
+                height: 30; radius: 4; color: pm.theme.card || "#1e1e22"; border.color: pm.theme.border || "#323238"
+                implicitWidth: cnlSelLbl.implicitWidth + 12
+                Label { id: cnlSelLbl; anchors.centerIn: parent; text: pm.isRu ? "Отмена" : "Cancel"; color: pm.theme.textSecondary || "#ababab"; font.pixelSize: 10 }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.clearSelection() }
             }
         }
 
@@ -376,23 +501,29 @@ Item {
             }
         }
 
-        // Inline Create Profile Drawer
+        // Inline Create Profile Drawer (Single-page: Name + Path + Description)
         Rectangle {
-            Layout.fillWidth: true; height: 50; radius: 5; color: "#1b1c22"; border.color: "#4e97fa"
+            Layout.fillWidth: true; height: 50; radius: 5; color: pm.theme.surface || "#1b1c22"; border.color: "#4e97fa"
             visible: root.showCreateDrawer
             RowLayout {
                 anchors.fill: parent; anchors.margins: 9; spacing: 8
                 TextField {
-                    id: newPName; Layout.preferredWidth: 190
+                    id: newPName; Layout.preferredWidth: 165
                     placeholderText: pm.isRu ? "Имя (напр. Firefox)" : "Name (e.g. Firefox)"
-                    placeholderTextColor: "#66666e"; color: "#ffffff"; font.pixelSize: 12
-                    background: Rectangle { color: "#121213"; border.color: "#2c2c32"; radius: 4 }
+                    placeholderTextColor: "#66666e"; color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12
+                    background: Rectangle { color: pm.theme.inputBg || "#121213"; border.color: pm.theme.border || "#2c2c32"; radius: 4 }
                 }
                 TextField {
                     id: newPPath; Layout.fillWidth: true
                     placeholderText: "/usr/bin/firefox"
-                    placeholderTextColor: "#66666e"; color: "#ffffff"; font.pixelSize: 12; font.family: "monospace"
-                    background: Rectangle { color: "#121213"; border.color: "#2c2c32"; radius: 4 }
+                    placeholderTextColor: "#66666e"; color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12; font.family: "monospace"
+                    background: Rectangle { color: pm.theme.inputBg || "#121213"; border.color: pm.theme.border || "#2c2c32"; radius: 4 }
+                }
+                TextField {
+                    id: newPDesc; Layout.preferredWidth: 190
+                    placeholderText: pm.isRu ? "Описание (необязат.)" : "Description (optional)"
+                    placeholderTextColor: "#66666e"; color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12
+                    background: Rectangle { color: pm.theme.inputBg || "#121213"; border.color: pm.theme.border || "#2c2c32"; radius: 4 }
                 }
                 Rectangle {
                     height: 30; radius: 4; color: "#4e97fa"
@@ -400,7 +531,42 @@ Item {
                     Label { id: crLbl; anchors.centerIn: parent; text: pm.isRu ? "Создать" : "Create"; color: "#ffffff"; font.bold: true; font.pixelSize: 11 }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: { pm.createProfile(newPName.text, newPPath.text); newPName.text = ""; newPPath.text = ""; root.showCreateDrawer = false }
+                        onClicked: { pm.createProfile(newPName.text, newPPath.text, newPDesc.text); newPName.text = ""; newPPath.text = ""; newPDesc.text = ""; root.showCreateDrawer = false }
+                    }
+                }
+            }
+        }
+
+        // Inline Merge Profiles Drawer
+        Rectangle {
+            Layout.fillWidth: true; height: 50; radius: 5; color: pm.theme.surface || "#1b1c22"; border.color: "#4e97fa"
+            visible: root.showMergeDrawer && root.selectedCount >= 2
+            RowLayout {
+                anchors.fill: parent; anchors.margins: 9; spacing: 8
+                Label {
+                    text: pm.isRu ? ("Объединить " + root.selectedCount + " профилей в:") : ("Merge " + root.selectedCount + " profiles as:")
+                    color: pm.theme.textSecondary || "#cacaca"; font.pixelSize: 11
+                }
+                TextField {
+                    id: mergeNameInput; Layout.fillWidth: true
+                    placeholderText: pm.isRu ? "Новое имя объединённого профиля..." : "New merged profile name..."
+                    placeholderTextColor: "#66666e"; color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12
+                    background: Rectangle { color: pm.theme.inputBg || "#121213"; border.color: pm.theme.border || "#2c2c32"; radius: 4 }
+                }
+                Rectangle {
+                    height: 30; radius: 4; color: "#4e97fa"
+                    implicitWidth: doMrgLbl.implicitWidth + 20
+                    Label { id: doMrgLbl; anchors.centerIn: parent; text: pm.isRu ? "Объединить" : "Merge"; color: "#ffffff"; font.bold: true; font.pixelSize: 11 }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var keys = root.selectedKeyList()
+                            if (keys.length >= 2) {
+                                pm.mergeProfiles(mergeNameInput.text, keys[0], keys.slice(1))
+                                mergeNameInput.text = ""
+                                root.clearSelection()
+                            }
+                        }
                     }
                 }
             }

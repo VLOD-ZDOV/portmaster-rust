@@ -36,7 +36,7 @@ pub use custom_lists::ServiceCustomLists;
 pub use config::{
     register_options, CFG_OPTION_ASK_TIMEOUT_KEY, CFG_OPTION_ASK_WITH_SYSTEM_NOTIFICATIONS_KEY,
     CFG_OPTION_DNS_QUERY_INTERCEPTION_KEY, CFG_OPTION_ENABLE_FILTER_KEY,
-    CFG_OPTION_PERMANENT_VERDICTS_KEY,
+    CFG_OPTION_NOTIFY_NEW_APPS_KEY, CFG_OPTION_PERMANENT_VERDICTS_KEY,
 };
 pub use deciders::*;
 pub use dga::{lms_score, lms_score_of_domain};

@@ -10,7 +10,7 @@ ApplicationWindow {
     minimumWidth: 880
     minimumHeight: 580
     title: "Portmaster"
-    color: "#121213"
+    color: pm.theme.bg || "#121213"
 
     property string currentPage: "apps" // "apps" | "appDetail" | "monitor" | "xray" | "settings"
     property string returnPage: "apps"
@@ -75,8 +75,9 @@ ApplicationWindow {
         }
 
         SideDash {
+            id: sideDashPanel
             Layout.fillHeight: true
-            Layout.preferredWidth: win.sideDashOpen ? 290 : 0
+            Layout.preferredWidth: win.sideDashOpen ? pm.sidebarWidth : 0
             visible: win.sideDashOpen
             onOpenDashboard: {
                 pm.selectApp("")
@@ -101,13 +102,53 @@ ApplicationWindow {
             onOpenChartDetail: function(title) {
                 chartDetailModal.open(title, false)
             }
+            onOpenCreateProfile: {
+                pm.selectApp("")
+                appsView.showCreateDrawer = true
+                appsView.showImportDrawer = false
+                win.currentPage = "apps"
+            }
+            onOpenImportProfile: {
+                pm.selectApp("")
+                appsView.showImportDrawer = true
+                appsView.showCreateDrawer = false
+                win.currentPage = "apps"
+            }
+
+            Rectangle {
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: 5
+                z: 50
+                color: sdResizeMa.containsMouse || sdResizeMa.pressed ? pm.theme.accent : "transparent"
+                opacity: 0.45
+                MouseArea {
+                    id: sdResizeMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.SizeHorCursor
+                    property real startX: 0
+                    property int startW: 320
+                    onPressed: function(mouse) {
+                        var pt = mapToItem(win.contentItem, mouse.x, mouse.y)
+                        startX = pt.x
+                        startW = pm.sidebarWidth
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!pressed) return
+                        var pt = mapToItem(win.contentItem, mouse.x, mouse.y)
+                        pm.setSidebarWidth(startW + Math.round(pt.x - startX))
+                    }
+                }
+            }
         }
 
         // Main Workspace
         Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            color: "#121213"
+            color: pm.theme.bg || "#121213"
 
             ColumnLayout {
                 anchors.fill: parent

@@ -61,6 +61,10 @@ class ConnectionListModel : public QAbstractListModel {
     Q_PROPERTY(QString verdictFilter READ verdictFilter WRITE setVerdictFilter NOTIFY filterChanged)
     Q_PROPERTY(bool hideDnsNoise READ hideDnsNoise WRITE setHideDnsNoise NOTIFY filterChanged)
     Q_PROPERTY(bool hideLocalhost READ hideLocalhost WRITE setHideLocalhost NOTIFY filterChanged)
+    Q_PROPERTY(int page READ page WRITE setPage NOTIFY paginationChanged)
+    Q_PROPERTY(int pageSize READ pageSize WRITE setPageSize NOTIFY paginationChanged)
+    Q_PROPERTY(int totalFilteredCount READ totalFilteredCount NOTIFY paginationChanged)
+    Q_PROPERTY(int totalPages READ totalPages NOTIFY paginationChanged)
 
 public:
     enum Roles {
@@ -101,6 +105,10 @@ public:
     QString verdictFilter() const { return m_verdictFilter; }
     bool hideDnsNoise() const { return m_hideDnsNoise; }
     bool hideLocalhost() const { return m_hideLocalhost; }
+    int page() const { return m_page; }
+    int pageSize() const { return m_pageSize; }
+    int totalFilteredCount() const { return m_totalFilteredCount; }
+    int totalPages() const { return m_totalPages; }
 
     void setSearchQuery(const QString& q);
     void setScopeInternet(bool v);
@@ -110,12 +118,17 @@ public:
     void setVerdictFilter(const QString& v);
     void setHideDnsNoise(bool v);
     void setHideLocalhost(bool v);
+    void setPage(int page);
+    void setPageSize(int pageSize);
+    Q_INVOKABLE void nextPage() { setPage(m_page + 1); }
+    Q_INVOKABLE void prevPage() { setPage(m_page - 1); }
 
     void syncFrom(int limit);
 
 signals:
     void countChanged();
     void filterChanged();
+    void paginationChanged();
 
 private:
     void refilter(bool preserveOnSameShape = true);
@@ -131,6 +144,10 @@ private:
     QString m_verdictFilter = QStringLiteral("all");
     bool m_hideDnsNoise = true;
     bool m_hideLocalhost = true;
+    int m_page = 1;
+    int m_pageSize = 50;
+    int m_totalFilteredCount = 0;
+    int m_totalPages = 1;
 };
 
 struct PortmasterIconStore {
@@ -249,6 +266,11 @@ class PortmasterBackend : public QObject {
 
     Q_PROPERTY(QString modalTitle READ modalTitle NOTIFY modalChanged)
     Q_PROPERTY(QString modalBody READ modalBody NOTIFY modalChanged)
+    Q_PROPERTY(QString themeId READ themeId WRITE setThemeId NOTIFY themeChanged)
+    Q_PROPERTY(QVariantMap theme READ theme NOTIFY themeChanged)
+    Q_PROPERTY(bool hideGraphs READ hideGraphs WRITE setHideGraphs NOTIFY uiPrefsChanged)
+    Q_PROPERTY(int entriesPerPage READ entriesPerPage WRITE setEntriesPerPage NOTIFY uiPrefsChanged)
+    Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY uiPrefsChanged)
 
 public:
     explicit PortmasterBackend(bool startBackground = false, bool withTray = true, bool demoMode = false, QObject* parent = nullptr);
@@ -390,12 +412,26 @@ public:
     Q_INVOKABLE void promoteRuleToGlobal(const QString& cfgKey, const QString& rule);
     Q_INVOKABLE QString testAppPath(const QString& scopedKey, const QString& testPath) const;
     Q_INVOKABLE void updateAppPathPattern(const QString& scopedKey, const QString& newPath, bool asWildcard);
-    Q_INVOKABLE void createProfile(const QString& name, const QString& path);
+    Q_INVOKABLE void createProfile(const QString& name, const QString& path, const QString& description = QString());
     Q_INVOKABLE void deleteProfile(const QString& scopedKey);
     Q_INVOKABLE void exportProfile(const QString& scopedKey);
+    Q_INVOKABLE void exportProfiles(const QStringList& scopedKeys);
+    Q_INVOKABLE void mergeProfiles(const QString& newName, const QString& primaryKey, const QStringList& secondaryKeys);
     Q_INVOKABLE void importProfile(const QString& rawPayload);
 
     Q_INVOKABLE void allowOrBlockConnection(const QString& connId, bool allow);
+    Q_INVOKABLE void allowOrBlockConnectionGlobal(const QString& connId, bool allow);
+    Q_INVOKABLE void copyToClipboard(const QString& text);
+    Q_INVOKABLE QVariantList availableThemes() const;
+    QString themeId() const { return m_themeId; }
+    QVariantMap theme() const { return m_themeMap; }
+    Q_INVOKABLE void setThemeId(const QString& id);
+    bool hideGraphs() const { return m_hideGraphs; }
+    Q_INVOKABLE void setHideGraphs(bool v);
+    int entriesPerPage() const { return m_entriesPerPage; }
+    Q_INVOKABLE void setEntriesPerPage(int size);
+    int sidebarWidth() const { return m_sidebarWidth; }
+    Q_INVOKABLE void setSidebarWidth(int width);
     Q_INVOKABLE void clearHistory();
     Q_INVOKABLE void setHistoryLimit(int limit);
     Q_INVOKABLE void refreshHistory();
@@ -494,6 +530,8 @@ signals:
     void historyConfigChanged();
     void iconsChanged();
     void modalChanged();
+    void themeChanged();
+    void uiPrefsChanged();
     void showWindowRequested();
     void toastMessage(const QString& title, const QString& body, bool isError);
 
@@ -684,4 +722,9 @@ private:
 
     QString m_modalTitle;
     QString m_modalBody;
+    QString m_themeId = QStringLiteral("default-dark");
+    QVariantMap m_themeMap;
+    bool m_hideGraphs = false;
+    int m_entriesPerPage = 50;
+    int m_sidebarWidth = 320;
 };

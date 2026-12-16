@@ -43,8 +43,23 @@ export class QuickSettingInternetButtonComponent implements OnChanges {
     }
   }
 
+  get isBlockingOrPrompting(): boolean {
+    return this.currentValue === 'block' || this.currentValue === 'ask';
+  }
+
   updateUseInternet(blocked: boolean) {
     const newValue = blocked ? 'block' : 'permit';
+    this.currentValue = newValue;
+    this.save.next({
+      isDefault: false,
+      key: 'filter/defaultAction',
+      value: newValue,
+    })
+  }
+
+  updatePrompt(prompt: boolean) {
+    const newValue = prompt ? 'ask' : 'block';
+    this.currentValue = newValue;
     this.save.next({
       isDefault: false,
       key: 'filter/defaultAction',

@@ -1,41 +1,7 @@
 <div class="flex flex-col items-center gap-1">
   <div class="relative w-16 h-16">
-
-    <app-security-lock [@fadeIn] [@fadeOut] mode="small" class="absolute w-16 h-16" routerLink="dashboard"
-      *ngIf="sideDashStatus === 'collapsed'">
+    <app-security-lock mode="small" class="absolute w-16 h-16 cursor-pointer" routerLink="dashboard">
     </app-security-lock>
-
-    <div class="absolute flex flex-col items-center justify-center w-16 h-16 outline-none" routerLink="dashboard"
-      [@fadeIn] [@fadeOut] *ngIf="sideDashStatus === 'expanded'">
-      <div class="relative">
-
-        <svg [class.connected]="(connected$ | async)" data-name="Layer 1" viewBox="0 0 128 128"
-          class="spin reverse logo-image">
-          <g data-name="Main" fill-rule="evenodd">
-            <path shape-rendering="geometricPrecision" fill="#fff" class="inner"
-              d="M176.11 36.73l-5-8.61a41.53 41.53 0 00-14.73 57.22l8.55-5.12a31.58 31.58 0 0111.19-43.49z"
-              transform="translate(-127.99 .01)" style="isolation:isolate" opacity=".8"></path>
-            <path shape-rendering="geometricPrecision" fill="#fff" class="inner"
-              d="M222.36 72.63a31.55 31.55 0 01-45 19.35l-4.62 8.84a41.54 41.54 0 0059.17-25.46z"
-              transform="translate(-127.99 .01)" style="isolation:isolate" opacity=".8"></path>
-          </g>
-        </svg>
-        <svg [class.connected]="(connected$ | async)" data-name="Layer 1" viewBox="0 0 128 128" class="spin logo-image">
-          <g data-name="Main" fill-rule="evenodd">
-            <path shape-rendering="geometricPrecision" fill="#fff" class="inner reverse"
-              d="M197 83a19.66 19.66 0 01-19.25-32.57l-4.5-4.27A25.87 25.87 0 00198.59 89z"
-              transform="translate(-127.99 .01)" style="isolation:isolate" opacity=".6"></path>
-          </g>
-        </svg>
-        <svg [class.connected]="(connected$ | async)" data-name="Layer 1" viewBox="0 0 128 128" class="logo-image">
-          <g data-name="Main" fill-rule="evenodd">
-            <path shape-rendering="geometricPrecision" fill="#fff"
-              d="M192 112.64A48.64 48.64 0 11240.64 64 48.64 48.64 0 01192 112.64zM256 64a64 64 0 10-64 64 64 64 0 0064-64z"
-              transform="translate(-127.99 .1)"></path>
-          </g>
-        </svg>
-      </div>
-    </div>
   </div>
 
   <div class="flex justify-center">

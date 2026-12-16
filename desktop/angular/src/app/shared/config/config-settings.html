@@ -48,36 +48,30 @@
 <div class="flex justify-center flex-grow px-0 pb-24 pr-4 overflow-auto whitespace-normal" cdkScrollable>
   <fa-icon icon="spinner" [spin]="true" *ngIf="loading"></fa-icon>
 
-  <div class="w-full space-y-4" *ngIf="!loading">
+  <div class="w-full space-y-2.5" *ngIf="!loading">
     <!-- actual settings -->
     <ng-container *ngFor="let subsys of subsystems; trackBy: trackSubsystem">
 
       <ng-template [appExpertiseLevel]="subsys.minimumExpertise" [appExpertiseLevelData]="subsys"
         [appExpertiseLevelOverwrite]="mustShowSubsystem">
 
-        <h2 class="w-full px-0 ml-0 text-xl text-primary" [attr.id]="subsys.ConfigKeySpace">
+        <h2 class="w-full px-0 pt-2 ml-0 text-base font-semibold text-primary" [attr.id]="subsys.ConfigKeySpace">
           {{getSubsystemName(subsys)}}
         </h2>
 
         <ng-container *ngFor="let cat of settings.get(subsys.ConfigKeySpace); trackBy: trackCategory; let index=index">
-          <div class="max-w-screen-lg space-y-4" #navLink anchor="top" [attr.subsystem]="subsys.ConfigKeySpace"
+          <div class="max-w-screen-lg space-y-2" #navLink anchor="top" [attr.subsystem]="subsys.ConfigKeySpace"
             [attr.category]="cat.name"
             *appExpertiseLevel="cat.minimumExpertise; data: cat; overwrite: mustShowCategory">
 
-            <div (click)="cat.collapsed = !cat.collapsed" [attr.id]="subsys.ConfigKeySpace +':' + cat.name"
-              class="flex items-center justify-between p-3 px-5 bg-gray-300 rounded cursor-pointer select-none">
-              <h4 class="text-md text-primary">{{getCategoryName(cat.name)}}</h4>
-
-              <svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6 transition-transform duration-150 transform"
-                [class.rotate-90]="!cat.collapsed" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-              </svg>
-
+            <div [attr.id]="subsys.ConfigKeySpace +':' + cat.name"
+              class="flex items-center justify-between pt-2 pb-1 border-b border-gray-400 select-none">
+              <h4 class="text-xs font-semibold uppercase tracking-wider text-secondary">{{getCategoryName(cat.name)}}</h4>
             </div>
 
-            <div *ngIf="!cat.collapsed" [@fadeIn] [@fadeOut] class="space-y-4">
+            <div class="space-y-2">
               <ng-container *ngFor="let setting of cat.settings; trackBy: configService.trackBy">
-                <div class="ml-6"
+                <div class="pl-2"
                   *appExpertiseLevel="setting.ExpertiseLevel; data: setting; overwrite: mustShowSetting">
 
                   <app-generic-setting [class.highlighted]="highlightKey === setting.Key" [setting]="setting"
@@ -94,16 +88,16 @@
     </ng-container>
 
     <ng-container *ngIf="!!others">
-      <div class="max-w-screen-lg space-y-4" #navLink anchor="top">
-        <h2 id="config:other" class="w-full px-0 ml-0 text-xl text-primary">
+      <div class="max-w-screen-lg space-y-2" #navLink anchor="top">
+        <h2 id="config:other" class="w-full px-0 pt-2 ml-0 text-base font-semibold text-primary">
           {{ 'cfg.other' | t: undefined : ('' | i18nVersion) }}
         </h2>
-        <div class="flex items-center justify-between p-3 px-5 bg-gray-300 rounded select-none">
-          <h4 class="text-md text-primary">{{ 'cfg.otherSettings' | t: undefined : ('' | i18nVersion) }}</h4>
+        <div class="flex items-center justify-between pt-2 pb-1 border-b border-gray-400 select-none">
+          <h4 class="text-xs font-semibold uppercase tracking-wider text-secondary">{{ 'cfg.otherSettings' | t: undefined : ('' | i18nVersion) }}</h4>
         </div>
-        <div class="space-y-4">
+        <div class="space-y-2">
           <ng-container *ngFor="let setting of others; trackBy: configService.trackBy">
-            <div class="ml-6"
+            <div class="pl-2"
               *appExpertiseLevel="setting.ExpertiseLevel; data: setting; overwrite: mustShowSetting">
               <app-generic-setting [class.highlighted]="highlightKey === setting.Key" [setting]="setting"
                 [attr.id]="setting.Key" [resetLabelText]="resetLabelText" (save)="saveSetting($event, setting)"
@@ -114,6 +108,6 @@
         </div>
       </div>
     </ng-container>
-    <div class="pb-24"></div>
+    <div class="pb-16"></div>
   </div>
 </div>

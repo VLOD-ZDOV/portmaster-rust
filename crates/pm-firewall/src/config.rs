@@ -15,11 +15,15 @@ pub const CFG_OPTION_DNS_QUERY_INTERCEPTION_KEY: &str = "filter/dnsQueryIntercep
 pub const CFG_OPTION_ASK_WITH_SYSTEM_NOTIFICATIONS_KEY: &str = "filter/askWithSystemNotifications";
 /// How long a prompt waits for an answer.
 pub const CFG_OPTION_ASK_TIMEOUT_KEY: &str = "filter/askTimeout";
+/// Whether a notification is emitted when a new app profile is auto-created.
+pub const CFG_OPTION_NOTIFY_NEW_APPS_KEY: &str = "filter/notifyNewApps";
 
 /// Display order of the system notification prompt option.
 const ASK_WITH_SYSTEM_NOTIFICATIONS_ORDER: i64 = 2;
 /// Display order of the prompt timeout option.
 const ASK_TIMEOUT_ORDER: i64 = 3;
+/// Display order of the new app notification option.
+const NOTIFY_NEW_APPS_ORDER: i64 = 4;
 /// Display order of the permanent verdicts option.
 const PERMANENT_VERDICTS_ORDER: i64 = 80;
 /// Display order of the DNS query interception option.
@@ -109,6 +113,19 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
         .with_validation_regex("^[1-9][0-9]{1,5}$")
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(ASK_TIMEOUT_ORDER))
         .with_annotation(pm_config::UNIT_ANNOTATION, json!("seconds"))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
+
+    config.register(
+        ConfigOption::new(
+            "New App Detected Notifications",
+            CFG_OPTION_NOTIFY_NEW_APPS_KEY,
+            "Show a notification whenever a new application profile is automatically detected and created.",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(true),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(NOTIFY_NEW_APPS_ORDER))
         .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
     )?;
 

@@ -6,7 +6,7 @@ import { OverlayStepper, SfngDialogService, StepperRef } from '@safing/ui';
 import { BehaviorSubject, merge, Subject } from 'rxjs';
 import { debounceTime, filter, mergeMap, skip, startWith, take } from 'rxjs/operators';
 import { IntroModule } from './intro';
-import { NotificationsService, UIStateService } from './services';
+import { NotificationsService, UIStateService, UiPreferencesService } from './services';
 import { ActionIndicatorService } from './shared/action-indicator';
 import { fadeInAnimation, fadeOutAnimation } from './shared/animations';
 import { ExitService } from './shared/exit-screen';
@@ -97,6 +97,7 @@ export class AppComponent implements OnInit, AfterViewInit {
     private dialog: SfngDialogService,
     private overlay: Overlay,
     private stateService: UIStateService,
+    private uiPrefs: UiPreferencesService,
     private renderer2: Renderer2,
     @Inject(INTEGRATION_SERVICE) private integration: IntegrationService,
   ) {

@@ -3,7 +3,7 @@ import { Component, Inject, OnDestroy, OnInit } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { ConfigService, PORTMASTER_HTTP_API_ENDPOINT, Setting } from '@safing/portmaster-api';
 import { Subscription } from 'rxjs';
-import { StatusService, VersionStatus } from 'src/app/services';
+import { StatusService, UI_THEMES, ALLOWED_ENTRIES_PER_PAGE, UiPreferencesService, UiThemeId, VersionStatus } from 'src/app/services';
 import { ActionIndicatorService } from 'src/app/shared/action-indicator';
 import { fadeInAnimation } from 'src/app/shared/animations';
 import { SaveSettingEvent } from 'src/app/shared/config/generic-setting/generic-setting';
@@ -61,6 +61,11 @@ export class SettingsComponent implements OnInit, OnDestroy {
   uiReport: UiFlavorsReport | null = null;
   uiBusy = false;
 
+  readonly themes = UI_THEMES;
+  readonly entryPageSizes = ALLOWED_ENTRIES_PER_PAGE;
+  showCustomCss = false;
+  customCssDraft = '';
+
   /** Subscription to watch all available settings. */
   private subscription = Subscription.EMPTY;
 
@@ -70,9 +75,46 @@ export class SettingsComponent implements OnInit, OnDestroy {
     private actionIndicator: ActionIndicatorService,
     private route: ActivatedRoute,
     private i18n: I18nService,
+    private uiPrefs: UiPreferencesService,
     private http: HttpClient,
     @Inject(PORTMASTER_HTTP_API_ENDPOINT) private httpAPI: string,
-  ) { }
+  ) {
+    this.customCssDraft = this.uiPrefs.customCss;
+  }
+
+  get selectedTheme(): UiThemeId {
+    return this.uiPrefs.theme;
+  }
+
+  setTheme(theme: UiThemeId): void {
+    this.uiPrefs.setTheme(theme);
+  }
+
+  get disableGraphs(): boolean {
+    return this.uiPrefs.disableGraphs;
+  }
+
+  setDisableGraphs(disabled: boolean): void {
+    this.uiPrefs.setDisableGraphs(disabled);
+  }
+
+  get entriesPerPage(): number {
+    return this.uiPrefs.entriesPerPage;
+  }
+
+  setEntriesPerPage(size: number): void {
+    this.uiPrefs.setEntriesPerPage(size);
+  }
+
+  applyCustomCss(): void {
+    this.uiPrefs.setCustomCss(this.customCssDraft);
+    this.actionIndicator.success(this.i18n.t('settings.customCssApplied'));
+  }
+
+  resetCustomCss(): void {
+    this.customCssDraft = '';
+    this.uiPrefs.setCustomCss('');
+  }
 
   /** @private Currently selected interface language. */
   get language(): Language {

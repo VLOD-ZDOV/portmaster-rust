@@ -1,31 +1,40 @@
 /**
- * For debugging purposes, we define all our colors as
- * CSS3 variables and make tailwind put a reference to those
- * variables. This way we will see the variable name in the
- * developer-tools instead of the hex/rgba values.
- *
- * You're welcome 🚀
+ * Theme variables and VSCode-inspired dark/light palettes.
+ * RGB channel variables allow Tailwind opacity modifiers to work cleanly.
  */
 :root {
-  --background: #121213;
+  --background-rgb: 18 18 19;
+  --gray-100-rgb: 19 17 17;
+  --gray-200-rgb: 27 27 27;
+  --gray-300-rgb: 34 34 34;
+  --gray-400-rgb: 44 44 44;
+  --gray-500-rgb: 71 71 71;
+  --gray-600-rgb: 136 136 136;
+  --gray-700-rgb: 171 171 171;
+  --text-primary-rgb: 255 255 255;
+  --text-secondary-rgb: 171 171 171;
+  --text-tertiary-rgb: 136 136 136;
+  --info-blue-rgb: 78 151 250;
 
-  --text-primary  : #ffffff;
-  --text-secondary: #ababab;
-  --text-tertiary : #888888;
+  --background: rgb(var(--background-rgb));
 
-  --cards-primary      : #222222;
-  --cards-secondary    : #1b1b1b;
+  --text-primary  : rgb(var(--text-primary-rgb));
+  --text-secondary: rgb(var(--text-secondary-rgb));
+  --text-tertiary : rgb(var(--text-tertiary-rgb));
+
+  --cards-primary      : rgb(var(--gray-300-rgb));
+  --cards-secondary    : rgb(var(--gray-200-rgb));
   --cards-secondary-rgb: 27, 27, 27;
-  --cards-tertiary     : #2c2c2c;
+  --cards-tertiary     : rgb(var(--gray-400-rgb));
 
-  --button-icon : #ababab;
+  --button-icon : rgb(var(--text-secondary-rgb));
   --button-dark : #343434;
   --button-light: #474747;
 
   --info-green     : #3df57f;
   --info-red       : #d12e2e;
-  --info-gray      : #ababab;
-  --info-blue      : #4e97fa;
+  --info-gray      : rgb(var(--text-secondary-rgb));
+  --info-blue      : rgb(var(--info-blue-rgb));
   --info-yellow    : #e9d31d;
   --info-yellow-rgb: 233, 211, 29;
 
@@ -43,4 +52,157 @@
 
   --portmaster-plus: #2fcfae;
   --portmaster-pro: #029ad0;
+}
+
+:root[data-theme="one-dark"] {
+  --background-rgb: 30 34 42;
+  --gray-100-rgb: 33 37 43;
+  --gray-200-rgb: 40 44 52;
+  --gray-300-rgb: 47 52 63;
+  --gray-400-rgb: 62 68 81;
+  --gray-500-rgb: 78 86 102;
+  --gray-600-rgb: 127 132 142;
+  --gray-700-rgb: 171 178 191;
+  --text-primary-rgb: 229 233 240;
+  --text-secondary-rgb: 171 178 191;
+  --text-tertiary-rgb: 127 132 142;
+  --info-blue-rgb: 97 175 239;
+  --cards-secondary-rgb: 40, 44, 52;
+  --button-dark: #353b45;
+  --button-light: #434c59;
+}
+
+:root[data-theme="dracula"] {
+  --background-rgb: 33 34 44;
+  --gray-100-rgb: 36 38 50;
+  --gray-200-rgb: 40 42 54;
+  --gray-300-rgb: 52 55 70;
+  --gray-400-rgb: 68 71 90;
+  --gray-500-rgb: 98 114 164;
+  --gray-600-rgb: 146 155 186;
+  --gray-700-rgb: 196 200 218;
+  --text-primary-rgb: 248 248 242;
+  --text-secondary-rgb: 196 200 218;
+  --text-tertiary-rgb: 146 155 186;
+  --info-blue-rgb: 139 233 253;
+  --cards-secondary-rgb: 40, 42, 54;
+  --button-dark: #383b4e;
+  --button-light: #44475a;
+}
+
+:root[data-theme="tokyo-night"] {
+  --background-rgb: 22 22 30;
+  --gray-100-rgb: 26 27 38;
+  --gray-200-rgb: 31 35 53;
+  --gray-300-rgb: 36 40 59;
+  --gray-400-rgb: 52 59 88;
+  --gray-500-rgb: 65 72 104;
+  --gray-600-rgb: 120 124 153;
+  --gray-700-rgb: 169 177 214;
+  --text-primary-rgb: 192 202 245;
+  --text-secondary-rgb: 169 177 214;
+  --text-tertiary-rgb: 120 124 153;
+  --info-blue-rgb: 122 162 247;
+  --cards-secondary-rgb: 31, 35, 53;
+  --button-dark: #292e42;
+  --button-light: #343b58;
+}
+
+:root[data-theme="nord"] {
+  --background-rgb: 46 52 64;
+  --gray-100-rgb: 46 52 64;
+  --gray-200-rgb: 59 66 82;
+  --gray-300-rgb: 67 76 94;
+  --gray-400-rgb: 76 86 106;
+  --gray-500-rgb: 94 106 130;
+  --gray-600-rgb: 158 168 186;
+  --gray-700-rgb: 216 222 233;
+  --text-primary-rgb: 236 239 244;
+  --text-secondary-rgb: 216 222 233;
+  --text-tertiary-rgb: 158 168 186;
+  --info-blue-rgb: 136 192 208;
+  --cards-secondary-rgb: 59, 66, 82;
+  --button-dark: #434c5e;
+  --button-light: #4c566a;
+}
+
+:root[data-theme="monokai"] {
+  --background-rgb: 30 31 28;
+  --gray-100-rgb: 34 35 31;
+  --gray-200-rgb: 39 40 34;
+  --gray-300-rgb: 50 51 44;
+  --gray-400-rgb: 68 70 59;
+  --gray-500-rgb: 94 96 82;
+  --gray-600-rgb: 144 144 138;
+  --gray-700-rgb: 196 196 188;
+  --text-primary-rgb: 248 248 242;
+  --text-secondary-rgb: 196 196 188;
+  --text-tertiary-rgb: 144 144 138;
+  --info-blue-rgb: 102 217 239;
+  --cards-secondary-rgb: 39, 40, 34;
+  --button-dark: #3b3c34;
+  --button-light: #494a40;
+}
+
+:root[data-theme="light-plus"] {
+  --background-rgb: 245 246 248;
+  --gray-100-rgb: 255 255 255;
+  --gray-200-rgb: 243 244 246;
+  --gray-300-rgb: 231 234 238;
+  --gray-400-rgb: 209 213 219;
+  --gray-500-rgb: 156 163 175;
+  --gray-600-rgb: 100 116 139;
+  --gray-700-rgb: 71 85 105;
+  --text-primary-rgb: 24 24 27;
+  --text-secondary-rgb: 71 85 105;
+  --text-tertiary-rgb: 107 114 128;
+  --info-blue-rgb: 0 102 204;
+  --cards-secondary-rgb: 243, 244, 246;
+  --button-dark: #e2e5ea;
+  --button-light: #cfd5dd;
+  --info-green: #15803d;
+  --info-red: #b91c1c;
+  --info-yellow: #a16207;
+}
+
+:root[data-theme="github-light"] {
+  --background-rgb: 246 248 250;
+  --gray-100-rgb: 255 255 255;
+  --gray-200-rgb: 246 248 250;
+  --gray-300-rgb: 234 238 242;
+  --gray-400-rgb: 208 215 222;
+  --gray-500-rgb: 140 149 159;
+  --gray-600-rgb: 101 109 118;
+  --gray-700-rgb: 72 79 88;
+  --text-primary-rgb: 31 35 40;
+  --text-secondary-rgb: 87 96 106;
+  --text-tertiary-rgb: 110 119 129;
+  --info-blue-rgb: 9 105 218;
+  --cards-secondary-rgb: 246, 248, 250;
+  --button-dark: #e6ebf1;
+  --button-light: #d0d7de;
+  --info-green: #1a7f37;
+  --info-red: #cf222e;
+  --info-yellow: #9a6700;
+}
+
+:root[data-theme="solarized-light"] {
+  --background-rgb: 253 246 227;
+  --gray-100-rgb: 253 246 227;
+  --gray-200-rgb: 238 232 213;
+  --gray-300-rgb: 227 220 199;
+  --gray-400-rgb: 204 196 173;
+  --gray-500-rgb: 147 161 161;
+  --gray-600-rgb: 101 123 131;
+  --gray-700-rgb: 88 110 117;
+  --text-primary-rgb: 7 54 66;
+  --text-secondary-rgb: 88 110 117;
+  --text-tertiary-rgb: 131 148 150;
+  --info-blue-rgb: 38 139 210;
+  --cards-secondary-rgb: 238, 232, 213;
+  --button-dark: #e5ddc4;
+  --button-light: #d6ceb4;
+  --info-green: #2aa198;
+  --info-red: #dc322f;
+  --info-yellow: #b58900;
 }

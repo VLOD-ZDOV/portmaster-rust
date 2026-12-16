@@ -1,4 +1,34 @@
-<div class="flex flex-row items-center gap-2">
+<div class="flex flex-row items-center justify-between gap-1 px-0.5 text-xxs text-secondary">
+  <span class="uppercase font-medium tracking-wider">{{ 'app.allApps' | t: undefined : ('' | i18nVersion) }}</span>
+  <div class="flex flex-row items-center gap-1">
+    <button type="button" class="!p-1 !px-1.5 rounded bg-gray-300 hover:bg-gray-400 text-primary"
+      [sfng-tooltip]="'app.createProfile' | t: undefined : ('' | i18nVersion)" (click)="createProfile()">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5">
+        <path fill-rule="evenodd" d="M10 5a1 1 0 011 1v3h3a1 1 0 110 2h-3v3a1 1 0 11-2 0v-3H6a1 1 0 110-2h3V6a1 1 0 011-1z" clip-rule="evenodd" />
+      </svg>
+    </button>
+    <button type="button" class="!p-1 !px-1.5 rounded bg-gray-300 hover:bg-gray-400 text-primary"
+      [sfng-tooltip]="'app.importProfile' | t: undefined : ('' | i18nVersion)" (click)="importProfile()">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5">
+        <path fill-rule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clip-rule="evenodd" />
+      </svg>
+    </button>
+    <button type="button" class="!p-1 !px-1.5 rounded bg-gray-300 hover:bg-gray-400 text-primary"
+      [sfng-tooltip]="'app.exportProfile' | t: undefined : ('' | i18nVersion)" (click)="exportAllProfiles()">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5">
+        <path fill-rule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM6.293 6.707a1 1 0 010-1.414l3-3a1 1 0 011.414 0l3 3a1 1 0 01-1.414 1.414L11 5.414V13a1 1 0 11-2 0V5.414L7.707 6.707a1 1 0 01-1.414 0z" clip-rule="evenodd" />
+      </svg>
+    </button>
+    <button type="button" class="!p-1 !px-1.5 rounded bg-gray-300 hover:bg-gray-400 text-primary"
+      [sfng-tooltip]="'nav.apps' | t: undefined : ('' | i18nVersion)" routerLink="/app">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5">
+        <path d="M5 3a2 2 0 00-2 2v2a2 2 0 002 2h2a2 2 0 002-2V5a2 2 0 00-2-2H5zM5 11a2 2 0 00-2 2v2a2 2 0 002 2h2a2 2 0 002-2v-2a2 2 0 00-2-2H5zM11 5a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V5zM11 13a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
+      </svg>
+    </button>
+  </div>
+</div>
+
+<div class="flex flex-row items-center gap-1.5">
   <div class="relative w-full">
     <input type="text" [placeholder]="'ns.search' | t: undefined : ('' | i18nVersion)" [(ngModel)]="searchTerm" (ngModelChange)="triggerSearch.next($event)"
       class="!pl-7 !pr-16">
@@ -24,16 +54,26 @@
 
   <sfng-dropdown [triggerTemplate]="settingsTrigger">
     <div class="flex flex-col gap-2 p-2">
-      <h4>{{ 'ns.sortBy' | t: undefined : ('' | i18nVersion) }}</h4>
+      <div class="flex items-center justify-between gap-2">
+        <h4>{{ 'ns.sortBy' | t: undefined : ('' | i18nVersion) }}</h4>
+        <button type="button" class="!px-2 !py-0.5 text-xxs bg-gray-300 rounded" (click)="toggleSortDirection()">
+          {{ sortDescending ? '↓ Desc' : '↑ Asc' }}
+        </button>
+      </div>
       <sfng-select displayMode="inline" [ngModel]="sortOrder" (ngModelChange)="updateSortOrder($event)">
         <ng-container *ngFor="let sortMethod of sortTypes">
           <sfng-select-item
-            *sfngSelectValue="sortMethod; description:(sortMethod === 'Static' ? ('ns.staticDesc' | t: undefined : ('' | i18nVersion)) : '')">
-            {{ sortMethod }}</sfng-select-item>
+            *sfngSelectValue="sortMethod; label: sortLabel(sortMethod); description:(sortMethod === 'Static' ? ('ns.staticDesc' | t: undefined : ('' | i18nVersion)) : '')">
+            {{ sortLabel(sortMethod) }}</sfng-select-item>
         </ng-container>
       </sfng-select>
     </div>
   </sfng-dropdown>
+
+  <button type="button" class="h-full !px-2 !py-1.5 bg-gray-300 rounded text-xxs text-secondary hover:text-primary"
+    (click)="toggleSortDirection()" [sfng-tooltip]="'Reverse Sort Direction'">
+    {{ sortDescending ? '↓' : '↑' }}
+  </button>
 
   <ng-container *ngIf="spnEnabled">
     <svg *ngIf="expandCollapseState === 'expand'" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
@@ -102,7 +142,7 @@
 </sfng-accordion-group>
 
 <ng-template #header let-data let-active="active" let-accordion="accordion">
-  <div class="flex flex-row items-center w-full gap-3 px-3 py-2 bg-gray-200 rounded-sm outline-none"
+  <div class="flex flex-row items-center w-full gap-2 px-2.5 py-2 bg-gray-200 rounded-sm outline-none"
     [ngClass]="{'cursor-pointer hover:bg-gray-300': !spnEnabled}" [routerLink]="['/app/' + data.ID]"
     [queryParams]="{tab: 0}" (click)="$event.stopPropagation()">
 
@@ -114,12 +154,26 @@
         clip-rule="evenodd" />
     </svg>
 
-    <span class="flex flex-row items-center flex-grow gap-2 overflow-hidden whitespace-nowrap">
-      <app-icon [profile]="data"></app-icon>
-      <span class="overflow-hidden text-ellipsis">
-        {{ data.Name }}
-      </span>
-    </span>
+    <div class="flex flex-row items-center flex-grow min-w-0 gap-2">
+      <app-icon [profile]="data" class="flex-shrink-0"></app-icon>
+      <div class="flex flex-col min-w-0 flex-grow">
+        <span class="overflow-hidden text-ellipsis whitespace-nowrap text-xs font-medium text-primary">
+          {{ data.Name }}
+        </span>
+        <span *ngIf="data.PresentationPath" class="overflow-hidden text-ellipsis whitespace-nowrap text-tertiary"
+          style="font-size: 0.62rem;">
+          {{ data.PresentationPath }}
+        </span>
+      </div>
+    </div>
+
+    <button type="button"
+      class="flex-shrink-0 !px-1.5 !py-0.5 text-xxs rounded border transition-colors cursor-pointer"
+      [ngClass]="data.isBlocked ? 'bg-red-100 border-red-200 text-red-300' : 'bg-green-100 border-green-200 text-green-300'"
+      (click)="toggleAppBlock(data, $event)"
+      [sfng-tooltip]="data.isBlocked ? 'Click to Allow' : 'Click to Block'">
+      {{ data.isBlocked ? ('app.block' | t: undefined : ('' | i18nVersion)) : ('app.permit' | t: undefined : ('' | i18nVersion)) }}
+    </button>
 
     <span class="flex self-stretch -top-2 -bottom-2 text-tertiary">
       <div class="flex items-center justify-center w-6 h-full outline-none cursor-pointer hover:text-primary"

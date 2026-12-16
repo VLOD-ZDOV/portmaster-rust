@@ -5,7 +5,7 @@ import QtQuick.Layouts
 
 Rectangle {
     id: root
-    color: "#121213"
+    color: pm.theme.bg || "#121213"
 
     property string currentPage: "apps"
     property bool sideDashOpen: false
@@ -42,7 +42,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 1
-        color: "#2c2c2c"
+        color: pm.theme.border || "#2c2c2c"
     }
 
     ColumnLayout {
@@ -51,53 +51,22 @@ Rectangle {
         anchors.bottomMargin: 16
         spacing: 4
 
-        // TOP: Security Shield (collapsed) OR Portmaster Ring Logo (expanded) -> Opens Dashboard
+        // TOP: Compact Security Shield always in nav bar -> Opens Dashboard
         Rectangle {
             Layout.alignment: Qt.AlignHCenter
             width: 52
             height: 52
             radius: 12
-            color: (root.currentPage === "dashboard" && root.sideDashOpen) ? "#23252c" : (topMa.containsMouse ? "#1e1f24" : "transparent")
+            color: root.currentPage === "dashboard" ? (pm.theme.cardHover || "#23252c") : (topMa.containsMouse ? (pm.theme.surface || "#1e1f24") : "transparent")
             ToolTip.visible: topMa.containsMouse && Qt.application.arguments.indexOf("--screenshot") < 0
-            ToolTip.text: pm.isRu ? "Панель управления (Dashboard)" : "Dashboard"
+            ToolTip.text: (pm.isRu ? "Панель управления — " : "Dashboard — ") + (!pm.connected ? pm.t("dash.offline", pm.lang) : (pm.paused ? pm.t("dash.paused", pm.lang) : pm.t("dash.protected", pm.lang)))
             ToolTip.delay: 300
 
             SecurityShield {
                 anchors.centerIn: parent
                 width: 40
                 height: 40
-                cutoutColor: "#121213"
-                visible: !root.sideDashOpen
-            }
-
-            // Static crisp vector Portmaster Ring mark when SideDash is open (zero idle Canvas repaints!)
-            Canvas {
-                id: topRingCanvas
-                anchors.centerIn: parent
-                width: 30
-                height: 30
-                visible: root.sideDashOpen
-                Connections {
-                    target: pm
-                    function onConnectionChanged() { topRingCanvas.requestPaint() }
-                }
-                onPaint: {
-                    var ctx = getContext("2d")
-                    ctx.clearRect(0, 0, width, height)
-                    ctx.translate(width / 2, height / 2)
-                    ctx.strokeStyle = "#ffffff"
-                    ctx.lineWidth = 2.4
-                    ctx.beginPath(); ctx.arc(0, 0, 12, 0, Math.PI * 2); ctx.stroke()
-                    ctx.strokeStyle = pm.connected ? "#1de966" : "#d12e2e"
-                    ctx.lineWidth = 2.0
-                    ctx.beginPath(); ctx.arc(0, 0, 8, 0.3, 2.4); ctx.stroke()
-                    ctx.beginPath(); ctx.arc(0, 0, 8, 3.4, 5.5); ctx.stroke()
-                    ctx.strokeStyle = "#ffffff"
-                    ctx.globalAlpha = 0.7
-                    ctx.lineWidth = 1.8
-                    ctx.beginPath(); ctx.arc(0, 0, 4.5, 0.5, 4.0); ctx.stroke()
-                }
-                Component.onCompleted: requestPaint()
+                cutoutColor: pm.theme.bg || "#121213"
             }
 
             MouseArea {

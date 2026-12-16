@@ -105,22 +105,26 @@ export class RuleListComponent implements ControlValueAccessor {
     this.onChange(this.entries);
   }
 
+  hasPendingEmptyEntry(): boolean {
+    return (this.entries || []).some(e => {
+      const t = e.trim();
+      return t === '' || t === '+' || t === '-';
+    });
+  }
+
   /**
    * @private
    * Add a new, empty rule list entry at the end of the
-   * list.
+   * list with the chosen initial verdict ('+' allow or '-' block).
    *
-   * This is a no-op if there's already an empty item
-   * available.
+   * This is a no-op if there's already a pending empty item.
    */
-  addEntry() {
-    // if there's already one empty entry abort
-    if (this.entries.some(e => e.trim() === '')) {
+  addEntry(verdict: '+' | '-' = '+') {
+    if (this.hasPendingEmptyEntry()) {
       return;
     }
 
-    this.entries = [...this.entries];
-    this.entries.push('');
+    this.entries = [...(this.entries || []), verdict];
   }
 
   /**

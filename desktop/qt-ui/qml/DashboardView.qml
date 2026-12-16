@@ -332,11 +332,12 @@ Item {
 
             // 4. Activity Graph Card (Green Allowed / Red Blocked or Traffic RX/TX Data)
             Rectangle {
+                visible: !pm.hideGraphs
                 Layout.fillWidth: true
                 height: 174
                 radius: 6
-                color: "#18191d"
-                border.color: "#272932"
+                color: pm.theme.surface || "#18191d"
+                border.color: pm.theme.border || "#272932"
 
                 ColumnLayout {
                     anchors.fill: parent

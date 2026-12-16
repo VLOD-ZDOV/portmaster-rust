@@ -226,6 +226,7 @@ pub struct CoreProfiles {
     profile_create_lock: Mutex<()>,
     layered: RwLock<std::collections::HashMap<String, Arc<LayeredProfile>>>,
     process_cache: RwLock<Option<Arc<ProcessCache>>>,
+    notifications: RwLock<Option<Arc<pm_notifications::Notifications>>>,
     xray_pid: Arc<AtomicU32>,
     zapret_pids: Arc<RwLock<std::collections::HashSet<u32>>>,
 }
@@ -286,9 +287,70 @@ impl CoreProfiles {
             profile_create_lock: Mutex::new(()),
             layered: RwLock::new(std::collections::HashMap::new()),
             process_cache: RwLock::new(None),
+            notifications: RwLock::new(None),
             xray_pid,
             zapret_pids,
         })
+    }
+
+    /// Attaches the notification registry so newly detected apps can notify the user.
+    pub fn set_notifications(&self, notifications: Arc<pm_notifications::Notifications>) {
+        *self
+            .notifications
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(notifications);
+    }
+
+    fn notify_new_app(&self, profile: &Profile) {
+        if profile.internal {
+            return;
+        }
+        if !self
+            .config
+            .get_as_bool(pm_firewall::CFG_OPTION_NOTIFY_NEW_APPS_KEY, true)()
+        {
+            return;
+        }
+        let notifications = self
+            .notifications
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(notifications) = notifications else {
+            return;
+        };
+        let display_name = if profile.name.is_empty() {
+            profile.id.as_str()
+        } else {
+            profile.name.as_str()
+        };
+        let path = profile.presentation_path.trim();
+        let message = if path.is_empty() {
+            format!("New application profile created: {display_name}")
+        } else {
+            format!("{display_name} ({path})")
+        };
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let scoped_id = pm_profile::make_scoped_id(&profile.source, &profile.id);
+        let mut notification = pm_notifications::Notification::info(
+            &format!("filter:new-app-{}", profile.id),
+            "New App Detected",
+            &message,
+        )
+        .with_expiry(now_ts + 60);
+        notification.category = "Privacy Filter".to_string();
+        notification.show_on_system = true;
+        notification.available_actions = vec![
+            pm_notifications::Action::new("open-profile", "Open App").with_type(
+                pm_notifications::ACTION_TYPE_OPEN_PROFILE,
+                serde_json::json!(scoped_id),
+            ),
+            pm_notifications::Action::new("dismiss", "Dismiss"),
+        ];
+        notifications.notify(notification);
     }
 
     /// Exposes the tracked active Xray child PID slot (for tests & firewall checks).
@@ -458,6 +520,8 @@ impl CoreProfiles {
                         if !profiles.iter().any(|p| p.id == created.id && p.source == created.source) {
                             profiles.push(created.clone());
                         }
+                        drop(profiles);
+                        self.notify_new_app(&created);
                     }
                     created
                 } else {
@@ -493,6 +557,8 @@ impl CoreProfiles {
                         if !profiles.iter().any(|p| p.id == created.id && p.source == created.source) {
                             profiles.push(created.clone());
                         }
+                        drop(profiles);
+                        self.notify_new_app(&created);
                     }
                     created
                 }
@@ -3357,5 +3423,55 @@ mod tests {
             extract_profile_process_names(&prof),
             vec!["discord.exe".to_string(), "firefox.exe".to_string()]
         );
+    }
+
+    #[test]
+    fn notifies_when_new_app_profile_is_created() {
+        let config = Config::new();
+        pm_profile::options::register_options(&config).unwrap();
+        pm_firewall::register_options(&config).unwrap();
+        let global = Arc::new(GlobalProfileConfig::new(&config));
+        let databases = Arc::new(pm_database::Databases::without_disk());
+        databases.register_injected("core", "core").unwrap();
+        databases
+            .inject("core", Box::new(pm_database::MemoryStorage::new()))
+            .unwrap();
+        let store = ProfileStore::new(databases.internal_interface());
+        let profiles = CoreProfiles::new(
+            config.clone(),
+            global,
+            store,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(RwLock::new(std::collections::HashSet::new())),
+        )
+        .unwrap();
+        let notifications = Arc::new(pm_notifications::Notifications::new());
+        profiles.set_notifications(Arc::clone(&notifications));
+
+        let mut proc1 = Process::empty("app-1");
+        proc1.pid = 7001;
+        proc1.path = "/usr/bin/my-new-app".to_string();
+        let lp = profiles.layered_for(&proc1).expect("profile created");
+        let event_id = format!("filter:new-app-{}", lp.local_profile().id);
+        let n = notifications
+            .get(&event_id)
+            .expect("new app notification")
+            .snapshot();
+        assert_eq!(n.title, "New App Detected");
+        assert!(n.show_on_system);
+        assert!(n.message.contains("/usr/bin/my-new-app"));
+
+        config
+            .set_config_option(
+                pm_firewall::CFG_OPTION_NOTIFY_NEW_APPS_KEY,
+                serde_json::Value::Bool(false),
+            )
+            .unwrap();
+        let mut proc2 = Process::empty("app-2");
+        proc2.pid = 7002;
+        proc2.path = "/usr/bin/silent-app".to_string();
+        let lp2 = profiles.layered_for(&proc2).expect("second profile created");
+        let event_id2 = format!("filter:new-app-{}", lp2.local_profile().id);
+        assert!(notifications.get(&event_id2).is_none());
     }
 }

@@ -13,6 +13,7 @@
 //! * Replacing an existing prompt does not delete its notification, because the
 //!   handle has no reference to the registry; the caller cleans up.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -50,6 +51,11 @@ pub const DECISION_TIMEOUT_SECONDS: i64 = 10;
 
 /// Serializes prompt creation, like Go `promptNotificationCreation`.
 static PROMPT_NOTIFICATION_CREATION: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Tracks the last Unix timestamp when a desktop prompt notification was shown
+/// for each `(notifications_registry_ptr, profile_id)` pair to avoid desktop spam.
+static LAST_DESKTOP_PROMPT_BY_PROFILE: LazyLock<Mutex<HashMap<(usize, String), i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The profile data shown in a prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +215,8 @@ pub fn create_prompt(
     conn: &mut Connection,
     env: Arc<dyn PromptEnv>,
 ) -> Option<Arc<NotificationHandle>> {
-    let expires = now() + env.ask_timeout();
+    let now_ts = now();
+    let expires = now_ts + env.ask_timeout();
     let profile = env.local_profile(conn).or_else(|| {
         tracing::warn!("filter: tried creating prompt for connection without profile");
         None
@@ -270,7 +277,29 @@ pub fn create_prompt(
         .with_event_data(event_data)
         .with_expiry(expires);
     notification.category = "Privacy Filter".to_string();
-    notification.show_on_system = env.ask_with_system_notifications();
+    notification.show_on_system = if env.ask_with_system_notifications() {
+        let reg_key = Arc::as_ptr(&notifications) as usize;
+        let cooldown = env.ask_timeout().max(1);
+        let mut last_map = LAST_DESKTOP_PROMPT_BY_PROFILE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (reg_key, profile.id.clone());
+        let within_cooldown = last_map
+            .get(&key)
+            .is_some_and(|&last_ts| now_ts.saturating_sub(last_ts) < cooldown);
+        if within_cooldown {
+            false
+        } else {
+            if last_map.len() > 256 {
+                let stale_after = cooldown.max(3600);
+                last_map.retain(|_, ts| now_ts.saturating_sub(*ts) < stale_after);
+            }
+            last_map.insert(key, now_ts);
+            true
+        }
+    } else {
+        false
+    };
     notification.available_actions = actions;
 
     let handle = notifications.notify(notification)?;

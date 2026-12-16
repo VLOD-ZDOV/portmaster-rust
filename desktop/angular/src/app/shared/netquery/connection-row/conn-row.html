@@ -129,12 +129,12 @@
     <app-menu-group class="separator"></app-menu-group>
 
     <app-menu-item *ngIf="(conn | isBlocked); else blockAction"
-      (activate)="helper.unblockAll(conn.domain || conn.remote_ip, conn)" [disabled]="!(conn | canUseRules)">
+      (activate)="helper.unblockAll(conn.domain || conn.remote_ip, conn, $event)" [disabled]="!(conn | canUseRules)">
       {{ 'nq.allow' | t: undefined : ('' | i18nVersion) }} {{ conn.domain ? ('nq.domain' | t: undefined : ('' | i18nVersion)) : ('nq.ip' | t: undefined : ('' | i18nVersion)) }}
     </app-menu-item>
 
     <ng-template #blockAction>
-      <app-menu-item (activate)="helper.blockAll(conn.domain || conn.remote_ip, conn)"
+      <app-menu-item (activate)="helper.blockAll(conn.domain || conn.remote_ip, conn, $event)"
         [disabled]="!(conn | canUseRules)">
         {{ 'nq.block' | t: undefined : ('' | i18nVersion) }} {{ conn.domain ? ('nq.domain' | t: undefined : ('' | i18nVersion)) : ('nq.ip' | t: undefined : ('' | i18nVersion)) }}
       </app-menu-item>

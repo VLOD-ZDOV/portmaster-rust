@@ -5,4 +5,5 @@ export { StatusService } from './status.service';
 export * from './status.types';
 export * from './supporthub.service';
 export * from './ui-state.service';
+export * from './ui-preferences.service';
 

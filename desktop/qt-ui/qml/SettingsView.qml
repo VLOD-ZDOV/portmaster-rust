@@ -133,8 +133,8 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 24
-        spacing: 14
+        anchors.margins: 18
+        spacing: 10
 
         // Settings Page Title + Search + Expertise + Language + Export/Import
         RowLayout {
@@ -143,7 +143,7 @@ Item {
 
             Label {
                 text: pm.t("set.title", pm.lang)
-                color: "#ffffff"; font.pixelSize: 20; font.bold: true
+                color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 20; font.bold: true
             }
 
             Item { Layout.preferredWidth: 8 }
@@ -153,9 +153,9 @@ Item {
                 height: 32
                 placeholderText: pm.t("set.search", pm.lang)
                 placeholderTextColor: "#66666e"
-                color: "#ffffff"; font.pixelSize: 12
+                color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12
                 onTextChanged: root.searchQuery = text
-                background: Rectangle { color: "#1b1b1d"; radius: 4; border.color: parent.activeFocus ? "#4e97fa" : "#2c2c30" }
+                background: Rectangle { color: pm.theme.surface || "#1b1b1d"; radius: 4; border.color: parent.activeFocus ? "#4e97fa" : (pm.theme.border || "#2c2c30") }
             }
 
             Row {
@@ -292,7 +292,7 @@ Item {
                 Layout.fillHeight: true
                 clip: true
                 cacheBuffer: 1200
-                spacing: 8
+                spacing: 6
                 model: settingsKeyModel
                 ScrollBar.vertical: PmScrollBar {}
                 PmWheelHelper { stepSize: 195 }
@@ -301,7 +301,7 @@ Item {
                 header: ColumnLayout {
                     width: settingsListView.width - 10
                     height: implicitHeight
-                    spacing: 10
+                    spacing: 8
                     property bool showUiCard: root.selectedSub === "all" || root.selectedSub === "ui" || root.selectedSub === "core"
                     property bool showNetCard: root.selectedSub === "all" || root.selectedSub === "network" || root.selectedSub === "filter" || root.selectedSub === "dns"
 
@@ -309,10 +309,10 @@ Item {
                         id: uiCardRect
                         visible: parent.showUiCard
                         Layout.fillWidth: true
-                        implicitHeight: uiCardCol.implicitHeight + 24
+                        implicitHeight: uiCardCol.implicitHeight + 20
                         radius: 6
-                        color: "#1b1b1e"
-                        border.color: "#2c2e38"
+                        color: pm.theme.surface || "#1b1b1e"
+                        border.color: pm.theme.border || "#2c2e38"
 
                         ColumnLayout {
                             id: uiCardCol
@@ -495,6 +495,82 @@ Item {
                                       + ((pm.uiReport.coreMemory && pm.uiReport.coreMemory.livePssMb) ? pm.uiReport.coreMemory.livePssMb.toFixed(1) : "0") + " MB PSS  ("
                                       + (pm.isRu ? "базы GeoIP 102 МБ + списки фильтрации + SQLite в ОЗУ" : "102 MB GeoIP DBs + filterlists + SQLite in RAM") + ")"
                                 color: "#787c88"; font.pixelSize: 10
+                            }
+
+                            Rectangle { Layout.fillWidth: true; height: 1; color: pm.theme.border || "#2c2e38" }
+
+                            // Appearance & QoL Controls: VSCode Themes, Hide Graphs, Entries Per Page
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label {
+                                    text: pm.isRu ? "Тема оформления:" : "Theme:"
+                                    color: pm.theme.textSecondary || "#ababab"; font.pixelSize: 11
+                                    height: 24; verticalAlignment: Text.AlignVCenter
+                                }
+                                Repeater {
+                                    model: pm.availableThemes()
+                                    delegate: Rectangle {
+                                        height: 24; radius: 4
+                                        implicitWidth: thRow.implicitWidth + 12
+                                        color: pm.themeId === modelData.id ? (pm.theme.accentBg || "#1c3354") : (pm.theme.card || "#18181b")
+                                        border.color: pm.themeId === modelData.id ? (pm.theme.accent || "#4e97fa") : (pm.theme.border || "#2e2e36")
+                                        Row {
+                                            id: thRow; anchors.centerIn: parent; spacing: 5
+                                            Rectangle {
+                                                width: 8; height: 8; radius: 4; anchors.verticalCenter: parent.verticalCenter
+                                                color: modelData.bg; border.color: modelData.accent; border.width: 1.5
+                                            }
+                                            Label {
+                                                text: modelData.label
+                                                color: pm.themeId === modelData.id ? (pm.theme.textPrimary || "#ffffff") : (pm.theme.textSecondary || "#ababab")
+                                                font.pixelSize: 10; font.bold: pm.themeId === modelData.id
+                                            }
+                                        }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.setThemeId(modelData.id) }
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 14
+                                Row {
+                                    spacing: 8
+                                    PmSwitch {
+                                        checked: pm.hideGraphs
+                                        onToggled: pm.setHideGraphs(checked)
+                                    }
+                                    Label {
+                                        text: pm.isRu ? "Скрыть графики везде" : "Hide Graphs globally"
+                                        color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 11; font.bold: true
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+                                Row {
+                                    spacing: 6
+                                    Label {
+                                        text: pm.isRu ? "Записей на странице:" : "Entries per page:"
+                                        color: pm.theme.textSecondary || "#ababab"; font.pixelSize: 11
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Repeater {
+                                        model: [25, 50, 100, 200, 0]
+                                        delegate: Rectangle {
+                                            height: 22; radius: 3
+                                            implicitWidth: epLbl.implicitWidth + 10
+                                            color: pm.entriesPerPage === modelData ? (pm.theme.accentBg || "#1c3354") : (pm.theme.card || "#18181b")
+                                            border.color: pm.entriesPerPage === modelData ? (pm.theme.accent || "#4e97fa") : (pm.theme.border || "#2e2e36")
+                                            Label {
+                                                id: epLbl; anchors.centerIn: parent
+                                                text: modelData === 0 ? (pm.isRu ? "Все" : "All") : String(modelData)
+                                                color: pm.entriesPerPage === modelData ? (pm.theme.textPrimary || "#ffffff") : (pm.theme.textSecondary || "#ababab")
+                                                font.pixelSize: 10; font.bold: pm.entriesPerPage === modelData
+                                            }
+                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.setEntriesPerPage(modelData) }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

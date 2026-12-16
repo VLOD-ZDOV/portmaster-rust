@@ -1,6 +1,7 @@
 #include "PortmasterBackend.h"
 
 #include <QApplication>
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -59,6 +60,88 @@ QString appAvatarColor(const QString& seed) {
     quint32 sum = 0;
     for (const QChar ch : seed) sum += ch.unicode();
     return QLatin1String(kPalette[sum % 19]);
+}
+
+QString extractParentDirQt(const QString& path) {
+    QString norm = path.trimmed();
+    norm.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    const int idx = norm.lastIndexOf(QLatin1Char('/'));
+    return idx > 0 ? norm.left(idx) : QString();
+}
+
+QString hashDirColorQt(const QString& dir) {
+    if (dir.isEmpty()) return QStringLiteral("transparent");
+    static const char* kDirPalette[] = {
+        "#5b8def", "#4ca888", "#b8864b", "#9575cd",
+        "#4da6b8", "#c46d6d", "#7f9a5b", "#7e8aa2"
+    };
+    quint32 h = 2166136261u;
+    const QString lower = dir.toLower();
+    for (const QChar ch : lower) {
+        h ^= ch.unicode();
+        h *= 16777619u;
+    }
+    return QLatin1String(kDirPalette[h % 8]);
+}
+
+struct QtThemeSpec {
+    const char* id;
+    const char* label;
+    bool isLight;
+    const char* bg;
+    const char* surface;
+    const char* surfaceAlt;
+    const char* card;
+    const char* cardHover;
+    const char* border;
+    const char* borderStrong;
+    const char* textPrimary;
+    const char* textSecondary;
+    const char* textMuted;
+    const char* accent;
+    const char* accentBg;
+    const char* inputBg;
+};
+
+const QtThemeSpec kQtThemes[] = {
+    {"default-dark",    "Default Dark",    false, "#121213", "#1b1b1d", "#161618", "#1d1d20", "#27272c", "#26262b", "#3a3a42", "#ffffff", "#ababab", "#76767e", "#4e97fa", "#1c3354", "#121213"},
+    {"one-dark",        "One Dark Pro",    false, "#1e222a", "#23272e", "#21252b", "#282c34", "#313640", "#353b45", "#4b5263", "#e5e9f0", "#abb2bf", "#7f848e", "#61afef", "#243b55", "#1b1f27"},
+    {"dracula",         "Dracula",         false, "#21222c", "#262835", "#242632", "#282a36", "#343746", "#3e4254", "#525770", "#f8f8f2", "#c4c8da", "#8b94b8", "#8be9fd", "#294152", "#1c1d26"},
+    {"tokyo-night",     "Tokyo Night",     false, "#16161e", "#1a1b26", "#181924", "#1f2335", "#292e42", "#2f3549", "#414868", "#c0caf5", "#a9b1d6", "#787c99", "#7aa2f7", "#233252", "#14141b"},
+    {"nord",            "Nord",            false, "#2e3440", "#333a47", "#303744", "#3b4252", "#434c5e", "#4c566a", "#5e6a82", "#eceff4", "#d8dee9", "#9ea8ba", "#88c0d0", "#2f4759", "#282d38"},
+    {"monokai",         "Monokai",         false, "#1e1f1c", "#242520", "#21221e", "#272822", "#34352c", "#3e4036", "#57594b", "#f8f8f2", "#c4c4bc", "#90908a", "#66d9ef", "#23424a", "#191a17"},
+    {"light-plus",      "VSCode Light+",   true,  "#f5f6f8", "#ffffff", "#f0f2f5", "#ffffff", "#eef1f5", "#d1d5db", "#9ca3af", "#18181b", "#475569", "#6b7280", "#0066cc", "#dbeafe", "#ffffff"},
+    {"github-light",    "GitHub Light",    true,  "#f6f8fa", "#ffffff", "#f3f4f6", "#ffffff", "#eaeef2", "#d0d7de", "#8c959f", "#1f2328", "#57606a", "#6e7781", "#0969da", "#ddf4ff", "#ffffff"},
+    {"solarized-light", "Solarized Light", true,  "#fdf6e3", "#f6eed8", "#eee8d5", "#f6eed8", "#e9e1c9", "#d3cbb3", "#93a1a1", "#073642", "#586e75", "#839496", "#268bd2", "#d7e8f4", "#fdf6e3"},
+};
+
+QVariantMap buildThemeMap(const QString& themeId, QString* resolvedId = nullptr) {
+    const QtThemeSpec* found = &kQtThemes[0];
+    for (const auto& spec : kQtThemes) {
+        if (themeId == QLatin1String(spec.id)) {
+            found = &spec;
+            break;
+        }
+    }
+    if (resolvedId) *resolvedId = QLatin1String(found->id);
+    return QVariantMap{
+        {QStringLiteral("id"), QLatin1String(found->id)},
+        {QStringLiteral("label"), QLatin1String(found->label)},
+        {QStringLiteral("isLight"), found->isLight},
+        {QStringLiteral("bg"), QLatin1String(found->bg)},
+        {QStringLiteral("surface"), QLatin1String(found->surface)},
+        {QStringLiteral("surfaceAlt"), QLatin1String(found->surfaceAlt)},
+        {QStringLiteral("card"), QLatin1String(found->card)},
+        {QStringLiteral("cardHover"), QLatin1String(found->cardHover)},
+        {QStringLiteral("border"), QLatin1String(found->border)},
+        {QStringLiteral("borderStrong"), QLatin1String(found->borderStrong)},
+        {QStringLiteral("textPrimary"), QLatin1String(found->textPrimary)},
+        {QStringLiteral("textSecondary"), QLatin1String(found->textSecondary)},
+        {QStringLiteral("textMuted"), QLatin1String(found->textMuted)},
+        {QStringLiteral("accent"), QLatin1String(found->accent)},
+        {QStringLiteral("accentBg"), QLatin1String(found->accentBg)},
+        {QStringLiteral("inputBg"), QLatin1String(found->inputBg)},
+    };
 }
 
 QString localizeChoiceName(const QString& rawName, const QString& val, bool ru) {
@@ -690,6 +773,23 @@ void ConnectionListModel::setHideLocalhost(bool v) {
     refilter(false);
 }
 
+void ConnectionListModel::setPage(int page) {
+    const int clamped = qBound(1, page, qMax(1, m_totalPages));
+    if (m_page == clamped) return;
+    m_page = clamped;
+    emit paginationChanged();
+    refilter(false);
+}
+
+void ConnectionListModel::setPageSize(int pageSize) {
+    const int normalized = pageSize <= 0 ? 0 : qBound(10, pageSize, 500);
+    if (m_pageSize == normalized) return;
+    m_pageSize = normalized;
+    m_page = 1;
+    emit paginationChanged();
+    refilter(false);
+}
+
 void ConnectionListModel::syncFrom(int limit) {
     m_limit = limit;
     refilter(true);
@@ -701,8 +801,8 @@ void ConnectionListModel::refilter(bool preserveOnSameShape) {
     const bool anyScope = m_scopeInternet || m_scopeLan || m_scopeLocal;
     const int cap = qMin(m_limit, static_cast<int>(m_source->size()));
 
-    QVector<int> next;
-    next.reserve(cap);
+    QVector<int> allFiltered;
+    allFiltered.reserve(cap);
     for (int i = 0; i < cap; ++i) {
         const ConnRecord& c = (*m_source)[static_cast<size_t>(i)];
         if (!q.isEmpty()) {
@@ -750,13 +850,36 @@ void ConnectionListModel::refilter(bool preserveOnSameShape) {
         }
         if (m_hideDnsNoise && isDnsNoiseConn(c)) continue;
         if (m_hideLocalhost && !m_scopeLocal && isLocalhostConn(c)) continue;
-        next.append(i);
+        allFiltered.append(i);
+    }
+
+    const int newTotal = allFiltered.size();
+    const int newTotalPages = (m_pageSize <= 0) ? 1 : qMax(1, (newTotal + m_pageSize - 1) / m_pageSize);
+    const int newPage = qBound(1, m_page, newTotalPages);
+    const bool pagChanged = (newTotal != m_totalFilteredCount) || (newTotalPages != m_totalPages) || (newPage != m_page);
+    m_totalFilteredCount = newTotal;
+    m_totalPages = newTotalPages;
+    m_page = newPage;
+
+    QVector<int> next;
+    if (m_pageSize <= 0) {
+        next = std::move(allFiltered);
+    } else {
+        const int start = (m_page - 1) * m_pageSize;
+        const int end = qMin(newTotal, start + m_pageSize);
+        if (start < end) {
+            next.reserve(end - start);
+            for (int idx = start; idx < end; ++idx) {
+                next.append(allFiltered.at(idx));
+            }
+        }
     }
 
     if (preserveOnSameShape && next.size() == m_filtered.size() && next == m_filtered) {
         if (!m_filtered.isEmpty()) {
             emit dataChanged(index(0), index(m_filtered.size() - 1));
         }
+        if (pagChanged) emit paginationChanged();
         return;
     }
 
@@ -765,6 +888,7 @@ void ConnectionListModel::refilter(bool preserveOnSameShape) {
     m_filtered = std::move(next);
     endResetModel();
     if (countChangedFlag) emit countChanged();
+    if (pagChanged) emit paginationChanged();
 }
 
 PortmasterIconProvider::PortmasterIconProvider(QSharedPointer<PortmasterIconStore> store)
@@ -819,6 +943,7 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
         m_chartDataMode = false;
         m_xrayPingMode = QStringLiteral("tcp");
         m_historyLimit = 50000;
+        m_themeMap = buildThemeMap(m_themeId, &m_themeId);
     } else {
         QSettings qs(QStringLiteral("portmaster"), QStringLiteral("qt-ui"));
         m_ru = qs.value(QStringLiteral("lang"), QStringLiteral("ru")).toString() == QLatin1String("ru");
@@ -831,7 +956,13 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
         const QString savedPing = qs.value(QStringLiteral("xrayPingMode"), QStringLiteral("tcp")).toString().trimmed().toLower();
         m_xrayPingMode = (savedPing == QLatin1String("icmp") || savedPing == QLatin1String("http")) ? savedPing : QStringLiteral("tcp");
         m_historyLimit = qBound(500, qs.value(QStringLiteral("historyLimit"), 2000).toInt(), 50000);
+        m_themeId = qs.value(QStringLiteral("themeId"), QStringLiteral("default-dark")).toString();
+        m_themeMap = buildThemeMap(m_themeId, &m_themeId);
+        m_hideGraphs = qs.value(QStringLiteral("hideGraphs"), false).toBool();
+        m_entriesPerPage = qs.value(QStringLiteral("entriesPerPage"), 50).toInt();
+        m_sidebarWidth = qBound(250, qs.value(QStringLiteral("sidebarWidth"), 320).toInt(), 560);
     }
+    m_connModel->setPageSize(m_entriesPerPage);
     loadI18nCatalog();
     if (!m_demoMode) buildDesktopIconIndex();
 
@@ -2225,6 +2356,7 @@ void PortmasterBackend::rebuildAppsCache() {
         int blockedSession = 0;
         qint64 sumRx = 0;
         qint64 sumTx = 0;
+        qint64 maxStartedTs = 0;
     };
     QHash<QString, ConnAgg> aggById;
     QHash<QString, ConnAgg> aggByName;
@@ -2260,6 +2392,7 @@ void PortmasterBackend::rebuildAppsCache() {
             }
             a.sumRx += rxVal;
             a.sumTx += txVal;
+            if (c.startedTs > a.maxStartedTs) a.maxStartedTs = c.startedTs;
             if (isAlive) {
                 ++a.alive;
                 if (isBlk) ++a.blockedLive;
@@ -2328,6 +2461,7 @@ void PortmasterBackend::rebuildAppsCache() {
         int totalSeen = 0, sessionSeen = 0, blockedSeen = 0;
         int xrayLive = 0, directLive = 0, blockedLive = 0;
         int xraySession = 0, directSession = 0, blockedSession = 0;
+        qint64 lastConnTs = 0;
 
         auto applyAgg = [&](const ConnAgg& agg) {
             totalSeen = agg.total;
@@ -2342,6 +2476,7 @@ void PortmasterBackend::rebuildAppsCache() {
             blockedSession = agg.blockedSession;
             rx = qMax(rx, agg.sumRx);
             tx = qMax(tx, agg.sumTx);
+            lastConnTs = qMax(lastConnTs, agg.maxStartedTs);
         };
 
         const QString srcPrefix = p.value(QStringLiteral("Source")).toString(QStringLiteral("local"));
@@ -2368,6 +2503,21 @@ void PortmasterBackend::rebuildAppsCache() {
         if (!hasIcon) queueIconResolve(key, showInActive);
         const QString iconKey = QString::fromUtf8(QUrl::toPercentEncoding(key));
         const QString avatarColor = appAvatarColor(id.isEmpty() ? name : id);
+        const qint64 createdTs = static_cast<qint64>(p.value(QStringLiteral("Created")).toDouble(0));
+        const qint64 lastEditedTs = static_cast<qint64>(p.value(QStringLiteral("LastEdited")).toDouble(0));
+        if (lastConnTs <= 0) lastConnTs = lastEditedTs;
+        QString dirSeedPath = path;
+        if (dirSeedPath.isEmpty()) {
+            for (const auto& fpv : p.value(QStringLiteral("Fingerprints")).toArray()) {
+                const auto fpo = fpv.toObject();
+                if (fpo.value(QStringLiteral("Type")).toString() == QLatin1String("path")) {
+                    dirSeedPath = fpo.value(QStringLiteral("Value")).toString();
+                    if (!dirSeedPath.isEmpty()) break;
+                }
+            }
+        }
+        const QString parentDir = extractParentDirQt(dirSeedPath);
+        const QString dirColor = hashDirColorQt(parentDir);
 
         QVariantMap item{
             {QStringLiteral("key"), key},
@@ -2379,6 +2529,10 @@ void PortmasterBackend::rebuildAppsCache() {
             {QStringLiteral("iconKey"), iconKey},
             {QStringLiteral("avatarColor"), avatarColor},
             {QStringLiteral("path"), path},
+            {QStringLiteral("parentDir"), parentDir},
+            {QStringLiteral("dirColor"), dirColor},
+            {QStringLiteral("createdTs"), createdTs},
+            {QStringLiteral("lastConnTs"), lastConnTs},
             {QStringLiteral("action"), defAct},
             {QStringLiteral("blockInternet"), appBlkNet},
             {QStringLiteral("vpnMode"), vpnMode},
@@ -3098,7 +3252,7 @@ void PortmasterBackend::updateAppPathPattern(const QString& scopedKey, const QSt
         false);
 }
 
-void PortmasterBackend::createProfile(const QString& name, const QString& path) {
+void PortmasterBackend::createProfile(const QString& name, const QString& path, const QString& description) {
     QString trimmedName = name.trimmed();
     QString trimmedPath = path.trimmed();
     if (trimmedName.isEmpty()) return;
@@ -3112,6 +3266,7 @@ void PortmasterBackend::createProfile(const QString& name, const QString& path) 
         {QStringLiteral("ID"), id},
         {QStringLiteral("Source"), QStringLiteral("local")},
         {QStringLiteral("Name"), trimmedName},
+        {QStringLiteral("Description"), description.trimmed()},
         {QStringLiteral("LinkedPath"), trimmedPath},
         {QStringLiteral("PresentationPath"), trimmedPath},
         {QStringLiteral("Fingerprints"), trimmedPath.isEmpty() ? QJsonArray{} : QJsonArray{fp}},
@@ -3133,6 +3288,13 @@ void PortmasterBackend::deleteProfile(const QString& scopedKey) {
 void PortmasterBackend::exportProfile(const QString& scopedKey) {
     QString clean = scopedKey;
     clean.remove(QStringLiteral("core:profiles/"));
+    if (m_demoMode) {
+        const QJsonObject p = m_profiles.value(scopedKey);
+        m_modalTitle = QStringLiteral("Export Profile: ") + clean;
+        m_modalBody = QString::fromUtf8(QJsonDocument(p).toJson(QJsonDocument::Indented));
+        emit modalChanged();
+        return;
+    }
     m_api->httpGet(QStringLiteral("/api/v1/sync/profile/export?id=") + QString::fromUtf8(QUrl::toPercentEncoding(clean)),
         [this, clean](int code, const QByteArray& body, const QString&) {
             if (code == 200) {
@@ -3143,8 +3305,154 @@ void PortmasterBackend::exportProfile(const QString& scopedKey) {
         });
 }
 
+void PortmasterBackend::exportProfiles(const QStringList& scopedKeys) {
+    QStringList targets = scopedKeys;
+    if (targets.isEmpty()) {
+        for (const QVariant& av : m_allAppsCache) {
+            const QVariantMap m = av.toMap();
+            if (!m.value(QStringLiteral("internal")).toBool()) {
+                targets.append(m.value(QStringLiteral("key")).toString());
+            }
+        }
+    }
+    if (targets.size() == 1) {
+        exportProfile(targets.first());
+        return;
+    }
+    QJsonArray arr;
+    for (const QString& k : targets) {
+        if (m_profiles.contains(k)) {
+            arr.append(m_profiles.value(k));
+        }
+    }
+    m_modalTitle = m_ru ? QStringLiteral("Экспорт профилей (%1)").arg(arr.size())
+                        : QStringLiteral("Export Profiles (%1)").arg(arr.size());
+    m_modalBody = QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Indented));
+    emit modalChanged();
+}
+
+void PortmasterBackend::mergeProfiles(const QString& newName, const QString& primaryKey, const QStringList& secondaryKeys) {
+    auto cleanId = [](QString k) {
+        k.remove(QStringLiteral("core:profiles/"));
+        return k;
+    };
+    const QString primary = cleanId(primaryKey);
+    QJsonArray fromArr;
+    for (const QString& s : secondaryKeys) {
+        const QString cs = cleanId(s);
+        if (!cs.isEmpty() && cs != primary) fromArr.append(cs);
+    }
+    if (primary.isEmpty() || fromArr.isEmpty()) return;
+
+    QJsonObject payload{
+        {QStringLiteral("name"), newName.trimmed()},
+        {QStringLiteral("to"), primary},
+        {QStringLiteral("from"), fromArr},
+    };
+    m_api->httpPost(QStringLiteral("/api/v1/profile/merge"), QJsonDocument(payload).toJson(QJsonDocument::Compact),
+        QStringLiteral("application/json"),
+        [this](int code, const QByteArray& body, const QString& err) {
+            if (code >= 200 && code < 300) {
+                emit toastMessage(
+                    m_ru ? QStringLiteral("Профили объединены") : QStringLiteral("Profiles Merged"),
+                    m_ru ? QStringLiteral("Выбранные профили объединены.") : QStringLiteral("Selected profiles have been merged."),
+                    false);
+                scheduleAppsRebuild();
+            } else {
+                emit toastMessage(
+                    m_ru ? QStringLiteral("Ошибка объединения") : QStringLiteral("Merge Failed"),
+                    err.isEmpty() ? QString::fromUtf8(body) : err,
+                    true);
+            }
+        });
+}
+
 void PortmasterBackend::importProfile(const QString& rawPayload) {
     m_api->httpPost(QStringLiteral("/api/v1/sync/profile/import?allowReplace=true"), rawPayload.toUtf8(), QStringLiteral("text/plain"), nullptr);
+}
+
+void PortmasterBackend::copyToClipboard(const QString& text) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return;
+    if (QClipboard* cb = QGuiApplication::clipboard()) {
+        cb->setText(trimmed);
+        emit toastMessage(
+            m_ru ? QStringLiteral("Скопировано") : QStringLiteral("Copied"),
+            trimmed,
+            false);
+    }
+}
+
+QVariantList PortmasterBackend::availableThemes() const {
+    QVariantList out;
+    for (const auto& spec : kQtThemes) {
+        out.append(QVariantMap{
+            {QStringLiteral("id"), QLatin1String(spec.id)},
+            {QStringLiteral("label"), QLatin1String(spec.label)},
+            {QStringLiteral("isLight"), spec.isLight},
+            {QStringLiteral("bg"), QLatin1String(spec.bg)},
+            {QStringLiteral("accent"), QLatin1String(spec.accent)},
+        });
+    }
+    return out;
+}
+
+void PortmasterBackend::setThemeId(const QString& id) {
+    QString resolved;
+    QVariantMap next = buildThemeMap(id, &resolved);
+    if (m_themeId == resolved && !m_themeMap.isEmpty()) return;
+    m_themeId = resolved;
+    m_themeMap = std::move(next);
+    if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("themeId"), m_themeId);
+    emit themeChanged();
+}
+
+void PortmasterBackend::setHideGraphs(bool v) {
+    if (m_hideGraphs == v) return;
+    m_hideGraphs = v;
+    if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("hideGraphs"), m_hideGraphs);
+    emit uiPrefsChanged();
+}
+
+void PortmasterBackend::setEntriesPerPage(int size) {
+    const int norm = size <= 0 ? 0 : qBound(10, size, 500);
+    if (m_entriesPerPage == norm) return;
+    m_entriesPerPage = norm;
+    if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("entriesPerPage"), m_entriesPerPage);
+    if (m_connModel) m_connModel->setPageSize(m_entriesPerPage);
+    emit uiPrefsChanged();
+}
+
+void PortmasterBackend::setSidebarWidth(int width) {
+    const int clamped = qBound(250, width, 560);
+    if (m_sidebarWidth == clamped) return;
+    m_sidebarWidth = clamped;
+    if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("sidebarWidth"), m_sidebarWidth);
+    emit uiPrefsChanged();
+}
+
+void PortmasterBackend::allowOrBlockConnectionGlobal(const QString& connId, bool allow) {
+    for (const auto& c : m_connections) {
+        if (c.id != connId) continue;
+        QString dom = c.domain.trimmed();
+        while (dom.startsWith('.')) dom.remove(0, 1);
+        while (dom.endsWith('.')) dom.chop(1);
+        const QString ip = c.ip.trimmed();
+        const bool domIsIp = !dom.isEmpty() && !QHostAddress(dom).isNull();
+        const QString pat = (dom.isEmpty() || domIsIp) ? (ip.isEmpty() ? dom : ip) : (QStringLiteral(".") + dom);
+        if (pat.isEmpty()) return;
+        const QString rule = QStringLiteral("%1 %2").arg(allow ? QStringLiteral("+") : QStringLiteral("-"), pat);
+        const QString cfgKey = (c.direction == QLatin1String("inbound"))
+            ? QStringLiteral("filter/serviceEndpoints")
+            : QStringLiteral("filter/endpoints");
+        promoteRuleToGlobal(cfgKey, rule);
+        emit toastMessage(
+            allow ? (m_ru ? QStringLiteral("Глобальное разрешение") : QStringLiteral("Global Rule Allowed"))
+                  : (m_ru ? QStringLiteral("Глобальная блокировка") : QStringLiteral("Global Rule Blocked")),
+            rule,
+            false);
+        return;
+    }
 }
 
 void PortmasterBackend::allowOrBlockConnection(const QString& connId, bool allow) {

@@ -13,19 +13,31 @@
   </div>
 </div>
 
-<div class="button-list" *ngIf="selectedItems.length === 0">
+<div class="button-list flex flex-row gap-2" *ngIf="selectedItems.length === 0 && !readonly && !hasPendingEmptyEntry()">
   <div class="dotted" *ngIf="!entries?.length && readonly">
     {{ 'cfg.noEntries' | t: undefined : ('' | i18nVersion) }}
   </div>
 
-  <button class="new-entry dotted cursor-pointer" (click)="addEntry()"
-    *ngIf="!readonly && (!entries?.length || entries[entries.length-1] !== '')">
-    <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 20 20" fill="currentColor">
+  <button type="button" class="new-entry new-entry-allow dotted cursor-pointer flex-1" (click)="addEntry('+')">
+    <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 mr-1 text-green-300" viewBox="0 0 20 20" fill="currentColor">
       <path fill-rule="evenodd"
         d="M10 5a1 1 0 011 1v3h3a1 1 0 110 2h-3v3a1 1 0 11-2 0v-3H6a1 1 0 110-2h3V6a1 1 0 011-1z" clip-rule="evenodd" />
     </svg>
-    <span>{{ 'cfg.addRule' | t: undefined : ('' | i18nVersion) }}</span>
+    <span>{{ 'cfg.addAllowRule' | t: undefined : ('' | i18nVersion) }}</span>
   </button>
+
+  <button type="button" class="new-entry new-entry-block dotted cursor-pointer flex-1" (click)="addEntry('-')">
+    <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 mr-1 text-red-300" viewBox="0 0 20 20" fill="currentColor">
+      <path fill-rule="evenodd" d="M4 10a1 1 0 011-1h10a1 1 0 110 2H5a1 1 0 01-1-1z" clip-rule="evenodd" />
+    </svg>
+    <span>{{ 'cfg.addBlockRule' | t: undefined : ('' | i18nVersion) }}</span>
+  </button>
+</div>
+
+<div class="button-list" *ngIf="selectedItems.length === 0 && !entries?.length && readonly">
+  <div class="dotted">
+    {{ 'cfg.noEntries' | t: undefined : ('' | i18nVersion) }}
+  </div>
 </div>
 
 <div class="flex justify-end button-list" *ngIf="selectedItems.length > 0">

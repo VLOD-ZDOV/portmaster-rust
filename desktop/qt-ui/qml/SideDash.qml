@@ -4,7 +4,7 @@ import QtQuick.Layouts
 
 Rectangle {
     id: root
-    color: "#121213"
+    color: pm.theme.bg || "#121213"
 
     signal openDashboard()
     signal openApp(string key)
@@ -12,10 +12,14 @@ Rectangle {
     signal openXray()
     signal openNetworkSettings()
     signal openChartDetail(string title)
+    signal openCreateProfile()
+    signal openImportProfile()
 
     property string scoutSearch: ""
     property string scoutFilter: "all" // "all" | "xray" | "direct" | "blocked"
-    property string scoutSort: "active" // "active" | "xray" | "direct" | "blocked" | "name" | "traffic"
+    property string scoutSort: "active" // "active" | "recent" | "added" | "xray" | "direct" | "blocked" | "name" | "traffic"
+    property bool scoutDesc: false
+    property bool showAllRegistered: true
     property var scoutAppsByKey: ({})
     property int scoutRev: 0
 
@@ -24,6 +28,8 @@ Rectangle {
     }
 
     function sortLabel() {
+        if (scoutSort === "recent") return pm.isRu ? "Недавние" : "Recent"
+        if (scoutSort === "added") return pm.isRu ? "Добавлены" : "Added"
         if (scoutSort === "xray") return "Xray"
         if (scoutSort === "direct") return pm.isRu ? "Инет" : "Net"
         if (scoutSort === "blocked") return pm.isRu ? "Блок" : "Blocked"
@@ -36,10 +42,11 @@ Rectangle {
         if (!activeAppsList) return
         var q = root.scoutSearch
         var flt = root.scoutFilter
-        var src = pm.activeApps || []
+        var src = root.showAllRegistered ? (pm.allApps || []) : (pm.activeApps || [])
         var out = []
         for (var i = 0; i < src.length; i++) {
             var a = src[i]
+            if (a.internal && pm.settingsExpertise < 2) continue
             if (q !== "" &&
                 (a.name || "").toLowerCase().indexOf(q) < 0 &&
                 (a.path || "").toLowerCase().indexOf(q) < 0 &&
@@ -50,28 +57,35 @@ Rectangle {
             out.push(a)
         }
         var srt = root.scoutSort
+        var dirMul = root.scoutDesc ? -1 : 1
         out.sort(function(a, b) {
-            if (srt === "xray") {
-                var dx = (b.xrayCount || 0) - (a.xrayCount || 0)
-                if (dx !== 0) return dx
+            var cmp = 0
+            if (srt === "recent") {
+                var aLive = ((a.alive || 0) > 0 || (a.sessionConns || 0) > 0) ? 1 : 0
+                var bLive = ((b.alive || 0) > 0 || (b.sessionConns || 0) > 0) ? 1 : 0
+                if (aLive !== bLive) cmp = bLive - aLive
+                else cmp = (b.lastConnTs || 0) - (a.lastConnTs || 0)
+            } else if (srt === "added") {
+                cmp = (b.createdTs || 0) - (a.createdTs || 0)
+            } else if (srt === "xray") {
+                cmp = (b.xrayCount || 0) - (a.xrayCount || 0)
             } else if (srt === "direct") {
-                var dd = (b.directCount || 0) - (a.directCount || 0)
-                if (dd !== 0) return dd
+                cmp = (b.directCount || 0) - (a.directCount || 0)
             } else if (srt === "blocked") {
-                var db = (b.blockedCount || 0) - (a.blockedCount || 0)
-                if (db !== 0) return db
+                cmp = (b.blockedCount || 0) - (a.blockedCount || 0)
             } else if (srt === "traffic") {
-                var dt = ((b.rxBytes || 0) + (b.txBytes || 0)) - ((a.rxBytes || 0) + (a.txBytes || 0))
-                if (dt !== 0) return dt
+                cmp = ((b.rxBytes || 0) + (b.txBytes || 0)) - ((a.rxBytes || 0) + (a.txBytes || 0))
             } else if (srt === "name") {
-                return (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
+                cmp = (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
             } else {
                 var da = (b.alive || 0) - (a.alive || 0)
-                if (da !== 0) return da
-                var ds = (b.sessionConns || 0) - (a.sessionConns || 0)
-                if (ds !== 0) return ds
+                if (da !== 0) cmp = da
+                else cmp = (b.sessionConns || 0) - (a.sessionConns || 0)
             }
-            return (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
+            if (cmp === 0) {
+                cmp = (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
+            }
+            return cmp * dirMul
         })
 
         var byKey = {}
@@ -119,6 +133,8 @@ Rectangle {
     onScoutSearchChanged: rebuildScoutModel(true)
     onScoutFilterChanged: rebuildScoutModel(true)
     onScoutSortChanged: rebuildScoutModel(true)
+    onScoutDescChanged: rebuildScoutModel(true)
+    onShowAllRegisteredChanged: rebuildScoutModel(true)
 
     Connections {
         target: pm
@@ -127,43 +143,47 @@ Rectangle {
 
     Rectangle {
         anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
-        width: 1; color: "#2c2c2c"
+        width: 1; color: pm.theme.border || "#2c2c2c"
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 12
-        spacing: 10
+        anchors.margins: 10
+        spacing: 8
 
-        // 1. 1:1 Angular Security Lock Shield & Clean Subtitle (Click opens Dashboard)
-        Item {
+        // 1. Compact Header + Quick Profile Actions (Shield moved to top nav bar)
+        RowLayout {
             Layout.fillWidth: true
-            height: 112
+            spacing: 6
 
-            ColumnLayout {
-                anchors.centerIn: parent
-                spacing: 0
-
-                SecurityShield {
-                    Layout.alignment: Qt.AlignHCenter
-                    width: 88
-                    height: 88
-                    cutoutColor: "#121213"
-                }
-
-                Label {
-                    Layout.alignment: Qt.AlignHCenter
-                    text: !pm.connected ? pm.t("dash.offline", pm.lang) : (pm.paused ? pm.t("dash.paused", pm.lang) : pm.t("dash.protected", pm.lang))
-                    color: "#e8e8ee"
-                    font.pixelSize: 14
-                    font.weight: Font.Light
-                }
+            Label {
+                text: !pm.connected ? pm.t("dash.offline", pm.lang) : (pm.paused ? pm.t("dash.paused", pm.lang) : pm.t("dash.protected", pm.lang))
+                color: !pm.connected ? "#e01d1d" : (pm.paused ? "#e9d81d" : (pm.theme.textPrimary || "#e8e8ee"))
+                font.pixelSize: 12; font.bold: true
+                Layout.fillWidth: true
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openDashboard() }
             }
 
-            MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.openDashboard()
+            Rectangle {
+                height: 22; width: 22; radius: 4
+                color: pm.theme.card || "#1d1d21"; border.color: pm.theme.border || "#2c2c32"
+                Label { anchors.centerIn: parent; text: "+"; color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12; font.bold: true }
+                ToolTip.visible: sdCrMa.containsMouse; ToolTip.text: pm.t("apps.newProfile", pm.lang); ToolTip.delay: 300
+                MouseArea { id: sdCrMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openCreateProfile() }
+            }
+            Rectangle {
+                height: 22; width: 22; radius: 4
+                color: pm.theme.card || "#1d1d21"; border.color: pm.theme.border || "#2c2c32"
+                Label { anchors.centerIn: parent; text: "↓"; color: pm.theme.accent || "#89b7ff"; font.pixelSize: 11; font.bold: true }
+                ToolTip.visible: sdImMa.containsMouse; ToolTip.text: pm.t("apps.import", pm.lang); ToolTip.delay: 300
+                MouseArea { id: sdImMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openImportProfile() }
+            }
+            Rectangle {
+                height: 22; width: 22; radius: 4
+                color: pm.theme.card || "#1d1d21"; border.color: pm.theme.border || "#2c2c32"
+                Label { anchors.centerIn: parent; text: "↑"; color: pm.theme.textSecondary || "#cacaca"; font.pixelSize: 11; font.bold: true }
+                ToolTip.visible: sdExMa.containsMouse; ToolTip.text: pm.t("app.export", pm.lang); ToolTip.delay: 300
+                MouseArea { id: sdExMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.exportProfiles([]) }
             }
         }
 
@@ -260,11 +280,12 @@ Rectangle {
 
         // 3. Live Green (Allowed) / Red (Blocked) Connections Sparkline Graph
         Rectangle {
+            visible: !pm.hideGraphs
             Layout.fillWidth: true
             height: 68
             radius: 5
-            color: "#18191d"
-            border.color: chartHoverMa.containsMouse ? "#3e4252" : "#262830"
+            color: pm.theme.surface || "#18191d"
+            border.color: chartHoverMa.containsMouse ? (pm.theme.borderStrong || "#3e4252") : (pm.theme.border || "#262830")
 
             ColumnLayout {
                 anchors.fill: parent
@@ -406,11 +427,30 @@ Rectangle {
             }
         }
 
-        // 4. Network Scout (Session / Live Active Apps + Blue/Green/Red Counters & Filters)
+        // 4. Network Scout (All or Live Active Apps + Blue/Green/Red Counters & Filters)
         RowLayout {
             Layout.fillWidth: true
             spacing: 4
-            Label { text: pm.t("apps.active", pm.lang).toUpperCase(); color: "#888888"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true }
+            Label {
+                text: (root.showAllRegistered ? pm.t("apps.all", pm.lang) : pm.t("apps.active", pm.lang)).toUpperCase()
+                color: pm.theme.textMuted || "#888888"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true
+            }
+            Rectangle {
+                height: 18; radius: 3
+                color: root.showAllRegistered ? (pm.theme.accentBg || "#173252") : (pm.theme.card || "#1d1d21")
+                border.color: root.showAllRegistered ? (pm.theme.accent || "#4e97fa") : (pm.theme.border || "#2f3038")
+                implicitWidth: sdAllLbl.implicitWidth + 8
+                Label {
+                    id: sdAllLbl; anchors.centerIn: parent
+                    text: pm.isRu ? "Все" : "All"
+                    color: root.showAllRegistered ? (pm.theme.textPrimary || "#ffffff") : (pm.theme.textMuted || "#7e808a")
+                    font.pixelSize: 9; font.bold: root.showAllRegistered
+                }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: root.showAllRegistered = !root.showAllRegistered
+                }
+            }
             Rectangle {
                 height: 18; radius: 3
                 color: pm.onlyNowApps ? "#173252" : "#1d1d21"
@@ -516,6 +556,8 @@ Rectangle {
                     Repeater {
                         model: [
                             { id: "active",  label: pm.isRu ? "Активные" : "Active" },
+                            { id: "recent",  label: pm.isRu ? "Недавние подключения" : "Recently Connected" },
+                            { id: "added",   label: pm.isRu ? "Дата добавления" : "Date Added" },
                             { id: "xray",    label: "Xray" },
                             { id: "direct",  label: pm.isRu ? "Интернет" : "Internet" },
                             { id: "blocked", label: pm.isRu ? "Блокированные" : "Blocked" },
@@ -535,6 +577,19 @@ Rectangle {
                     }
                 }
             }
+            Rectangle {
+                height: 22; width: 22; radius: 3
+                color: pm.theme.card || "#1d1e24"
+                border.color: root.scoutDesc ? (pm.theme.accent || "#4e97fa") : (pm.theme.border || "#2e313d")
+                Label {
+                    anchors.centerIn: parent
+                    text: root.scoutDesc ? "↓" : "↑"
+                    color: root.scoutDesc ? (pm.theme.accent || "#89b7ff") : (pm.theme.textSecondary || "#9e9ea6")
+                    font.pixelSize: 11; font.bold: true
+                }
+                ToolTip.visible: revSortMa.containsMouse; ToolTip.text: pm.isRu ? "Обратить сортировку" : "Reverse sort"; ToolTip.delay: 300
+                MouseArea { id: revSortMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.scoutDesc = !root.scoutDesc }
+            }
         }
 
         ListView {
@@ -553,10 +608,12 @@ Rectangle {
                     var _r = root.scoutRev
                     return root.scoutAppsByKey[model.appKey] || ({})
                 }
+                readonly property bool isAppBlocked: !!(appItem.blockInternet || appItem.action === "block")
                 width: ListView.view.width
-                height: 38
+                height: (appItem.path || "") !== "" ? 46 : 38
                 radius: 4
-                color: appScoutMa.containsMouse ? "#292929" : "#202020"
+                color: appScoutMa.containsMouse ? (pm.theme.cardHover || "#292929") : (pm.theme.card || "#202020")
+                border.color: pm.theme.border || "transparent"
                 RowLayout {
                     anchors.fill: parent; anchors.margins: 7; spacing: 6
                     Rectangle {
@@ -577,13 +634,38 @@ Rectangle {
                         }
                     }
                     ColumnLayout {
-                        Layout.fillWidth: true; spacing: 0
-                        Label { text: appItem.name || ""; color: "#f0f0f5"; font.pixelSize: 11; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
+                        Layout.fillWidth: true; spacing: 1
+                        Label { text: appItem.name || ""; color: pm.theme.textPrimary || "#f0f0f5"; font.pixelSize: 11; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
                         Label {
-                            readonly property bool isBlocked: !!(appItem.blockInternet || appItem.action === "block") && !appItem.effectiveVpn
-                            text: isBlocked ? (pm.isRu ? "Блок" : "Blocked") : (appItem.effectiveVpn ? "Xray" : (pm.isRu ? "Прямо" : "Direct"))
-                            color: isBlocked ? "#e01d1d" : (appItem.effectiveVpn ? "#4e97fa" : "#1de966")
-                            font.pixelSize: 9
+                            visible: (appItem.path || "") !== ""
+                            text: appItem.path || ""
+                            color: pm.theme.textMuted || "#76767e"; font.pixelSize: 9; elide: Text.ElideMiddle; Layout.fillWidth: true
+                        }
+                    }
+                    Rectangle {
+                        z: 2
+                        height: 20; radius: 3
+                        color: isAppBlocked ? "#7a1515" : "#154428"
+                        border.color: isAppBlocked ? "#e01d1d" : "#226b3f"
+                        implicitWidth: sdBlkLbl.implicitWidth + 10
+                        Label {
+                            id: sdBlkLbl; anchors.centerIn: parent
+                            text: isAppBlocked ? (pm.isRu ? "Блок" : "Block") : (pm.isRu ? "Разр." : "Allow")
+                            color: isAppBlocked ? "#ffd0d0" : "#8cf5b0"
+                            font.pixelSize: 9; font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: function(m) {
+                                m.accepted = true
+                                var ak = appItem.key || model.appKey
+                                if (!ak) return
+                                if (appItem.action === "block" && !appItem.blockInternet) {
+                                    pm.setAppAction(ak, "permit")
+                                } else {
+                                    pm.setAppSetting(ak, "filter/blockInternet", !appItem.blockInternet)
+                                }
+                            }
                         }
                     }
                     Row {
@@ -606,15 +688,11 @@ Rectangle {
                             implicitWidth: bcLbl.implicitWidth + 7
                             Label { id: bcLbl; anchors.centerIn: parent; text: appItem.blockedCount || 0; color: "#f03c3c"; font.pixelSize: 9; font.bold: true; font.family: "monospace" }
                         }
-                        Rectangle {
-                            visible: (appItem.xrayCount || 0) === 0 && (appItem.directCount || 0) === 0 && (appItem.blockedCount || 0) === 0
-                            width: 22; height: 18; radius: 3; color: "#2c2c2c"
-                            Label { anchors.centerIn: parent; text: appItem.alive || 0; color: "#ababab"; font.pixelSize: 9; font.family: "monospace" }
-                        }
                     }
                 }
                 MouseArea {
                     id: appScoutMa
+                    z: -1
                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: root.openApp(appItem.key || model.appKey)
                 }

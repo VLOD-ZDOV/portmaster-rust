@@ -1,4 +1,4 @@
-<div class="grid grid-cols-2 gap-2">
+<div *ngIf="!disableGraphs" class="grid grid-cols-2 gap-2">
   <app-dashboard-widget [label]="'app.connections' | t: undefined : ('' | i18nVersion)" style="min-height: 400px;">
     <sfng-netquery-line-chart [data]="connectionChart"></sfng-netquery-line-chart>
   </app-dashboard-widget>
@@ -10,4 +10,7 @@
   <app-dashboard-widget [label]="'app.countries' | t: undefined : ('' | i18nVersion)" beta="true" style="min-height: 400px">
     <sfng-netquery-circular-bar-chart class="block w-full h-full" [data]="countryData" [config]="countryBarConfig"></sfng-netquery-circular-bar-chart>
   </app-dashboard-widget>
+</div>
+<div *ngIf="disableGraphs" class="p-4 text-xs text-secondary bg-gray-200 rounded">
+  {{ 'settings.graphsDisabledNotice' | t: undefined : ('' | i18nVersion) }}
 </div>

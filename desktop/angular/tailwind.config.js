@@ -10,17 +10,17 @@ module.exports = {
       transparent: "transparent",
       current: "currentColor",
       white: "#ffffff",
-      background: "#121213",
+      background: "rgb(var(--background-rgb) / <alpha-value>)",
 
       gray: {
-        100: "#131111",
-        200: "#1b1b1b",
-        300: "#222222",
-        400: "#2c2c2c",
-        500: "#474747",
-        600: "#888888",
-        700: "#ababab",
-        DEFAULT: "#ababab",
+        100: "rgb(var(--gray-100-rgb) / <alpha-value>)",
+        200: "rgb(var(--gray-200-rgb) / <alpha-value>)",
+        300: "rgb(var(--gray-300-rgb) / <alpha-value>)",
+        400: "rgb(var(--gray-400-rgb) / <alpha-value>)",
+        500: "rgb(var(--gray-500-rgb) / <alpha-value>)",
+        600: "rgb(var(--gray-600-rgb) / <alpha-value>)",
+        700: "rgb(var(--gray-700-rgb) / <alpha-value>)",
+        DEFAULT: "rgb(var(--gray-700-rgb) / <alpha-value>)",
       },
 
       green: {
@@ -70,7 +70,7 @@ module.exports = {
       },
 
       blue: {
-        DEFAULT: "#4e97fa",
+        DEFAULT: "rgb(var(--info-blue-rgb) / <alpha-value>)",
       },
 
       // Legacy color definitions
@@ -100,9 +100,9 @@ module.exports = {
     },
     textColor: (theme) => {
       return {
-        primary: theme("colors.white"),
-        secondary: theme("colors.gray.700"),
-        tertiary: theme("colors.gray.600"),
+        primary: "rgb(var(--text-primary-rgb) / <alpha-value>)",
+        secondary: "rgb(var(--text-secondary-rgb) / <alpha-value>)",
+        tertiary: "rgb(var(--text-tertiary-rgb) / <alpha-value>)",
 
         ...theme("colors"),
       };

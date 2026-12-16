@@ -436,36 +436,55 @@ export class NetqueryHelper {
 
   /**
    * @private
-   * Creates a new "block domain" outgoing rules
+   * Creates a new "block domain" outgoing/inbound rule (or global rule on Ctrl+Click).
    */
-  blockAll(domain: string, conn: NetqueryConnection) {
-    /* Deactivate until exact behavior is specified.
-    if (this.isDomainBlocked(domain)) {
-      this.actionIndicator.info(domain + ' already blocked')
-      return;
-    }
-    */
-
+  blockAll(domain: string, conn: NetqueryConnection, event?: MouseEvent) {
     domain = domain.replace(/\.+$/, '');
     const newRule = `- ${domain}`;
-    this.updateRules(newRule, true, conn)
+    if (event?.ctrlKey) {
+      this.updateGlobalRules(newRule, true, conn);
+      return;
+    }
+    this.updateRules(newRule, true, conn);
   }
 
   /**
    * @private
-   * Removes a "block domain" rule from the outgoing rules
+   * Creates a new "allow domain" outgoing/inbound rule (or global rule on Ctrl+Click).
    */
-  unblockAll(domain: string, conn: NetqueryConnection) {
-    /* Deactivate until exact behavior is specified.
-    if (!this.isDomainBlocked(domain)) {
-      this.actionIndicator.info(domain + ' already allowed')
-      return;
-    }
-    */
-
+  unblockAll(domain: string, conn: NetqueryConnection, event?: MouseEvent) {
     domain = domain.replace(/\.+$/, '');
     const newRule = `+ ${domain}`;
+    if (event?.ctrlKey) {
+      this.updateGlobalRules(newRule, true, conn);
+      return;
+    }
     this.updateRules(newRule, true, conn);
+  }
+
+  private updateGlobalRules(newRule: string, add: boolean, conn: NetqueryConnection) {
+    const key = conn.direction === 'inbound' ? 'filter/serviceEndpoints' : 'filter/endpoints';
+    this.configService.get(key)
+      .pipe(
+        switchMap(setting => {
+          let rules: string[] = Array.isArray(setting?.Value)
+            ? [...(setting.Value as string[])]
+            : (Array.isArray(setting?.DefaultValue) ? [...(setting.DefaultValue as string[])] : []);
+          rules = rules.filter(rule => rule !== newRule);
+          if (add) {
+            rules.unshift(newRule);
+          }
+          return this.configService.save(key, rules);
+        })
+      )
+      .subscribe({
+        next: () => {
+          this.actionIndicator.success('Global Rules Updated', `Added global rule: ${newRule}`);
+        },
+        error: err => {
+          this.actionIndicator.error('Failed to update global rules', JSON.stringify(err));
+        }
+      });
   }
 
   /**

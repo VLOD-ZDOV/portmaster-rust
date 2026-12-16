@@ -116,7 +116,7 @@
     </div>
   </app-dashboard-widget>
 
-  <app-dashboard-widget id="charts">
+  <app-dashboard-widget id="charts" *ngIf="!disableGraphs">
     <div class="mini-stats-list">
       <div class="mini-stat">
         <div class="mini-stat-label" routerLink="/monitor">
@@ -227,7 +227,7 @@
     </div>
   </app-dashboard-widget>
 
-  <app-dashboard-widget class="flex-grow" id="bwvis-bar" [ngStyle]="{minHeight: featureBw ? '400px' : 'unset'}" [label]="'dash.topConsumers' | t: undefined : ('' | i18nVersion)" beta="true">
+  <app-dashboard-widget *ngIf="!disableGraphs" class="flex-grow" id="bwvis-bar" [ngStyle]="{minHeight: featureBw ? '400px' : 'unset'}" [label]="'dash.topConsumers' | t: undefined : ('' | i18nVersion)" beta="true">
     <sfng-netquery-circular-bar-chart *ngIf="featureBw" class="block w-full h-full" [data]="bandwidthBarData" [config]="bandwidthBarConfig" (stackClick)="openProfile($event)"></sfng-netquery-circular-bar-chart>
 
     <span *ngIf="!featureBw"
@@ -236,7 +236,7 @@
     </span>
   </app-dashboard-widget>
 
-  <app-dashboard-widget class="flex-grow" id="bwvis-line" [ngStyle]="{minHeight: featureBw ? '400px' : 'unset'}" [label]="'dash.bwUsage' | t: undefined : ('' | i18nVersion)" beta="true">
+  <app-dashboard-widget *ngIf="!disableGraphs" class="flex-grow" id="bwvis-line" [ngStyle]="{minHeight: featureBw ? '400px' : 'unset'}" [label]="'dash.bwUsage' | t: undefined : ('' | i18nVersion)" beta="true">
     <sfng-netquery-line-chart class="block w-full h-full" *ngIf="featureBw" [data]="bandwidthLineChart" [config]="bwChartConfig"></sfng-netquery-line-chart>
 
     <span *ngIf="!featureBw"

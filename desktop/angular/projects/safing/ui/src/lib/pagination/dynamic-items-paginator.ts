@@ -9,6 +9,7 @@ export interface Datasource<T> {
 
 export class DynamicItemsPaginator<T> implements Pagination<T> {
   private _total = 0;
+  private _totalItems = 0;
   private _pageNumber$ = new BehaviorSubject<number>(1);
   private _pageItems$ = new BehaviorSubject<T[]>([]);
   private _pageLoading$ = new BehaviorSubject<boolean>(false);
@@ -28,10 +29,23 @@ export class DynamicItemsPaginator<T> implements Pagination<T> {
 
   constructor(
     private source: Datasource<T>,
-    public readonly pageSize = 25,
+    public pageSize = 25,
   ) { }
 
+  setPageSize(size: number) {
+    const next = Math.max(1, Math.round(size || 25));
+    if (next === this.pageSize) {
+      return;
+    }
+    this.pageSize = next;
+    this._total = Math.ceil(this._totalItems / this.pageSize);
+    if (this._totalItems > 0) {
+      this.openPage(1);
+    }
+  }
+
   reset(newTotal: number) {
+    this._totalItems = newTotal;
     this._total = Math.ceil(newTotal / this.pageSize);
     this.openPage(1);
   }
@@ -39,6 +53,7 @@ export class DynamicItemsPaginator<T> implements Pagination<T> {
   /** Clear resets the current total and emits an empty item set. */
   clear() {
     this._total = 0;
+    this._totalItems = 0;
     this._pageItems$.next([]);
     this._pageNumber$.next(1);
     this._pageSubscription.unsubscribe();

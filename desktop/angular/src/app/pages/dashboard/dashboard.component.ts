@@ -14,6 +14,7 @@ import { BytesPipe } from "src/app/shared/pipes/bytes.pipe";
 import { HttpErrorResponse } from "@angular/common/http";
 import { I18nService } from 'src/i18n';
 import { XrayService } from 'src/app/shared/xray';
+import { UiPreferencesService } from 'src/app/services';
 
 interface BlockedProfile {
   profileID: string;
@@ -72,6 +73,9 @@ export class DashboardPageComponent implements OnInit, AfterViewInit {
   private readonly router = inject(Router);
   private readonly configService = inject(ConfigService);
   private readonly xrayService = inject(XrayService);
+  private readonly uiPrefs = inject(UiPreferencesService);
+
+  disableGraphs = this.uiPrefs.disableGraphs;
 
   readonly xrayStatus$ = this.xrayService.status$;
   spnEnabled = false;
@@ -281,6 +285,13 @@ export class DashboardPageComponent implements OnInit, AfterViewInit {
   }
 
   async ngOnInit() {
+    this.uiPrefs.disableGraphs$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(disabled => {
+        this.disableGraphs = disabled;
+        this.cdr.markForCheck();
+      });
+
     // Chart series labels are captured once in the config object; rebuild them
     // on language change so the chart redraws with translated labels.
     this.i18n.language$

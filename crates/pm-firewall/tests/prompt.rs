@@ -386,3 +386,33 @@ fn cancel_is_not_a_decision() {
     // The handler ignores the cancel action.
     assert!(env.saved.lock().expect("lock").is_empty());
 }
+
+#[test]
+fn throttles_desktop_notifications_per_profile_within_cooldown() {
+    let env = FakeEnv::new(Some(profile()));
+
+    let mut first = connection(false, "one.example.com", "1.1.1.1");
+    let h1 = create_prompt(&mut first, as_env(&env)).expect("first prompt");
+    assert!(h1.snapshot().show_on_system);
+
+    let mut second = connection(false, "two.example.com", "1.1.1.2");
+    let h2 = create_prompt(&mut second, as_env(&env)).expect("second prompt");
+    assert!(!h2.snapshot().show_on_system);
+
+    // A different profile still gets its own desktop notification.
+    let other_env = Arc::new(FakeEnv {
+        notifications: Arc::clone(&env.notifications),
+        profile: Some(PromptProfile {
+            source: "local".to_string(),
+            id: "profile-2".to_string(),
+            name: "Curl".to_string(),
+            linked_path: "/usr/bin/curl".to_string(),
+        }),
+        timeout: 60,
+        system_notifications: true,
+        saved: Mutex::new(Vec::new()),
+    });
+    let mut third = connection(false, "three.example.com", "1.1.1.3");
+    let h3 = create_prompt(&mut third, as_env(&other_env)).expect("other profile prompt");
+    assert!(h3.snapshot().show_on_system);
+}

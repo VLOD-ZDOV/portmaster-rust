@@ -4,6 +4,9 @@ import { SfngDialogService } from '@safing/ui';
 import { Subscription } from "rxjs";
 import { ProcessDetailsDialogComponent } from '../../process-details-dialog';
 import { NetqueryHelper } from "../connection-helper.service";
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop";
+import { DestroyRef } from "@angular/core";
+import { UiPreferencesService } from "src/app/services";
 import { BytesPipe } from "../../pipes/bytes.pipe";
 import { formatDuration } from "../../pipes";
 
@@ -21,6 +24,10 @@ export class SfngNetqueryConnectionDetailsComponent implements OnInit, OnDestroy
   private readonly dialog = inject(SfngDialogService)
   private readonly cdr = inject(ChangeDetectorRef)
   private readonly netquery = inject(Netquery)
+  private readonly uiPrefs = inject(UiPreferencesService)
+  private readonly destroyRef = inject(DestroyRef)
+
+  disableGraphs = this.uiPrefs.disableGraphs;
 
   @Input()
   conn: NetqueryConnection | null = null;
@@ -84,6 +91,13 @@ export class SfngNetqueryConnectionDetailsComponent implements OnInit, OnDestroy
   }
 
   ngOnInit() {
+    this.uiPrefs.disableGraphs$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe(disabled => {
+        this.disableGraphs = disabled;
+        this.cdr.markForCheck();
+      });
+
     this._subscription = this.helper.refresh.subscribe(() => {
       this.updateConnectionNotice();
       this.loadBandwidthChart();

@@ -10,6 +10,54 @@ Item {
     property string expandedId: ""
     property real savedConnY: 0
     property bool resetConnScroll: false
+    property bool groupByDomain: false
+    property var expandedDomains: ({})
+    property var groupedDomains: []
+
+    function rebuildDomainGroups() {
+        if (!groupByDomain) {
+            groupedDomains = []
+            return
+        }
+        var map = {}
+        var order = []
+        var cnt = pm.connectionsModel.count
+        for (var i = 0; i < cnt; i++) {
+            var idx = pm.connectionsModel.index(i, 0)
+            var dom = pm.connectionsModel.data(idx, 259) || "" // TargetRole
+            if (dom === "") dom = "-"
+            var verdict = pm.connectionsModel.data(idx, 267) || "" // VerdictRole
+            var isBlk = (verdict === "block" || verdict === "drop" || verdict === "failed")
+            if (!map[dom]) {
+                map[dom] = { domain: dom, total: 0, blocked: 0, allowed: 0, items: [] }
+                order.push(map[dom])
+            }
+            map[dom].total++
+            if (isBlk) map[dom].blocked++
+            else map[dom].allowed++
+            map[dom].items.push({
+                connId: pm.connectionsModel.data(idx, 257),
+                ip: pm.connectionsModel.data(idx, 261),
+                port: pm.connectionsModel.data(idx, 262),
+                proto: pm.connectionsModel.data(idx, 263),
+                country: pm.connectionsModel.data(idx, 264),
+                app: pm.connectionsModel.data(idx, 265),
+                profileKey: pm.connectionsModel.data(idx, 258),
+                verdict: verdict,
+                tunneled: pm.connectionsModel.data(idx, 268),
+                bytes: pm.connectionsModel.data(idx, 271),
+                timeStr: pm.connectionsModel.data(idx, 275)
+            })
+        }
+        groupedDomains = order
+    }
+
+    onGroupByDomainChanged: rebuildDomainGroups()
+    Connections {
+        target: pm.connectionsModel
+        function onModelReset() { if (root.groupByDomain) root.rebuildDomainGroups() }
+        function onDataChanged() { if (root.groupByDomain) root.rebuildDomainGroups() }
+    }
 
     function applySearch(q) {
         root.resetConnScroll = true
@@ -29,18 +77,18 @@ Item {
 
             Label {
                 text: pm.t("mon.title", pm.lang)
-                color: "#ffffff"
+                color: pm.theme.textPrimary || "#ffffff"
                 font.pixelSize: 20
                 font.bold: true
             }
 
             Rectangle {
-                height: 22; radius: 11; color: "#222328"
+                height: 22; radius: 11; color: pm.theme.card || "#222328"
                 implicitWidth: cntLbl.implicitWidth + 16
                 Label {
                     id: cntLbl; anchors.centerIn: parent
-                    text: pm.connectionsModel.count + " / " + pm.connectionsTotal + (pm.historyLoading ? " ↻" : "")
-                    color: pm.historyLoading ? "#89b7ff" : "#9e9ea6"; font.pixelSize: 11
+                    text: pm.connectionsModel.count + " / " + pm.connectionsModel.totalFilteredCount + (pm.historyLoading ? " ↻" : "")
+                    color: pm.historyLoading ? "#89b7ff" : (pm.theme.textSecondary || "#9e9ea6"); font.pixelSize: 11
                 }
             }
 
@@ -108,7 +156,24 @@ Item {
             }
 
             Rectangle {
-                width: 24; height: 22; radius: 4; color: "#1c1d22"; border.color: "#2c2e38"
+                height: 22; radius: 4
+                color: root.groupByDomain ? (pm.theme.accentBg || "#1c3354") : (pm.theme.card || "#1c1c1e")
+                border.color: root.groupByDomain ? (pm.theme.accent || "#4e97fa") : (pm.theme.border || "#2a2a2e")
+                implicitWidth: grpDomLbl.implicitWidth + 12
+                Label {
+                    id: grpDomLbl; anchors.centerIn: parent
+                    text: pm.isRu ? "Групп. домен" : "Group Domain"
+                    color: root.groupByDomain ? "#89b7ff" : (pm.theme.textMuted || "#888894")
+                    font.pixelSize: 10; font.bold: root.groupByDomain
+                }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: root.groupByDomain = !root.groupByDomain
+                }
+            }
+
+            Rectangle {
+                width: 24; height: 22; radius: 4; color: pm.theme.card || "#1c1d22"; border.color: pm.theme.border || "#2c2e38"
                 Label { anchors.centerIn: parent; text: "↻"; color: "#89b7ff"; font.pixelSize: 12; font.bold: true }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.refreshHistory() }
             }
@@ -242,11 +307,12 @@ Item {
 
         // Green (Allowed) / Red (Blocked) Live Connections or Traffic Graph Strip
         Rectangle {
+            visible: !pm.hideGraphs
             Layout.fillWidth: true
             height: 104
             radius: 6
-            color: "#16171a"
-            border.color: "#24262e"
+            color: pm.theme.surfaceAlt || "#16171a"
+            border.color: pm.theme.border || "#24262e"
 
             ColumnLayout {
                 anchors.fill: parent
@@ -283,19 +349,115 @@ Item {
         Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            color: "#161618"
+            color: pm.theme.surfaceAlt || "#161618"
             radius: 6
-            border.color: "#242428"
+            border.color: pm.theme.border || "#242428"
 
             ColumnLayout {
                 anchors.fill: parent
                 spacing: 0
 
+                // Grouped by Domain View (Ctrl+Click on folded header copies domain without unfolding)
+                ListView {
+                    visible: root.groupByDomain
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    spacing: 4
+                    model: root.groupedDomains
+                    ScrollBar.vertical: PmScrollBar {}
+                    PmWheelHelper {}
+                    delegate: Rectangle {
+                        width: ListView.view.width
+                        property bool isOpen: !!root.expandedDomains[modelData.domain]
+                        implicitHeight: grpCol.implicitHeight + 10
+                        radius: 4
+                        color: pm.theme.card || "#1b1b1e"
+                        border.color: pm.theme.border || "#26262b"
+                        ColumnLayout {
+                            id: grpCol
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                            anchors.margins: 6
+                            spacing: 4
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label { text: isOpen ? "▾" : "▸"; color: pm.theme.textMuted || "#888894"; font.pixelSize: 11 }
+                                Label {
+                                    text: modelData.domain
+                                    color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12; font.bold: true
+                                    elide: Text.ElideRight; Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    height: 18; radius: 3; color: "#134e2a"
+                                    implicitWidth: gaLbl.implicitWidth + 10
+                                    Label { id: gaLbl; anchors.centerIn: parent; text: modelData.allowed + " OK"; color: "#8cf5b0"; font.pixelSize: 9; font.bold: true }
+                                }
+                                Rectangle {
+                                    visible: modelData.blocked > 0
+                                    height: 18; radius: 3; color: "#5a1616"
+                                    implicitWidth: gbLbl.implicitWidth + 10
+                                    Label { id: gbLbl; anchors.centerIn: parent; text: modelData.blocked + " BLK"; color: "#ffd0d0"; font.pixelSize: 9; font.bold: true }
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: function(m) {
+                                        if (m.modifiers & Qt.ControlModifier) {
+                                            pm.copyToClipboard(modelData.domain)
+                                            return
+                                        }
+                                        var next = Object.assign({}, root.expandedDomains)
+                                        next[modelData.domain] = !isOpen
+                                        root.expandedDomains = next
+                                    }
+                                }
+                            }
+                            Repeater {
+                                model: isOpen ? modelData.items : []
+                                delegate: Rectangle {
+                                    Layout.fillWidth: true; height: 28; radius: 3
+                                    color: pm.theme.surface || "#151517"
+                                    RowLayout {
+                                        anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10; spacing: 8
+                                        Label { text: modelData.timeStr || "—"; color: pm.theme.textMuted || "#80828c"; font.pixelSize: 10; font.family: "monospace" }
+                                        Label { text: modelData.app || "-"; color: pm.theme.textSecondary || "#cacaca"; font.pixelSize: 11; Layout.preferredWidth: 140; elide: Text.ElideRight }
+                                        Label { text: (modelData.ip || "") + (modelData.port > 0 ? (":" + modelData.port) : ""); color: pm.theme.textMuted || "#80828c"; font.pixelSize: 10; font.family: "monospace"; Layout.fillWidth: true }
+                                        Label { text: (modelData.verdict || "").toUpperCase(); color: (modelData.verdict === "block" || modelData.verdict === "drop") ? "#e01d1d" : "#1de966"; font.pixelSize: 9; font.bold: true }
+                                        Rectangle {
+                                            height: 20; radius: 3; color: "#136734"; implicitWidth: 48
+                                            Label { anchors.centerIn: parent; text: "+ Allow"; color: "#ffffff"; font.pixelSize: 9 }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(m) {
+                                                    if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(modelData.connId, true)
+                                                    else pm.allowOrBlockConnection(modelData.connId, true)
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 20; radius: 3; color: "#7a1515"; implicitWidth: 48
+                                            Label { anchors.centerIn: parent; text: "- Block"; color: "#ffffff"; font.pixelSize: 9 }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(m) {
+                                                    if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(modelData.connId, false)
+                                                    else pm.allowOrBlockConnection(modelData.connId, false)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Rigid Locked Header Columns
                 Rectangle {
+                    visible: !root.groupByDomain
                     Layout.fillWidth: true
                     height: 30
-                    color: "#1b1b1e"
+                    color: pm.theme.surface || "#1b1b1e"
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 14; anchors.rightMargin: 14
@@ -314,6 +476,7 @@ Item {
 
                 ListView {
                     id: connListView
+                    visible: !root.groupByDomain
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
@@ -351,7 +514,7 @@ Item {
                         property bool isAsk: model.verdict === "ask"
                         property bool isXray: !!model.tunneled || model.verdict === "tunneled"
                         height: expanded ? 92 : 34
-                        color: expanded ? "#232328" : (rowMa.containsMouse ? "#202024" : (index % 2 === 0 ? "#18181b" : "#151517"))
+                        color: expanded ? (pm.theme.cardHover || "#232328") : (rowMa.containsMouse ? (pm.theme.cardHover || "#202024") : (index % 2 === 0 ? (pm.theme.card || "#18181b") : (pm.theme.surfaceAlt || "#151517")))
 
                         MouseArea {
                             id: rowMa
@@ -359,7 +522,13 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.expandedId = (root.expandedId === model.connId) ? "" : model.connId
+                            onClicked: function(m) {
+                                if (m.modifiers & Qt.ControlModifier) {
+                                    pm.copyToClipboard(model.domain || model.target || model.ip || "")
+                                    return
+                                }
+                                root.expandedId = (root.expandedId === model.connId) ? "" : model.connId
+                            }
                         }
 
                         ColumnLayout {
@@ -521,18 +690,28 @@ Item {
                                     height: 24; radius: 4; color: "#136734"
                                     implicitWidth: alLbl.implicitWidth + 14
                                     Label { id: alLbl; anchors.centerIn: parent; text: pm.isRu ? "+ Правило прил." : "+ Permit App"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
+                                    ToolTip.visible: alBtnMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
                                     MouseArea {
-                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                        onClicked: pm.allowOrBlockConnection(model.connId, true)
+                                        id: alBtnMa
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: function(m) {
+                                            if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(model.connId, true)
+                                            else pm.allowOrBlockConnection(model.connId, true)
+                                        }
                                     }
                                 }
                                 Rectangle {
                                     height: 24; radius: 4; color: "#7a1515"
                                     implicitWidth: blLbl.implicitWidth + 14
                                     Label { id: blLbl; anchors.centerIn: parent; text: pm.isRu ? "- Блок прил." : "- Block App"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
+                                    ToolTip.visible: blBtnMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
                                     MouseArea {
-                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                        onClicked: pm.allowOrBlockConnection(model.connId, false)
+                                        id: blBtnMa
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: function(m) {
+                                            if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(model.connId, false)
+                                            else pm.allowOrBlockConnection(model.connId, false)
+                                        }
                                     }
                                 }
                                 Rectangle {
@@ -556,6 +735,72 @@ Item {
                         visible: pm.connectionsModel.count === 0
                         text: pm.isRu ? "Сетевая активность по фильтру не найдена." : "No matching network connections."
                         color: "#76767e"; font.pixelSize: 13
+                    }
+                }
+
+                // Pagination & Entries Per Page Footer
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 30
+                    color: pm.theme.surface || "#1b1b1e"
+                    border.color: pm.theme.border || "#242428"
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12; anchors.rightMargin: 12
+                        spacing: 8
+
+                        Label {
+                            text: pm.isRu ? "Записей на стр.:" : "Per page:"
+                            color: pm.theme.textMuted || "#888894"; font.pixelSize: 10
+                        }
+                        Repeater {
+                            model: [25, 50, 100, 200, 0]
+                            delegate: Rectangle {
+                                height: 20; radius: 3
+                                implicitWidth: ppLbl.implicitWidth + 10
+                                color: pm.entriesPerPage === modelData ? (pm.theme.accentBg || "#1c3354") : (pm.theme.card || "#1d1d20")
+                                border.color: pm.entriesPerPage === modelData ? (pm.theme.accent || "#4e97fa") : (pm.theme.border || "#2c2c32")
+                                Label {
+                                    id: ppLbl; anchors.centerIn: parent
+                                    text: modelData === 0 ? (pm.isRu ? "Все" : "All") : String(modelData)
+                                    color: pm.entriesPerPage === modelData ? (pm.theme.textPrimary || "#ffffff") : (pm.theme.textMuted || "#888894")
+                                    font.pixelSize: 9; font.bold: pm.entriesPerPage === modelData
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: pm.setEntriesPerPage(modelData)
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Rectangle {
+                            height: 20; width: 24; radius: 3
+                            color: pm.theme.card || "#1d1d20"; border.color: pm.theme.border || "#2c2c32"
+                            opacity: pm.connectionsModel.page > 1 ? 1.0 : 0.4
+                            Label { anchors.centerIn: parent; text: "‹"; color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12; font.bold: true }
+                            MouseArea {
+                                anchors.fill: parent; enabled: pm.connectionsModel.page > 1
+                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: pm.connectionsModel.prevPage()
+                            }
+                        }
+                        Label {
+                            text: pm.connectionsModel.page + " / " + pm.connectionsModel.totalPages
+                            color: pm.theme.textSecondary || "#ababab"; font.pixelSize: 10; font.family: "monospace"
+                        }
+                        Rectangle {
+                            height: 20; width: 24; radius: 3
+                            color: pm.theme.card || "#1d1d20"; border.color: pm.theme.border || "#2c2c32"
+                            opacity: pm.connectionsModel.page < pm.connectionsModel.totalPages ? 1.0 : 0.4
+                            Label { anchors.centerIn: parent; text: "›"; color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12; font.bold: true }
+                            MouseArea {
+                                anchors.fill: parent; enabled: pm.connectionsModel.page < pm.connectionsModel.totalPages
+                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: pm.connectionsModel.nextPage()
+                            }
+                        }
                     }
                 }
             }
