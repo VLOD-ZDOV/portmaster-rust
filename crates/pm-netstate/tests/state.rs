@@ -122,6 +122,27 @@ fn looks_up_tcp_connections_and_listeners() {
 }
 
 #[test]
+fn lookup_checks_current_tables_before_updating() {
+    let root = temp_dir("tcp_cache");
+    let uid = current_uid();
+    let line = format!(
+        "   0: 0100000A:C350 0200000A:01BB 01 00000000:00000000 00:00000000 00000000  {uid} 0 1111 1 0000000000000000 20 4 30 10 -1"
+    );
+    write_table(&root, Stack::Tcp4, &[&line]);
+    add_socket_owner(&root, 4242, 1111);
+
+    let state = NetState::new(ProcFs::new(&root));
+    let first = packet("10.0.0.1", "10.0.0.2", IpProtocol::TCP, false, 50000, 443);
+    assert_eq!(state.lookup(&first, true).unwrap().pid, 4242);
+
+    // The packet was seen after the last table update, so a cached match must
+    // be returned without reloading the (now empty) system table.
+    write_table(&root, Stack::Tcp4, &[]);
+    let second = packet("10.0.0.1", "10.0.0.2", IpProtocol::TCP, false, 50000, 443);
+    assert_eq!(state.lookup(&second, true).unwrap().pid, 4242);
+}
+
+#[test]
 fn udp_direction_and_exists() {
     let root = temp_dir("udp");
     let uid = current_uid();

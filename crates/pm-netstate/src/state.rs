@@ -161,6 +161,15 @@ impl TcpTable {
             .is_some_and(|updated| updated >= packet.seen_at)
     }
 
+    /// Returns whether the current tables can be checked before updating,
+    /// like Go `lookup`: use them if the packet was seen after the last update.
+    fn lookup_current(&self, packet: &PacketInfo) -> bool {
+        self.last_update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|updated| packet.seen_at >= updated)
+    }
+
     fn update(&self, procfs: &ProcFs) -> (Vec<Arc<ConnectionInfo>>, Vec<Arc<BindInfo>>) {
         {
             let mut limiter = self.limiter.lock().unwrap_or_else(|error| error.into_inner());
@@ -241,6 +250,15 @@ impl UdpTable {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_some_and(|updated| updated >= packet.seen_at)
+    }
+
+    /// Returns whether the current binds can be checked before updating,
+    /// like Go `lookup`: use them if the packet was seen after the last update.
+    fn lookup_current(&self, packet: &PacketInfo) -> bool {
+        self.last_update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|updated| packet.seen_at >= updated)
     }
 
     fn update(&self, procfs: &ProcFs) -> Vec<Arc<BindInfo>> {
@@ -503,7 +521,7 @@ impl NetState {
     // Go only chains the IPv6 table to the IPv4 one, never the other way round.
     fn lookup_tcp_v6(&self, packet: &PacketInfo, fast: bool) -> Result<LookupResult> {
         for attempt in 1..=LOOKUP_TRIES {
-            let (connections, listeners) = if attempt == 1 && self.tcp6.up_to_date(packet) {
+            let (connections, listeners) = if attempt == 1 && self.tcp6.lookup_current(packet) {
                 self.tcp6.current()
             } else {
                 self.tcp6.update(&self.procfs)
@@ -524,7 +542,7 @@ impl NetState {
     fn lookup_udp_v6(&self, packet: &PacketInfo, fast: bool) -> Result<LookupResult> {
         let inbound_multicast = packet.inbound && is_local_multicast(packet.local_ip());
         for attempt in 1..=LOOKUP_TRIES {
-            let binds = if attempt == 1 && self.udp6.up_to_date(packet) {
+            let binds = if attempt == 1 && self.udp6.lookup_current(packet) {
                 self.udp6.current()
             } else {
                 self.udp6.update(&self.procfs)
@@ -547,7 +565,7 @@ impl NetState {
         fast: bool,
     ) -> Result<LookupResult> {
         for attempt in 1..=LOOKUP_TRIES {
-            let (connections, listeners) = if attempt == 1 && table.up_to_date(packet) {
+            let (connections, listeners) = if attempt == 1 && table.lookup_current(packet) {
                 table.current()
             } else {
                 table.update(&self.procfs)
@@ -560,7 +578,7 @@ impl NetState {
             }
 
             if self.tcp_dual_stack {
-                let (connections, listeners) = if attempt == 1 && dual_table.up_to_date(packet) {
+                let (connections, listeners) = if attempt == 1 && dual_table.lookup_current(packet) {
                     dual_table.current()
                 } else {
                     dual_table.update(&self.procfs)
@@ -591,7 +609,7 @@ impl NetState {
         let inbound_multicast = packet.inbound && is_local_multicast(packet.local_ip());
 
         for attempt in 1..=LOOKUP_TRIES {
-            let binds = if attempt == 1 && table.up_to_date(packet) {
+            let binds = if attempt == 1 && table.lookup_current(packet) {
                 table.current()
             } else {
                 table.update(&self.procfs)
@@ -601,7 +619,7 @@ impl NetState {
             }
 
             if self.udp_dual_stack {
-                let binds = if attempt == 1 && dual_table.up_to_date(packet) {
+                let binds = if attempt == 1 && dual_table.lookup_current(packet) {
                     dual_table.current()
                 } else {
                     dual_table.update(&self.procfs)
