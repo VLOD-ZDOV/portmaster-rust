@@ -201,6 +201,14 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
 
 type RoutingChangedCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// Hooks used on Windows to pause Portmaster's WFP driver while Zapret's
+/// WinDivert process is running (both drivers conflict at the same layer).
+struct FirewallHooks {
+    is_running: Arc<dyn Fn() -> bool + Send + Sync>,
+    stop: Arc<dyn Fn() + Send + Sync>,
+    start: Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedState {
     flavor: ZapretFlavor,
@@ -226,6 +234,8 @@ pub struct Zapret {
     runtime_ready: AtomicBool,
     applied_state: Mutex<Option<AppliedState>>,
     on_routing_changed: RwLock<Option<RoutingChangedCallback>>,
+    firewall_hooks: RwLock<Option<FirewallHooks>>,
+    firewall_paused: AtomicBool,
     update_cache: Mutex<Option<(i64, Value)>>,
 }
 
@@ -250,8 +260,79 @@ impl Zapret {
             runtime_ready: AtomicBool::new(false),
             applied_state: Mutex::new(None),
             on_routing_changed: RwLock::new(None),
+            firewall_hooks: RwLock::new(None),
+            firewall_paused: AtomicBool::new(false),
             update_cache: Mutex::new(None),
         })
+    }
+
+    /// Registers callbacks to pause/resume the Portmaster firewall driver while
+    /// Zapret runs. Wired only on Windows.
+    pub fn set_windows_firewall_hooks(
+        &self,
+        is_running: Arc<dyn Fn() -> bool + Send + Sync>,
+        stop: Arc<dyn Fn() + Send + Sync>,
+        start: Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>,
+    ) {
+        if let Ok(mut guard) = self.firewall_hooks.write() {
+            *guard = Some(FirewallHooks {
+                is_running,
+                stop,
+                start,
+            });
+        }
+    }
+
+    fn firewall_is_running(&self) -> bool {
+        let cb = self
+            .firewall_hooks
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|hooks| Arc::clone(&hooks.is_running)));
+        cb.is_some_and(|cb| cb())
+    }
+
+    fn pause_windows_firewall(&self) {
+        if self.firewall_paused.load(Ordering::SeqCst) {
+            return;
+        }
+        let (is_running, stop) = {
+            let Ok(guard) = self.firewall_hooks.read() else {
+                return;
+            };
+            let Some(hooks) = guard.as_ref() else {
+                return;
+            };
+            (Arc::clone(&hooks.is_running), Arc::clone(&hooks.stop))
+        };
+        if !is_running() {
+            return;
+        }
+        tracing::warn!(
+            "zapret: stopping Portmaster firewall/kext to avoid WinDivert conflict; \
+             Portmaster protection is inactive until Zapret stops"
+        );
+        stop();
+        self.firewall_paused.store(true, Ordering::SeqCst);
+    }
+
+    fn resume_windows_firewall(&self) {
+        if !self.firewall_paused.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let start = {
+            let Ok(guard) = self.firewall_hooks.read() else {
+                return;
+            };
+            let Some(hooks) = guard.as_ref() else {
+                return;
+            };
+            Arc::clone(&hooks.start)
+        };
+        tracing::info!("zapret: restarting Portmaster firewall/kext after Zapret stopped");
+        if let Err(error) = start() {
+            tracing::warn!(%error, "zapret: failed to restart Portmaster firewall/kext");
+        }
     }
 
     /// Registers a callback invoked whenever Zapret routing/slots change or stop.
@@ -587,8 +668,10 @@ impl Zapret {
         if !has_effective_work {
             self.manager.stop();
             *applied = None;
+            self.resume_windows_firewall();
             return Ok(());
         }
+        self.pause_windows_firewall();
         match self.manager.start_slots(
             desired.flavor,
             &specs,
@@ -597,12 +680,18 @@ impl Zapret {
             &desired.exclude_hostlist,
         ) {
             Ok(()) => {
-                *applied = Some(desired);
+                if self.manager.is_running() {
+                    *applied = Some(desired);
+                } else {
+                    *applied = None;
+                    self.resume_windows_firewall();
+                }
                 Ok(())
             }
             Err(error) => {
                 self.global_slot_active.store(false, Ordering::Release);
                 *applied = None;
+                self.resume_windows_firewall();
                 Err(error)
             }
         }
@@ -633,7 +722,10 @@ impl Zapret {
                     self.global_slot_active.store(false, Ordering::Release);
                     *applied = None;
                 }
+                self.resume_windows_firewall();
                 self.notify_routing_changed();
+            } else {
+                self.resume_windows_firewall();
             }
         }
         changed
@@ -683,17 +775,31 @@ impl Zapret {
                 }
                 self.manager.stop();
                 *applied = None;
+                self.resume_windows_firewall();
             }
         }
         self.notify_routing_changed();
     }
 
-    /// Stops Zapret processes and iptables rules during core shutdown without altering `zapret/enable`.
-    pub fn shutdown(&self) {
+    /// Stops Zapret processes and iptables rules without altering `zapret/enable`
+    /// or the Windows firewall pause state.
+    fn suspend_processes(&self) {
         let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
         self.global_slot_active.store(false, Ordering::Release);
         self.manager.stop();
         *applied = None;
+    }
+
+    /// Pauses Zapret around auto-tune candidate runs while preserving the
+    /// firewall pause state so the normal restart/stop path restores it.
+    pub fn suspend_for_autotune(&self) {
+        self.suspend_processes();
+    }
+
+    /// Stops Zapret processes and iptables rules during core shutdown without altering `zapret/enable`.
+    pub fn shutdown(&self) {
+        self.suspend_processes();
+        self.firewall_paused.store(false, Ordering::SeqCst);
     }
 
     pub fn restart(&self) -> Result<()> {
@@ -718,6 +824,7 @@ impl Zapret {
                     *applied = None;
                     changed = true;
                 }
+                self.resume_windows_firewall();
                 Ok(())
             } else {
                 let desired = self.current_desired_state(self.is_enabled());
@@ -933,6 +1040,15 @@ impl Zapret {
                 }
             }
             self.notify_routing_changed();
+            let autotune_running = self
+                .autotune
+                .status
+                .lock()
+                .map(|st| st.running)
+                .unwrap_or(false);
+            if !self.manager.is_running() && !autotune_running {
+                self.resume_windows_firewall();
+            }
         }
         let flavor = self.flavor();
         let active = self.resolve_active_profile(flavor);
@@ -956,6 +1072,7 @@ impl Zapret {
             },
             pids: self.manager.pids(),
             active_slots: self.manager.active_slots(),
+            windows_firewall_active: self.firewall_is_running(),
             error: self.manager.last_error(),
         }
     }
@@ -974,6 +1091,7 @@ fn merge_process_names(target: &mut Vec<String>, source: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn computes_per_app_slots_and_disables() {
@@ -1376,6 +1494,59 @@ mod tests {
             vec!["discord.exe".to_string(), "vesktop.exe".to_string()]
         );
         assert_eq!(disabled_app_only, vec!["chrome.exe".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn failed_start_restores_paused_firewall() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-fw-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+        let cfg_path = data_dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        cfg.start(&cfg_path).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        let active = Arc::new(AtomicBool::new(true));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+
+        let active_run = Arc::clone(&active);
+        let active_stop = Arc::clone(&active);
+        let stops_cb = Arc::clone(&stops);
+        let active_start = Arc::clone(&active);
+        let starts_cb = Arc::clone(&starts);
+        z.set_windows_firewall_hooks(
+            Arc::new(move || active_run.load(Ordering::SeqCst)),
+            Arc::new(move || {
+                stops_cb.fetch_add(1, Ordering::SeqCst);
+                active_stop.store(false, Ordering::SeqCst);
+            }),
+            Arc::new(move || {
+                starts_cb.fetch_add(1, Ordering::SeqCst);
+                active_start.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+
+        assert!(z.start().is_err());
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(active.load(Ordering::SeqCst));
+        assert!(!z.firewall_paused.load(Ordering::SeqCst));
+        assert!(z.status().windows_firewall_active);
 
         let _ = std::fs::remove_dir_all(&temp);
     }

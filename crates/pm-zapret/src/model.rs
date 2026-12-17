@@ -94,6 +94,10 @@ pub struct ZapretStatus {
     pub pids: Vec<u32>,
     #[serde(default)]
     pub active_slots: Vec<ActiveSlotInfo>,
+    /// True when the Windows Portmaster firewall/kext is currently running and
+    /// will be stopped by `/zapret/start`. Always false on other platforms.
+    #[serde(default)]
+    pub windows_firewall_active: bool,
     #[serde(default)]
     pub error: Option<String>,
 }

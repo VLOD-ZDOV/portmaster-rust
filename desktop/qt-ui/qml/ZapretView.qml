@@ -20,6 +20,7 @@ Item {
     property bool tuneYoutube: true
     property bool tuneDiscord: true
     property bool tuneAutoApply: true
+    property bool showFirewallWarning: false
 
     function currentFlavor() {
         var f = (pm.zapretStatus.flavor || "zapret2").toString().toLowerCase()
@@ -273,7 +274,15 @@ Item {
                     }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: pm.zapretStatus.running ? pm.stopZapret() : pm.startZapret()
+                        onClicked: {
+                            if (pm.zapretStatus.running) {
+                                pm.stopZapret()
+                            } else if (!!pm.zapretStatus.windowsFirewallActive) {
+                                root.showFirewallWarning = true
+                            } else {
+                                pm.startZapret()
+                            }
+                        }
                     }
                 }
 
@@ -990,6 +999,67 @@ Item {
                                 ? "Пока нет переопределений.\nВсе приложения используют глобальную стратегию Zapret."
                                 : "No per-app overrides yet.\nAll apps follow the global Zapret strategy."
                             color: "#6b6b76"; font.pixelSize: 11
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Windows-only conflict warning: WinDivert (Zapret) cannot run while the
+    // Portmaster firewall/kext is active, so starting Zapret stops that filter.
+    Rectangle {
+        anchors.fill: parent
+        color: "#cc09090b"
+        z: 940
+        visible: root.showFirewallWarning
+        MouseArea { anchors.fill: parent }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 60, 460)
+            implicitHeight: fwWarningCol.implicitHeight + 36
+            radius: 8
+            color: "#18191e"
+            border.color: "#ef5350"
+            MouseArea { anchors.fill: parent; onClicked: function(m) { m.accepted = true } }
+
+            ColumnLayout {
+                id: fwWarningCol
+                anchors.fill: parent; anchors.margins: 18; spacing: 12
+                Label {
+                    Layout.fillWidth: true
+                    text: pm.isRu ? "Отключение фильтра Portmaster" : "Stop Portmaster Firewall"
+                    color: "#ffffff"; font.pixelSize: 15; font.bold: true
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: pm.isRu
+                        ? "Zapret использует WinDivert, который конфликтует с фильтром Portmaster (kext). При запуске Zapret фильтр Portmaster будет остановлен: защита и правила Portmaster перестанут работать, пока Zapret запущен. После остановки Zapret фильтр Portmaster будет запущен автоматически."
+                        : "Zapret uses WinDivert, which conflicts with the Portmaster firewall (kext). Starting Zapret will stop the Portmaster firewall: Portmaster protection and rules will be inactive while Zapret runs. The Portmaster firewall will be restarted automatically when Zapret stops."
+                    color: "#b8b8c2"; font.pixelSize: 12
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Item { Layout.fillWidth: true }
+                    Rectangle {
+                        height: 30; radius: 4; color: "#25262e"; implicitWidth: fwCancelLbl.implicitWidth + 18
+                        Label { id: fwCancelLbl; anchors.centerIn: parent; text: pm.isRu ? "Отмена" : "Cancel"; color: "#cacaca"; font.pixelSize: 11 }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: root.showFirewallWarning = false
+                        }
+                    }
+                    Rectangle {
+                        height: 30; radius: 4; color: "#a13a3a"; implicitWidth: fwConfirmLbl.implicitWidth + 20
+                        Label { id: fwConfirmLbl; anchors.centerIn: parent; text: pm.isRu ? "Запустить всё равно" : "Start Anyway"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                root.showFirewallWarning = false
+                                pm.startZapret()
+                            }
                         }
                     }
                 }

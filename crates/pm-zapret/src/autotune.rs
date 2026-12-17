@@ -191,7 +191,7 @@ pub fn start_autotune(
         let was_running = zapret.manager.is_running();
         #[cfg(not(target_os = "linux"))]
         if was_running {
-            zapret.shutdown();
+            zapret.suspend_for_autotune();
         }
 
         let probe_ips = resolve_probe_ips();

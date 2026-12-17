@@ -920,6 +920,21 @@ impl Service {
         zapret.set_on_routing_changed(Arc::new(move || {
             fw_for_zapret.reset_zapret_flows();
         }));
+        #[cfg(windows)]
+        {
+            let fw_running = Arc::clone(&firewall);
+            let fw_stop = Arc::clone(&firewall);
+            let fw_start = Arc::clone(&firewall);
+            let rt_start = tokio::runtime::Handle::try_current().ok();
+            zapret.set_windows_firewall_hooks(
+                Arc::new(move || fw_running.is_running()),
+                Arc::new(move || fw_stop.stop_sync()),
+                Arc::new(move || {
+                    let _guard = rt_start.as_ref().map(|handle| handle.enter());
+                    fw_start.start().map_err(|error| error.to_string())
+                }),
+            );
+        }
         zapret.sync_app_overrides(firewall.profiles.collect_zapret_overrides());
 
         // Watch for external changes to `spn/enable` / `xray/*` (e.g. from UI, CLI, or tray)
