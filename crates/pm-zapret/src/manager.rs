@@ -428,6 +428,21 @@ impl ZapretManager {
         expanded
     }
 
+    /// Flowseal's `blobs.lua` resolves `*.bin` relative to the working directory,
+    /// so its data dir must stay the cwd when the shared zapret2 binary is used.
+    fn work_dir_for(&self, flavor: ZapretFlavor, binary: &Path) -> PathBuf {
+        if flavor == ZapretFlavor::Flowseal {
+            let flowseal_bin = self.data_dir.join("zapret").join("flowseal").join("bin");
+            if flowseal_bin.is_dir() {
+                return flowseal_bin;
+            }
+        }
+        binary
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.bin_dir.clone())
+    }
+
     fn spawn_binary(
         &self,
         binary: &Path,
@@ -599,6 +614,7 @@ impl ZapretManager {
         let mut user_applists: Vec<String> = Vec::new();
 
         let mut slot_sections: Vec<Vec<Vec<String>>> = Vec::with_capacity(ordered_slots.len());
+        let mut used_templates: HashSet<String> = HashSet::new();
 
         for slot in &ordered_slots {
             let prepared =
@@ -702,6 +718,33 @@ impl ZapretManager {
 
             if kept_sections.is_empty() && !slot.profile.args.is_empty() {
                 kept_sections.push(Vec::new());
+            }
+
+            // winws2 rejects duplicate template names, and multiple slots often
+            // share the same strategy profile/templates. Rename collisions per slot.
+            let declared: Vec<Option<String>> =
+                kept_sections.iter().map(|s| section_template_name(s)).collect();
+            let slot_names: HashSet<String> = declared.iter().flatten().cloned().collect();
+            let mut seen_declared: HashSet<String> = HashSet::new();
+            let mut template_renames: Vec<(String, String)> = Vec::new();
+            for name in declared.into_iter().flatten() {
+                if !seen_declared.insert(name.clone()) {
+                    continue;
+                }
+                if used_templates.insert(name.clone()) {
+                    continue;
+                }
+                let mut candidate = format!("{name}_s{}", slot.slot);
+                let mut suffix = 2usize;
+                while used_templates.contains(&candidate) || slot_names.contains(&candidate) {
+                    candidate = format!("{name}_s{}_{}", slot.slot, suffix);
+                    suffix += 1;
+                }
+                used_templates.insert(candidate.clone());
+                template_renames.push((name, candidate));
+            }
+            if !template_renames.is_empty() {
+                rename_template_refs(&mut kept_sections, &template_renames);
             }
             slot_sections.push(kept_sections);
         }
@@ -1019,10 +1062,7 @@ impl ZapretManager {
                 )
             };
 
-            let work_dir_buf = binary
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.bin_dir.clone());
+            let work_dir_buf = self.work_dir_for(flavor, &binary);
             match self.spawn_binary(&binary, Some(&work_dir_buf), &args, &primary_label) {
                 Ok(mut rc) => {
                     let pid = rc.pid;
@@ -1108,10 +1148,7 @@ impl ZapretManager {
         }
         args.extend(self.prepare_profile_args(profile, &[], &[]));
 
-        let work_dir = binary
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.bin_dir.clone());
+        let work_dir = self.work_dir_for(flavor, &binary);
         let rc = self.spawn_binary(&binary, Some(&work_dir), &args, "autotune")?;
         if let Ok(mut pids) = self.active_pids.write() {
             pids.insert(rc.pid);
@@ -1388,6 +1425,52 @@ fn split_into_profile_sections(tokens: &[String]) -> Vec<Vec<String>> {
         sections.push(current);
     }
     sections
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn section_template_name(section: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < section.len() {
+        if let Some(name) = section[i].strip_prefix("--template=") {
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        } else if section[i] == "--template" {
+            if let Some(name) = section.get(i + 1) {
+                if !name.starts_with('-') {
+                    return Some(name.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn rename_template_refs(sections: &mut [Vec<String>], renames: &[(String, String)]) {
+    for section in sections {
+        let mut i = 0;
+        while i < section.len() {
+            for key in ["--template", "--import"] {
+                if let Some(value) = section[i].strip_prefix(&format!("{key}=")) {
+                    if let Some((_, new_name)) = renames.iter().find(|(old, _)| old == value) {
+                        section[i] = format!("{key}={new_name}");
+                    }
+                    break;
+                }
+                if section[i] == key {
+                    if let Some(next) = section.get_mut(i + 1) {
+                        if let Some((_, new_name)) = renames.iter().find(|(old, _)| old == next) {
+                            *next = new_name.clone();
+                        }
+                    }
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
 }
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -1737,6 +1820,68 @@ mod tests {
         assert!(!sections[5].iter().any(|a| a.starts_with("--filter-applist")));
         assert!(!sections[6].iter().any(|a| a.starts_with("--filter-applist")));
 
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn windows_applist_deduplicates_template_names_across_slots() {
+        let temp = std::env::temp_dir().join(format!("pm-zapret-win-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let mgr = ZapretManager::new(
+            temp.join("bin"),
+            temp.join("data"),
+            Arc::new(RwLock::new(HashSet::new())),
+        );
+        let templated_args = vec![
+            "--template=i",
+            "--ipset-exclude=/tmp/exclude.txt",
+            "--new",
+            "--template=h",
+            "--hostlist-exclude=/tmp/exclude.txt",
+            "--import=i",
+            "--new",
+            "--name=Discord",
+            "--filter-tcp=443",
+            "--import=h",
+            "--lua-desync=fake",
+        ];
+        let make_slot = |slot: u8, id: &str, global: bool, procs: Vec<String>| SlotSpec {
+            slot,
+            profile: make_test_profile(id, templated_args.clone(), "443", ""),
+            apps_count: 1,
+            is_global: global,
+            process_names: procs,
+        };
+        let (args, _) = mgr.build_windows_applist_args(
+            &[
+                make_slot(1, "discord", false, vec!["discord.exe".into()]),
+                make_slot(2, "firefox", false, vec!["firefox.exe".into()]),
+                make_slot(0, "global", true, Vec::new()),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        let templates: Vec<&str> = args
+            .iter()
+            .filter_map(|a| a.strip_prefix("--template="))
+            .collect();
+        let mut unique = templates.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(templates.len(), unique.len(), "duplicate template names: {templates:?}");
+        assert_eq!(templates, vec!["i", "h", "i_s2", "h_s2", "i_s0", "h_s0"]);
+        assert!(args.contains(&"--import=i".to_string()));
+        assert!(args.contains(&"--import=h".to_string()));
+        assert!(args.contains(&"--import=i_s2".to_string()));
+        assert!(args.contains(&"--import=h_s2".to_string()));
+        assert!(args.contains(&"--import=i_s0".to_string()));
+        assert!(args.contains(&"--import=h_s0".to_string()));
+        let i_template_section = args
+            .split(|a| a == "--new")
+            .find(|s| s.contains(&"--template=i_s2".to_string()))
+            .expect("slot 2 template section");
+        assert!(!i_template_section.contains(&"--filter-applist=pm_slot_2".to_string()));
         let _ = std::fs::remove_dir_all(&temp);
     }
 

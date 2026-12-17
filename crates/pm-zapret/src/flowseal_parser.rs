@@ -46,6 +46,53 @@ pub fn display_name_from_filename(filename: &str) -> String {
     format!("Flowseal: {stem}")
 }
 
+/// Mirrors `service.bat :youtube_ws_status`: `ws-disorder` is enabled by default
+/// when `utils/youtube_ws.enabled` is absent.
+fn flowseal_youtube_ws_vars(lua_dir: &Path) -> (String, String) {
+    let mode = lua_dir
+        .parent()
+        .map(|root| root.join("utils").join("youtube_ws.enabled"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|content| {
+            content.lines().find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("mode")
+                    .then(|| value.trim().to_ascii_lowercase())
+            })
+        })
+        .unwrap_or_else(|| "ws-disorder".to_string());
+
+    let (actions, extra) = match mode.as_str() {
+        "ws-fake" => (
+            "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+            " --blob=gz:0x00000000",
+        ),
+        "ws-disorder" => (
+            "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+            "",
+        ),
+        "ws-disorder2" => (
+            "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+            "",
+        ),
+        // "disabled" (and unknown modes): leave the placeholders empty.
+        _ => return (String::new(), String::new()),
+    };
+
+    let mut lua_prefix = lua_dir.to_string_lossy().into_owned();
+    if !lua_prefix.ends_with(['/', '\\']) {
+        lua_prefix.push(std::path::MAIN_SEPARATOR);
+    }
+    let options = format!(
+        "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{lua_prefix}wssize-compensate.lua\" --lua-init=@\"{lua_prefix}wssize-retry.lua\"{extra}"
+    );
+    let profile = format!(
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello {actions} --new"
+    );
+    (options, profile)
+}
+
 /// Parses a Flowseal `general*.bat` script into a [`ZapretProfile`].
 ///
 /// Substitutes `%BIN%`, `%LISTS%`, `%LUA%`, `%GameFilter*`, and `%YoutubeWS*`
@@ -66,10 +113,11 @@ pub fn parse_flowseal_bat(
     for raw_line in content.lines() {
         let line = raw_line.trim_end_matches('\r');
         let trimmed_start = line.trim_start();
-        if !continuing
-            && (trimmed_start.is_empty()
-                || trimmed_start.starts_with("::")
-                || trimmed_start.to_ascii_lowercase().starts_with("rem "))
+        // cmd.exe keeps a caret continuation alive across blank lines.
+        if trimmed_start.is_empty()
+            || (!continuing
+                && (trimmed_start.starts_with("::")
+                    || trimmed_start.to_ascii_lowercase().starts_with("rem ")))
         {
             continue;
         }
@@ -140,8 +188,9 @@ pub fn parse_flowseal_bat(
     vars.insert("gamefiltertcp".to_string(), gf.to_string());
     vars.insert("gamefilterudp".to_string(), gf.to_string());
     vars.insert("gamefilter".to_string(), gf.to_string());
-    vars.insert("youtubewsoptions".to_string(), String::new());
-    vars.insert("youtubewsprofile".to_string(), String::new());
+    let (youtube_ws_options, youtube_ws_profile) = flowseal_youtube_ws_vars(lua_dir);
+    vars.insert("youtubewsoptions".to_string(), youtube_ws_options);
+    vars.insert("youtubewsprofile".to_string(), youtube_ws_profile);
 
     let expanded = expand_batch_vars(&cmd_line, &vars);
 
@@ -426,6 +475,71 @@ start "zapret: alt" /min "%bin%winws2.exe" --wf-tcp=80,443,%gamefilter% --filter
             .args
             .iter()
             .any(|a| a.contains("list-general.txt") && a.contains("lists")));
+    }
+
+    #[test]
+    fn keeps_caret_continuation_across_blank_lines_and_expands_youtube_ws() {
+        let bat = r#"@echo off
+set "BIN=%~dp0bin\"
+set "LISTS=%~dp0lists\"
+set "LUA=%~dp0lua\"
+
+start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^
+
+--lua-init=@"%LUA%blobs.lua" ^
+--lua-init=@"%LUA%zapret-lib.lua" ^
+
+%YoutubeWSProfile% ^
+--name="Discord Media" ^
+--filter-tcp=2053,2083,2087,2096,8443 ^
+--hostlist-domains=discord.media ^
+--payload=tls_client_hello ^
+--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google
+"#;
+        let profile = parse_flowseal_bat(
+            "general.bat",
+            bat,
+            Path::new("/tmp/fs/bin"),
+            Path::new("/tmp/fs/lists"),
+            Path::new("/tmp/fs/lua"),
+            false,
+        )
+        .expect("should parse bat with blank lines");
+        assert!(profile.args.contains(&"--filter-tcp=2053,2083,2087,2096,8443".to_string()));
+        assert!(profile.args.contains(&"--name=Discord Media".to_string()));
+        assert!(profile
+            .args
+            .iter()
+            .any(|a| a == "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"));
+        assert!(profile.args.contains(&"--wf-tcp-empty=1".to_string()));
+        assert!(profile.args.contains(&"--ipcache-hostname=1".to_string()));
+        assert!(profile.args.iter().any(|a| a.starts_with("--name=GooglevideoWS")));
+        assert!(profile
+            .args
+            .iter()
+            .any(|a| a.contains("wssize-compensate.lua")));
+    }
+
+    #[test]
+    fn respects_disabled_youtube_ws_marker() {
+        let root = std::env::temp_dir().join(format!("flowseal-ws-test-{}", std::process::id()));
+        let lua_dir = root.join("lua");
+        std::fs::create_dir_all(root.join("utils")).unwrap();
+        std::fs::create_dir_all(&lua_dir).unwrap();
+        std::fs::write(root.join("utils").join("youtube_ws.enabled"), "mode=disabled\n").unwrap();
+        let bat = r#"start "zapret" "%BIN%winws2.exe" --wf-tcp-out=443 %YoutubeWSOptions% --name="X" --filter-tcp=443 %YoutubeWSProfile% --lua-desync=fake"#;
+        let profile = parse_flowseal_bat(
+            "general.bat",
+            bat,
+            &root.join("bin"),
+            &root.join("lists"),
+            &lua_dir,
+            false,
+        )
+        .expect("should parse disabled ws bat");
+        assert!(!profile.args.iter().any(|a| a.contains("GooglevideoWS")));
+        assert!(!profile.args.iter().any(|a| a.contains("wf-tcp-empty")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

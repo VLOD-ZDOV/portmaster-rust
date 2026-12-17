@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use crate::autotune::AutoTuneController;
 use crate::downloader::{
     check_updates as compute_zapret_updates, download_flowseal, download_zapret2,
-    flowseal_binary_path, installed_tag, zapret2_binary_path,
+    installed_tag, zapret2_binary_path,
 };
 use crate::flowseal_parser::load_flowseal_profiles;
 pub use crate::iptables_linux::{cleanup_iptables, MAX_ZAPRET_SLOTS, ZAPRET_MARK_BASE};
@@ -944,7 +944,7 @@ impl Zapret {
             active_profile_name: active.name,
             zapret2_installed: zapret2_binary_path(&self.bin_dir).is_some(),
             zapret2_version: installed_tag(&self.data_dir, ZapretFlavor::Zapret2),
-            flowseal_installed: flowseal_binary_path(&self.bin_dir).is_some(),
+            flowseal_installed: self.data_dir.join("zapret/.flowseal_meta.json").is_file(),
             flowseal_version: installed_tag(&self.data_dir, ZapretFlavor::Flowseal),
             supports_flowseal: cfg!(windows),
             per_app_isolation: if cfg!(target_os = "linux") {

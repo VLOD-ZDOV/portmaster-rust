@@ -62,7 +62,10 @@ pub(crate) fn register_sublayer(
         sublayer.displayData.name = name.as_ptr() as _;
         sublayer.displayData.description = description.as_ptr() as _;
         sublayer.flags = 0;
-        sublayer.weight = 0xFFFF; // Set to Max value. Weight compared to other sublayers.
+        // One below max: WinDivert registers its sublayer at UINT16_MAX. Its
+        // callout must see original packets before this terminating callout
+        // absorbs them, otherwise zapret never receives any traffic.
+        sublayer.weight = 0xFFFE;
 
         let status = FwpmSubLayerAdd0(filter_engine_handle, &sublayer, core::ptr::null_mut());
         check_ntstatus(status as i32)?;

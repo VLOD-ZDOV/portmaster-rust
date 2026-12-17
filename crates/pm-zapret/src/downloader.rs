@@ -404,12 +404,19 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     let (payload, digest) =
         download_verified_asset(&agent, FLOWSEAL_REPO, &tag, &asset_name, &expected_digest, 64 * 1024 * 1024)?;
 
+    // Flowseal only ships strategies/data; the WinDivert binary comes from the
+    // official zapret2 release so both flavors share the current winws2.exe.
+    if zapret2_binary_path(bin_dir).is_none() {
+        download_zapret2(bin_dir, data_dir)?;
+    }
+
     let bin_dest = bin_dir.join("zapret-flowseal");
     let data_dest = data_dir.join("zapret").join("flowseal");
     let data_bin_dest = data_dest.join("bin");
     let lua_dest = data_dest.join("lua");
     let lists_dest = data_dest.join("lists");
-    for d in [&bin_dest, &data_bin_dest, &lua_dest, &lists_dest] {
+    let utils_dest = data_dest.join("utils");
+    for d in [&bin_dest, &data_bin_dest, &lua_dest, &lists_dest, &utils_dest] {
         std::fs::create_dir_all(d)
             .map_err(|e| Error::Process(format!("create {}: {e}", d.display())))?;
     }
@@ -434,7 +441,6 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(payload))
         .map_err(|e| Error::Process(format!("parse {asset_name}: {e}")))?;
 
-    let mut installed_winws_name: Option<String> = None;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
@@ -456,14 +462,9 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
 
         if norm.starts_with("bin/") || norm.contains("/bin/") {
             let low = file_name.to_ascii_lowercase();
-            let label = format!("bin/{file_name}");
-            let buf = read_zip_entry_limited(entry, 16 * 1024 * 1024, &label)?;
-            if low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".sys") {
-                write_file_atomic(&bin_dest.join(file_name), &buf, true)?;
-                if low == "winws2.exe" || low == "winws.exe" {
-                    installed_winws_name = Some(low);
-                }
-            } else if low.ends_with(".bin") {
+            if low.ends_with(".bin") {
+                let label = format!("bin/{file_name}");
+                let buf = read_zip_entry_limited(entry, 16 * 1024 * 1024, &label)?;
                 write_file_atomic(&data_bin_dest.join(file_name), &buf, false)?;
                 // Also mirror .bin into bin_dest so exe-relative lookups work too.
                 let _ = write_file_atomic(&bin_dest.join(file_name), &buf, false);
@@ -483,6 +484,11 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             let label = format!("lists/{file_name}");
             let buf = read_zip_entry_limited(entry, 8 * 1024 * 1024, &label)?;
             write_file_atomic(&target_list, &buf, false)?;
+        } else if (norm.starts_with("utils/") || norm.contains("/utils/"))
+            && file_name.eq_ignore_ascii_case("youtube_ws.enabled")
+        {
+            let buf = read_zip_entry_limited(entry, 1024 * 1024, file_name)?;
+            write_file_atomic(&utils_dest.join("youtube_ws.enabled"), &buf, false)?;
         } else if file_name.to_ascii_lowercase().starts_with("general")
             && file_name.to_ascii_lowercase().ends_with(".bat")
         {
@@ -505,16 +511,13 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         }
     }
 
-    let Some(installed_exe) = installed_winws_name else {
-        return Err(Error::Process(format!(
-            "winws2.exe missing inside {asset_name}"
-        )));
-    };
-    for exe_name in ["winws.exe", "winws2.exe"] {
-        if exe_name != installed_exe {
-            let stale = bin_dest.join(exe_name);
-            if stale.exists() {
-                let _ = std::fs::remove_file(&stale);
+    // Drop binaries left by older installs that bundled Flowseal's own winws2.
+    if let Ok(existing) = std::fs::read_dir(&bin_dest) {
+        for entry in existing.flatten() {
+            let path = entry.path();
+            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if path.is_file() && (low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".sys")) {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -614,7 +617,7 @@ pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
     };
 
     let zapret2_installed = zapret2_binary_path(bin_dir).is_some();
-    let flowseal_installed = flowseal_binary_path(bin_dir).is_some();
+    let flowseal_installed = data_dir.join("zapret/.flowseal_meta.json").is_file();
 
     json!({
         "checkedAt": now_unix(),
@@ -632,6 +635,11 @@ pub fn zapret2_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
 pub fn flowseal_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
     if !cfg!(windows) {
         return None;
+    }
+    // Prefer the shared official zapret2 binary; keep the legacy bundled
+    // Flowseal exe only as a fallback for old installations.
+    if let Some(p) = zapret2_binary_path(bin_dir) {
+        return Some(p);
     }
     for name in ["winws2.exe", "winws.exe"] {
         let p = bin_dir.join("zapret-flowseal").join(name);
