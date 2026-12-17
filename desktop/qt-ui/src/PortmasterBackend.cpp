@@ -110,9 +110,6 @@ const QtThemeSpec kQtThemes[] = {
     {"tokyo-night",     "Tokyo Night",     false, "#16161e", "#1a1b26", "#181924", "#1f2335", "#292e42", "#2f3549", "#414868", "#c0caf5", "#a9b1d6", "#787c99", "#7aa2f7", "#233252", "#14141b"},
     {"nord",            "Nord",            false, "#2e3440", "#333a47", "#303744", "#3b4252", "#434c5e", "#4c566a", "#5e6a82", "#eceff4", "#d8dee9", "#9ea8ba", "#88c0d0", "#2f4759", "#282d38"},
     {"monokai",         "Monokai",         false, "#1e1f1c", "#242520", "#21221e", "#272822", "#34352c", "#3e4036", "#57594b", "#f8f8f2", "#c4c4bc", "#90908a", "#66d9ef", "#23424a", "#191a17"},
-    {"light-plus",      "VSCode Light+",   true,  "#f5f6f8", "#ffffff", "#f0f2f5", "#ffffff", "#eef1f5", "#d1d5db", "#9ca3af", "#18181b", "#475569", "#6b7280", "#0066cc", "#dbeafe", "#ffffff"},
-    {"github-light",    "GitHub Light",    true,  "#f6f8fa", "#ffffff", "#f3f4f6", "#ffffff", "#eaeef2", "#d0d7de", "#8c959f", "#1f2328", "#57606a", "#6e7781", "#0969da", "#ddf4ff", "#ffffff"},
-    {"solarized-light", "Solarized Light", true,  "#fdf6e3", "#f6eed8", "#eee8d5", "#f6eed8", "#e9e1c9", "#d3cbb3", "#93a1a1", "#073642", "#586e75", "#839496", "#268bd2", "#d7e8f4", "#fdf6e3"},
 };
 
 QVariantMap buildThemeMap(const QString& themeId, QString* resolvedId = nullptr) {
