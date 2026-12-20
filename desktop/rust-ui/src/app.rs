@@ -5,7 +5,10 @@
 use leptos::prelude::*;
 
 use crate::client::PortApiClient;
-use crate::components::{AppDetailView, AppSwitcher, Header, MonitorPanel, Navigation, SettingsView, SideDash, XrayPanel};
+use crate::components::{
+    AppDetailView, AppSwitcher, DashboardView, Header, MonitorPanel, Navigation, PromptPopup,
+    SettingsView, SideDash, XrayPanel, ZapretPanel,
+};
 use crate::state::{AppState, Page};
 
 #[component]
@@ -54,6 +57,10 @@ pub fn App() -> impl IntoView {
                 <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
                     {move || {
                         match current_page.get() {
+                            Page::Dashboard => view! {
+                                <DashboardView/>
+                            }.into_any(),
+
                             Page::Monitor => view! {
                                 <MonitorPanel/>
                             }.into_any(),
@@ -68,6 +75,10 @@ pub fn App() -> impl IntoView {
 
                             Page::Xray => view! {
                                 <XrayPanel/>
+                            }.into_any(),
+
+                            Page::Zapret => view! {
+                                <ZapretPanel/>
                             }.into_any(),
 
                             Page::Settings => view! {
@@ -127,6 +138,33 @@ pub fn App() -> impl IntoView {
                     </div>
                 </footer>
             </div>
+
+            // Floating Interactive Connection Prompt (Allow / Block / Xray / ByeDPI)
+            <PromptPopup/>
+
+            // Global Toast Notification
+            {
+                let s_toast = state.clone();
+                move || {
+                    if let Some(t) = s_toast.toast.get() {
+                        let s_close = s_toast.clone();
+                        let cls = if t.is_err { "pm-toast err" } else { "pm-toast" };
+                        view! {
+                            <div class=cls>
+                                <div class="flex items-start justify-between gap-3">
+                                    <div>
+                                        <div class="text-xs font-semibold text-white">{t.title}</div>
+                                        <div class="text-[11px] text-[#ababab] mt-0.5">{t.message}</div>
+                                    </div>
+                                    <button class="text-xs text-[#888888] hover:text-white" on:click=move |_| s_close.set_toast.set(None)>"✕"</button>
+                                </div>
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! { <span/> }.into_any()
+                    }
+                }
+            }
 
             // Export modal overlay (Settings / Profile Export #388)
             {move || {

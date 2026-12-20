@@ -26,9 +26,11 @@ pub fn Header() -> impl IntoView {
                     {move || {
                         let l = lang.get();
                         match current_page.get() {
+                            Page::Dashboard => if l == Lang::Ru { "Панель управления" } else { "Dashboard" },
                             Page::Apps => t(l, "page.apps"),
                             Page::AppDetail(_) => t(l, "page.app_detail"),
                             Page::Xray => t(l, "page.xray"),
+                            Page::Zapret => if l == Lang::Ru { "Обход DPI (ByeDPI / Zapret)" } else { "DPI Bypass" },
                             Page::Settings => t(l, "page.settings"),
                             Page::Monitor => t(l, "page.monitor"),
                             Page::Support => t(l, "page.support"),

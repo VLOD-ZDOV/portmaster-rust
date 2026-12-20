@@ -194,6 +194,73 @@ impl Controller {
         Ok(())
     }
 
+    /// Saves a batch of records inside one storage transaction, running pre-put
+    /// hooks and notifying subscribers only when any are registered.
+    pub fn put_batch(&self, records: Vec<Record>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.check_running()?;
+        if self.read_only() {
+            return Err(Error::ReadOnly);
+        }
+
+        let has_hooks = !self
+            .hooks
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty();
+        let mut to_put = Vec::with_capacity(records.len());
+        let mut to_delete = Vec::new();
+        for mut record in records {
+            if has_hooks {
+                record = self.run_pre_put_hooks(record)?;
+            }
+            if !self.shadow_delete && record.meta.is_deleted() {
+                to_delete.push(record);
+            } else {
+                to_put.push(record);
+            }
+        }
+        self.check_running()?;
+
+        let has_subscribers = !self
+            .subscriptions
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty();
+
+        for del in to_delete {
+            self.storage.delete(&del.key.key)?;
+            if has_subscribers {
+                self.notify_subscribers(&del);
+            }
+        }
+        let saved = self.storage.put_batch(to_put)?;
+        if has_subscribers {
+            for record in &saved {
+                self.notify_subscribers(record);
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes records whose database-local key starts with `prefix` and whose
+    /// `modified` timestamp is strictly less than `cutoff_modified`.
+    pub fn purge_prefix_before(&self, prefix: &str, cutoff_modified: i64) -> Result<usize> {
+        self.check_running()?;
+        if self.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        self.storage.purge_prefix_before(prefix, cutoff_modified)
+    }
+
+    /// Releases unused page-cache memory back to the allocator.
+    pub fn shrink_memory(&self) -> Result<()> {
+        self.check_running()?;
+        self.storage.shrink_memory()
+    }
+
     /// Pushes a record update to subscribers without touching storage.
     pub fn push_update(&self, record: &Record) {
         if self.shutting_down.load(Ordering::SeqCst) {

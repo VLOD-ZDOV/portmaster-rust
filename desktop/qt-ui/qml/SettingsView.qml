@@ -199,6 +199,13 @@ Item {
             }
 
             Rectangle {
+                height: 30; radius: 4; color: "#1f3557"; border.color: "#4e97fa"
+                implicitWidth: expAll.implicitWidth + 16
+                Label { id: expAll; anchors.centerIn: parent; text: pm.isRu ? "Бэкап (всё)" : "Full Backup"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.exportFullBackup() }
+            }
+
+            Rectangle {
                 height: 30; radius: 4; color: root.showImportDrawer ? "#4e97fa" : "#222328"; border.color: "#32343d"
                 implicitWidth: impS.implicitWidth + 16
                 Label { id: impS; anchors.centerIn: parent; text: pm.t("set.import", pm.lang); color: "#ffffff"; font.pixelSize: 11 }
@@ -228,8 +235,13 @@ Item {
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            if (impSetField.text.trim() !== "") {
-                                pm.importSettings(impSetField.text.trim())
+                            var raw = impSetField.text.trim()
+                            if (raw !== "") {
+                                if (raw.indexOf("\"exportedAt\"") >= 0 || raw.indexOf("\"profiles\"") >= 0) {
+                                    pm.importFullBackup(raw)
+                                } else {
+                                    pm.importSettings(raw)
+                                }
                                 impSetField.text = ""
                                 root.showImportDrawer = false
                             }

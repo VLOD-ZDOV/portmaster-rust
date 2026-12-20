@@ -1582,6 +1582,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "libc",
  "nix 0.31.3",
  "pm-api",
  "pm-apprise",
@@ -1736,12 +1737,14 @@ dependencies = [
 name = "pm-geoip"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "maxminddb",
  "pm-api",
  "pm-netstate",
  "serde",
  "serde_json",
  "thiserror",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2312,6 +2315,7 @@ dependencies = [
 name = "pm-zapret"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "hex",
  "pm-api",
  "pm-config",

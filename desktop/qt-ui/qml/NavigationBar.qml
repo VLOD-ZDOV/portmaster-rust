@@ -239,6 +239,32 @@ Rectangle {
 
         Item { Layout.fillHeight: true }
 
+        // Amber indicator when Windows firewall is paused for Zapret WinDivert mode
+        Rectangle {
+            visible: !!pm.zapretStatus.firewallPausedByZapret
+            Layout.alignment: Qt.AlignHCenter
+            width: 36; height: 18; radius: 3
+            color: "#3f2810"
+            border.color: "#f59e0b"
+            ToolTip.visible: zapPillMa.containsMouse
+            ToolTip.text: pm.isRu
+                ? "Фаервол Portmaster на паузе (режим Zapret). Нажмите для возврата в режим Portmaster."
+                : "Portmaster firewall paused (Zapret mode). Click to return to Portmaster mode."
+            Label {
+                anchors.centerIn: parent
+                text: "ZAP"
+                color: "#fbbf24"
+                font.pixelSize: 9; font.bold: true; font.family: "monospace"
+            }
+            MouseArea {
+                id: zapPillMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: pm.setWindowsMode("portmaster")
+            }
+        }
+
         // Transport pill at bottom of rail
         Rectangle {
             Layout.alignment: Qt.AlignHCenter

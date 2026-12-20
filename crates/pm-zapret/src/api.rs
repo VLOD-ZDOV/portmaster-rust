@@ -184,9 +184,30 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 .and_then(Value::as_str)
                 .map(ZapretFlavor::parse);
             let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(true);
-            sel.select_profile(id, flavor, apply)
+            sel.select_or_save_profile(id, flavor, apply)
                 .map_err(crate::Error::api)?;
             serde_json::to_value(sel.status()).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let win_mode = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/windows-mode",
+            "Switch Windows Mode",
+            "Switches between Portmaster firewall mode and WinDivert Zapret mode on Windows.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            let body: Value = req.body_json()?;
+            let mode = body
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let status = win_mode.set_windows_mode(mode).map_err(crate::Error::api)?;
+            serde_json::to_value(status).map_err(pm_api::ApiError::Json)
         }),
     )?;
 
@@ -210,12 +231,26 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 .and_then(Value::as_str)
                 .map(ZapretFlavor::parse)
                 .unwrap_or_else(|| tune_start.flavor());
+            let mode = body
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if flavor == ZapretFlavor::ByeDpi {
+                        "byebyedpi".to_string()
+                    } else {
+                        "presets".to_string()
+                    }
+                });
             let youtube = body.get("youtube").and_then(Value::as_bool).unwrap_or(true);
             let discord = body.get("discord").and_then(Value::as_bool).unwrap_or(true);
             let auto_apply = body.get("autoApply").and_then(Value::as_bool).unwrap_or(true);
-            let status = crate::autotune::start_autotune(
+            let status = crate::autotune::start_autotune_with_mode(
                 Arc::clone(&tune_start),
                 flavor,
+                &mode,
                 youtube,
                 discord,
                 auto_apply,
@@ -265,6 +300,39 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             serde_json::to_value(st).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let wd = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/watchdog",
+            "Zapret Watchdog",
+            "Enables/disables DPI self-healing watchdog or triggers an immediate check.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            let body: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                req.body_json()?
+            };
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                wd.set_watchdog_enabled(enabled).map_err(crate::Error::api)?;
+            }
+            let switched_msg = if body.get("checkNow").and_then(Value::as_bool).unwrap_or(false) {
+                wd.run_watchdog_tick(true)
+            } else {
+                None
+            };
+            let mut val = serde_json::to_value(wd.status()).map_err(pm_api::ApiError::Json)?;
+            if let Some(msg) = switched_msg {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("watchdogMessage".to_string(), Value::String(msg));
+                }
+            }
+            Ok(val)
         }),
     )?;
 

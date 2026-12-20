@@ -915,6 +915,50 @@ impl CoreFirewallEnv {
             .is_some_and(|ports| ports.contains_key(&key))
     }
 
+    /// Returns `socks5://127.0.0.1:<port>` when an active userspace ByeDPI slot
+    /// claims this connection.
+    fn byedpi_proxy_for_conn(&self, conn: &pm_network::Connection) -> Option<String> {
+        if !self.zapret.needs_local_proxy() {
+            return None;
+        }
+        if conn.inbound
+            || conn.tunneled
+            || conn.pid == self.own_pid
+            || (conn.ip_protocol != pm_network::protocol::TCP
+                && conn.ip_protocol != pm_network::protocol::UDP)
+        {
+            return None;
+        }
+        let entity = conn.entity.as_ref()?;
+        if entity.ip_scope.is_localhost()
+            || entity.ip_scope.is_lan()
+            || entity.port == 0
+            || entity.port == 53
+        {
+            return None;
+        }
+        let process = conn.process.as_ref()?;
+        if process.pid <= 0
+            || is_active_xray_pid(self.profiles.xray_pid_slot(), process)
+            || is_active_zapret_pid(self.profiles.zapret_pids_slot(), process)
+        {
+            return None;
+        }
+        let app_id = self
+            .profiles
+            .layered_for(process)
+            .map(|lp| {
+                if lp.needs_update() {
+                    let id = lp.local_profile().id.clone();
+                    let _ = lp.update(|_| self.profiles.store().get(&id).map_err(|e| e.to_string()));
+                }
+                lp.local_profile().id.clone()
+            })
+            .unwrap_or_default();
+        self.zapret
+            .byedpi_proxy_for_connection(&app_id, conn.ip_protocol, entity.port, &entity.domain)
+    }
+
     /// Returns `(upstream_proxy_url, supports_udp)` for the local Xray inbound,
     /// using the per-app node's dedicated local inbound port when available.
     pub fn xray_upstream_proxy_for_node(&self, node_id: &str) -> (String, bool) {
@@ -1319,6 +1363,13 @@ impl PacketEnv for CoreFirewallEnv {
 
     fn check_split_tunneling(&self, conn: &mut pm_network::Connection) {
         pm_firewall::check_split_tunneling(conn, self.split_tunnel.as_ref());
+        if conn.verdict == pm_network::Verdict::Accept
+            && self.split_tunnel.is_ready()
+            && self.byedpi_proxy_for_conn(conn).is_some()
+        {
+            conn.save_when_finished = true;
+            conn.verdict = pm_network::Verdict::RerouteToSplitTun;
+        }
     }
 
     fn zapret_slot(&self, conn: &pm_network::Connection) -> Option<u8> {
@@ -1363,7 +1414,21 @@ impl PacketEnv for CoreFirewallEnv {
     }
 
     fn request_split_tunneling(&self, conn: &mut pm_network::Connection) -> Result<(), String> {
-        pm_firewall::request_split_tunneling(conn, self.split_tunnel.as_ref())
+        let normal_split = self.split_tunnel.use_split_tun(conn)
+            && matches!(
+                self.split_tunnel.match_split_tun_usage_policy(conn),
+                pm_endpoints::EpResult::Permitted | pm_endpoints::EpResult::NoMatch
+            );
+        if normal_split {
+            pm_firewall::request_split_tunneling(conn, self.split_tunnel.as_ref())
+        } else if let Some(byedpi_proxy) = self.byedpi_proxy_for_conn(conn) {
+            let mut ctx = self.split_tunnel.await_request(conn, "", &byedpi_proxy)?;
+            ctx.interface = "ByeDPI".to_string();
+            conn.split_tun_context = Some(ctx);
+            Ok(())
+        } else {
+            pm_firewall::request_split_tunneling(conn, self.split_tunnel.as_ref())
+        }
     }
 
     fn update_ips_and_cnames(
@@ -1386,6 +1451,36 @@ impl PacketEnv for CoreFirewallEnv {
     }
 
     fn external_verdict(&self, conn: &pm_network::Connection) -> Option<ExternalVerdict> {
+        // Protect internal ByeDPI loopback proxy ports from direct access by local apps,
+        // and exempt active ByeDPI child egress so it works under strict block/prompt policies
+        // (only connections already accepted by Portmaster are ever routed into ByeDPI).
+        if !conn.inbound && conn.pid != self.own_pid {
+            if let Some(entity) = conn.entity.as_ref() {
+                if entity.ip.is_some_and(|ip| ip.is_loopback())
+                    && entity.port > 0
+                    && self.zapret.is_byedpi_port(entity.port)
+                {
+                    return Some(ExternalVerdict {
+                        verdict: pm_network::Verdict::Block,
+                        reason: "blocked direct access to internal ByeDPI proxy".into(),
+                        skip_tunnel: true,
+                    });
+                }
+            }
+            if self.zapret.needs_local_proxy()
+                && conn
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| is_active_zapret_pid(self.profiles.zapret_pids_slot(), p))
+            {
+                return Some(ExternalVerdict {
+                    verdict: pm_network::Verdict::Accept,
+                    reason: "internal ByeDPI proxy egress".into(),
+                    skip_tunnel: true,
+                });
+            }
+        }
+
         // Protect Xray control gRPC port unconditionally from other local PIDs, and
         // block internet-blocked / unidentified apps from bypassing blocks via the
         // local Xray SOCKS/HTTP proxy port (permitted apps like browsers may still use it).
@@ -1784,9 +1879,16 @@ impl Firewall {
     /// Flushes Zapret and `AcceptAlways` conntrack entries (and Windows kext
     /// verdict cache) so updated Zapret slot routing takes effect on active flows.
     pub fn reset_zapret_flows(&self) {
+        self.handler.reset_all_connection_verdicts();
         #[cfg(target_os = "linux")]
-        if let Err(error) = self.conntrack.delete_zapret_marked(self.env.ipv6_enabled()) {
-            tracing::warn!(%error, "filter: failed to delete zapret conntrack entries");
+        {
+            let ipv6 = self.env.ipv6_enabled();
+            if let Err(error) = self.conntrack.delete_zapret_marked(ipv6) {
+                tracing::warn!(%error, "filter: failed to delete zapret conntrack entries");
+            }
+            if let Err(error) = self.conntrack.delete_all_marked(ipv6) {
+                tracing::warn!(%error, "filter: failed to delete marked conntrack entries");
+            }
         }
         self.clear_winkext_cache();
     }

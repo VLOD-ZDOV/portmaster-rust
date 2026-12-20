@@ -143,6 +143,78 @@ Item {
                 }
             }
 
+            // 1b. Quick Protection Scenarios & Self-Test Strip
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: scRow.implicitHeight + 20
+                radius: 8
+                color: "#18181c"
+                border.color: "#28282f"
+
+                RowLayout {
+                    id: scRow
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 8
+
+                    Label {
+                        text: pm.isRu ? "Сценарии:" : "Scenarios:"
+                        color: "#9e9ea6"; font.pixelSize: 11; font.bold: true
+                    }
+
+                    Repeater {
+                        model: pm.scenarios
+                        delegate: Rectangle {
+                            height: 28; radius: 5
+                            color: !!modelData.active ? "#1f3557" : "#222328"
+                            border.color: !!modelData.active ? "#4e97fa" : "#32343d"
+                            implicitWidth: scLbl.implicitWidth + 18
+                            Label {
+                                id: scLbl; anchors.centerIn: parent
+                                text: pm.isRu ? (modelData.nameRu || modelData.nameEn) : (modelData.nameEn || modelData.id)
+                                color: !!modelData.active ? "#ffffff" : "#cacaca"
+                                font.pixelSize: 11; font.bold: !!modelData.active
+                            }
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                onClicked: pm.applyScenario(modelData.id)
+                            }
+                        }
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Label {
+                        visible: !!(pm.selfTestReport && pm.selfTestReport.externalIp)
+                        color: (pm.selfTestReport && pm.selfTestReport.grade === "protected") ? "#3df57f" : "#fbbf24"
+                        font.pixelSize: 11; font.family: "monospace"
+                        text: {
+                            var r = pm.selfTestReport || {}
+                            var yt = r.youtubeOk ? ("YT " + (r.youtubeMs || 0) + "ms") : "YT ERR"
+                            var dc = r.discordOk ? ("DC " + (r.discordMs || 0) + "ms") : "DC ERR"
+                            return (r.externalIp || "—") + " (" + (r.countryCode || "?") + ") • " + yt + " • " + dc
+                        }
+                    }
+
+                    Rectangle {
+                        height: 28; radius: 5
+                        color: pm.selfTestBusy ? "#2c2c34" : "#4e97fa"
+                        implicitWidth: stLbl.implicitWidth + 18
+                        Label {
+                            id: stLbl; anchors.centerIn: parent
+                            text: pm.selfTestBusy
+                                  ? (pm.isRu ? "Проверка..." : "Checking...")
+                                  : (pm.isRu ? "Проверить защиту" : "Self-Test")
+                            color: "#ffffff"; font.pixelSize: 11; font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent; enabled: !pm.selfTestBusy; cursorShape: Qt.PointingHandCursor
+                            onClicked: pm.runSelfTest()
+                        }
+                    }
+                }
+            }
+
             // 2. Features & Quick Switches Grid
             Label {
                 text: pm.isRu ? "ФУНКЦИИ И ПЕРЕКЛЮЧАТЕЛИ ЗАЩИТЫ" : "PROTECTION FEATURES & SWITCHES"

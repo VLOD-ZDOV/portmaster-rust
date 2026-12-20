@@ -85,7 +85,7 @@ impl SqliteStorage {
         }
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
-             PRAGMA cache_size=-4000;
+             PRAGMA cache_size=-1500;
              PRAGMA temp_store=MEMORY;",
         )?;
         conn.busy_timeout(Duration::from_millis(10000))?;
@@ -227,10 +227,100 @@ impl Storage for SqliteStorage {
         Ok(record)
     }
 
+    fn put_batch(&self, records: Vec<Record>) -> Result<Vec<Record>> {
+        if records.is_empty() {
+            return Ok(records);
+        }
+        for record in &records {
+            validate_format(record.format).ok_or(Error::IncompatibleFormat)?;
+        }
+
+        self.with_conn(|conn| {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let result = (|| -> Result<()> {
+                let mut stmt = conn.prepare_cached(
+                    "INSERT INTO records
+                        (key, format, value, created, modified, expires, deleted, secret, crownjewel)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(key) DO UPDATE SET
+                        format = excluded.format,
+                        value = excluded.value,
+                        created = excluded.created,
+                        modified = excluded.modified,
+                        expires = excluded.expires,
+                        deleted = excluded.deleted,
+                        secret = excluded.secret,
+                        crownjewel = excluded.crownjewel",
+                )?;
+                for record in &records {
+                    let format_id = validate_format(record.format).ok_or(Error::IncompatibleFormat)?;
+                    let (format, value) = if record.meta.is_deleted() || record.data.is_empty() {
+                        (None, None)
+                    } else {
+                        (Some(i64::from(format_id)), Some(record.data.as_slice()))
+                    };
+                    stmt.execute(rusqlite::params![
+                        record.key.key,
+                        format,
+                        value,
+                        record.meta.created,
+                        record.meta.modified,
+                        record.meta.expires,
+                        record.meta.deleted,
+                        record.meta.secret,
+                        record.meta.cronjewel,
+                    ])?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT;")?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    Err(err)
+                }
+            }
+        })?;
+
+        Ok(records)
+    }
+
     fn delete(&self, key: &str) -> Result<()> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare_cached("DELETE FROM records WHERE key = ?1")?;
             stmt.execute([key])?;
+            Ok(())
+        })
+    }
+
+    fn purge_prefix_before(&self, prefix: &str, cutoff_modified: i64) -> Result<usize> {
+        self.with_conn(|conn| {
+            let deleted = if let Some(upper) = next_prefix_bound(prefix) {
+                let mut stmt = conn.prepare_cached(
+                    "DELETE FROM records WHERE key >= ?1 AND key < ?2 AND modified < ?3",
+                )?;
+                stmt.execute(rusqlite::params![prefix, upper, cutoff_modified])?
+            } else {
+                let escaped = prefix
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let like = format!("{escaped}%");
+                let mut stmt = conn.prepare_cached(
+                    "DELETE FROM records WHERE key LIKE ?1 ESCAPE '\\' AND modified < ?2",
+                )?;
+                stmt.execute(rusqlite::params![like, cutoff_modified])?
+            };
+            Ok(deleted)
+        })
+    }
+
+    fn shrink_memory(&self) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch("PRAGMA shrink_memory;")?;
             Ok(())
         })
     }
@@ -262,14 +352,14 @@ impl Storage for SqliteStorage {
 
     fn maintain(&self) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute_batch("PRAGMA incremental_vacuum(25);")?;
+            conn.execute_batch("PRAGMA incremental_vacuum(25); PRAGMA shrink_memory;")?;
             Ok(())
         })
     }
 
     fn maintain_thorough(&self) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute_batch("PRAGMA incremental_vacuum;")?;
+            conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA shrink_memory;")?;
             Ok(())
         })
     }
@@ -305,5 +395,79 @@ impl Storage for SqliteStorage {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
             Ok(())
         })
+    }
+}
+
+/// Computes the exclusive upper bound string for a B-tree prefix range scan.
+/// Returns `None` if `prefix` is empty or consists solely of `0xFF` bytes.
+fn next_prefix_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < u8::MAX {
+            bytes.push(last + 1);
+            if let Ok(s) = String::from_utf8(bytes.clone()) {
+                return Some(s);
+            }
+            // If incrementing broke UTF-8, continue carrying leftwards.
+            bytes.pop();
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStorage;
+
+    fn make_rec(db: &str, key: &str, modified: i64) -> Record {
+        let mut meta = Meta::default();
+        meta.created = modified;
+        meta.modified = modified;
+        Record {
+            key: Key::new(db, key),
+            meta,
+            format: JSON,
+            data: br#"{"ok":true}"#.to_vec(),
+        }
+    }
+
+    #[test]
+    fn sqlite_put_batch_purge_prefix_and_shrink() {
+        let dir = std::env::temp_dir().join(format!("pm-db-batch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SqliteStorage::open("cache", &dir).unwrap();
+
+        let batch = vec![
+            make_rec("cache", "intel/filterlists/lists/old.com", 100),
+            make_rec("cache", "intel/filterlists/lists/new.com", 200),
+            make_rec("cache", "intel/filterlists/lists2/old.com", 50),
+            make_rec("cache", "intel/filterlists/other/old.com", 50),
+        ];
+        store.put_batch(batch).unwrap();
+
+        let removed = store
+            .purge_prefix_before("intel/filterlists/lists/", 150)
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(store.get("intel/filterlists/lists/old.com").is_err());
+        assert!(store.get("intel/filterlists/lists/new.com").is_ok());
+        assert!(store.get("intel/filterlists/lists2/old.com").is_ok());
+        assert!(store.get("intel/filterlists/other/old.com").is_ok());
+
+        store.shrink_memory().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_storage_purge_prefix_before_respects_cutoff_and_prefix() {
+        let mem = MemoryStorage::new();
+        mem.put(make_rec("cache", "lists/a", 10)).unwrap();
+        mem.put(make_rec("cache", "lists/b", 30)).unwrap();
+        mem.put(make_rec("cache", "lists2/c", 10)).unwrap();
+        assert_eq!(mem.purge_prefix_before("lists/", 20).unwrap(), 1);
+        assert!(mem.get("lists/a").is_err());
+        assert!(mem.get("lists/b").is_ok());
+        assert!(mem.get("lists2/c").is_ok());
     }
 }

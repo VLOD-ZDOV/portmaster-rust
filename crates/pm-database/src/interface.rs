@@ -125,7 +125,12 @@ impl Interface {
     }
 
     /// Saves a record to the database.
-    pub fn put(&self, mut record: Record) -> Result<()> {
+    pub fn put(&self, record: Record) -> Result<()> {
+        self.put_at(record, now())
+    }
+
+    /// Saves a record to the database using an explicit timestamp for options/metadata.
+    pub fn put_at(&self, mut record: Record, ts: i64) -> Result<()> {
         let controller = self.dbs.controller(&record.key.db)?;
 
         if !self.options.has_all_permissions() {
@@ -146,8 +151,56 @@ impl Interface {
             return Err(Error::ReadOnly);
         }
 
-        self.options.apply(&mut record, now());
+        self.options.apply(&mut record, ts);
         controller.put(record)
+    }
+
+    /// Saves a batch of records belonging to the same database in a single transaction.
+    pub fn put_batch(&self, records: Vec<Record>) -> Result<()> {
+        self.put_batch_at(records, now())
+    }
+
+    /// Saves a batch of records belonging to the same database using an explicit timestamp.
+    pub fn put_batch_at(&self, mut records: Vec<Record>, ts: i64) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let db_name = records[0].key.db.clone();
+        let controller = self.dbs.controller(&db_name)?;
+        if controller.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        let check_perms = !self.options.has_all_permissions();
+        for record in &mut records {
+            if record.key.db != db_name {
+                return Err(Error::InvalidName(record.key.db.clone()));
+            }
+            if check_perms {
+                match controller.get_meta(&record.key.key) {
+                    Ok(meta) => {
+                        if !self.options.has_access_permission(&meta) {
+                            return Err(Error::PermissionDenied);
+                        }
+                    }
+                    Err(Error::NotFound) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            self.options.apply(record, ts);
+        }
+        controller.put_batch(records)
+    }
+
+    /// Deletes records under `key_prefix` (e.g. `"cache:intel/filterlists/lists/"`)
+    /// whose `modified` timestamp is strictly less than `cutoff_modified`.
+    pub fn purge_prefix_before(&self, key_prefix: &str, cutoff_modified: i64) -> Result<usize> {
+        let (controller, db_prefix) = self.controller_for_key(key_prefix)?;
+        controller.purge_prefix_before(&db_prefix, cutoff_modified)
+    }
+
+    /// Releases unused SQLite page-cache memory across open databases.
+    pub fn shrink_memory(&self) -> Result<()> {
+        self.dbs.shrink_memory()
     }
 
     /// Saves a record with reset timestamps, like a new record.

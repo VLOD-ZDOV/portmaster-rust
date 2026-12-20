@@ -6,7 +6,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/patch-portmaster.sh | sudo bash
-#   sudo ./scripts/patch-portmaster.sh [--core rs|go] [--tag latest|<version>] [--restore]
+#   sudo ./scripts/patch-portmaster.sh [--core rs|go] [--tag latest|<version>] [--restore|--uninstall [--purge]]
 #
 set -euo pipefail
 
@@ -14,6 +14,7 @@ REPO="VLOD-ZDOV/portmaster-rust"
 TARGET_CORE="rs"
 TAG="latest"
 ACTION="patch"
+PURGE="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,12 +36,22 @@ while [[ $# -gt 0 ]]; do
       ACTION="restore"
       shift
       ;;
+    --uninstall)
+      ACTION="uninstall"
+      shift
+      ;;
+    --purge)
+      PURGE="1"
+      shift
+      ;;
     --help|-h)
       echo "Portmaster Patcher (Linux)"
       echo "Usage: $0 [options]"
       echo "  --core rs|go       Choose core implementation (default: rs)"
       echo "  --tag <tag>        GitHub release tag or 'latest' (default: latest)"
       echo "  --restore          Restore previous core from backup"
+      echo "  --uninstall        Stop service, recover iptables, remove binaries & shortcuts"
+      echo "  --purge            With --uninstall, also remove data directory"
       exit 0
       ;;
     *)
@@ -70,6 +81,41 @@ DATA_DIR="/var/lib/portmaster"
 BACKUP_DIR="${DATA_DIR}/core-backups"
 
 mkdir -p "${INSTALL_DIR}" "${DATA_DIR}" "${BACKUP_DIR}"
+
+if [[ "${ACTION}" == "uninstall" ]]; then
+  echo "[*] Uninstalling Portmaster..."
+  if systemctl is-active --quiet portmaster 2>/dev/null; then
+    systemctl stop portmaster || true
+  fi
+  for proc in portmaster-qt portmaster ciadpi nfqws2 xray-rust xray; do
+    pkill -x "${proc}" 2>/dev/null || true
+  done
+  for core_bin in "${INSTALL_DIR}/portmaster-core-rs" "${INSTALL_DIR}/portmaster-core"; do
+    if [[ -x "${core_bin}" ]]; then
+      echo "[*] Recovering iptables rules via ${core_bin}..."
+      "${core_bin}" --recover-iptables 2>/dev/null || true
+      break
+    fi
+  done
+  systemctl disable portmaster.service 2>/dev/null || true
+  rm -f /etc/systemd/system/portmaster.service /etc/systemd/system/portmaster.service.d/50-rust-core.conf || true
+  rmdir /etc/systemd/system/portmaster.service.d 2>/dev/null || true
+  systemctl daemon-reload || true
+  rm -f /usr/share/applications/Portmaster.desktop /etc/xdg/autostart/portmaster-autostart.desktop || true
+  rm -f /usr/share/icons/hicolor/scalable/apps/portmaster.svg || true
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+  rm -f /usr/bin/portmaster || true
+  if [[ -d "${INSTALL_DIR}" ]]; then
+    rm -rf "${INSTALL_DIR}"
+  fi
+  if [[ "${PURGE}" == "1" ]]; then
+    rm -rf "${DATA_DIR}"
+    echo "[+] Portmaster and data directory (${DATA_DIR}) removed."
+  else
+    echo "[+] Portmaster removed. Settings and data kept in ${DATA_DIR} (pass --purge to delete them)."
+  fi
+  exit 0
+fi
 
 if [[ "${ACTION}" == "restore" ]]; then
   echo "[*] Restoring from backup..."
@@ -395,6 +441,24 @@ EOF
   systemctl enable portmaster.service || true
 fi
 
+if [[ ! -f "/usr/share/icons/hicolor/scalable/apps/portmaster.svg" ]]; then
+  mkdir -p /usr/share/icons/hicolor/scalable/apps
+  cat > /usr/share/icons/hicolor/scalable/apps/portmaster.svg <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#121213"/>
+  <path fill="#ffffff" fill-rule="evenodd" d="M64 112.64A48.64 48.64 0 1 1 112.64 64 48.64 48.64 0 0 1 64 112.64ZM128 64a64 64 0 1 0-64 64 64 64 0 0 0 64-64Z" transform="translate(12 12) scale(0.8125)"/>
+  <path fill="#4e97fa" d="M64 36a28 28 0 0 1 24 13.6l-8.5 5A18 18 0 0 0 46 64a18 18 0 0 0 28.2 14.8l5.8 8A28 28 0 1 1 64 36Z"/>
+</svg>
+EOF
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+fi
+if [[ ! -e "/usr/bin/portmaster" ]]; then
+  if [[ -x "${INSTALL_DIR}/portmaster-qt" ]]; then
+    ln -sf "${INSTALL_DIR}/portmaster-qt" /usr/bin/portmaster || true
+  elif [[ -x "${INSTALL_DIR}/portmaster" ]]; then
+    ln -sf "${INSTALL_DIR}/portmaster" /usr/bin/portmaster || true
+  fi
+fi
 if [[ ! -f "/usr/share/applications/Portmaster.desktop" && -d "/usr/share/applications" ]]; then
   cat > /usr/share/applications/Portmaster.desktop <<EOF
 [Desktop Entry]

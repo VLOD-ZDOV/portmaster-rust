@@ -1877,6 +1877,7 @@ void PortmasterBackend::refreshHttpData() {
     if (m_zapretAutotuneMap.value(QStringLiteral("running")).toBool()) {
         pollZapretAutotune();
     }
+    refreshScenarios();
     if (!m_historyLoaded && !m_historyFetching) {
         loadHistoryFromDb(false);
     }
@@ -4030,12 +4031,28 @@ void PortmasterBackend::restartZapret() {
         });
 }
 
+static QString normalizeZapretFlavor(const QString& flavor) {
+    const QString fl = flavor.trimmed().toLower();
+    if (fl == QLatin1String("byedpi") || fl == QLatin1String("ciadpi")) {
+        return QStringLiteral("byedpi");
+    }
+    if (fl == QLatin1String("flowseal")) {
+        return QStringLiteral("flowseal");
+    }
+    return QStringLiteral("zapret2");
+}
+
 void PortmasterBackend::downloadZapret(const QString& flavor) {
-    const QString fl = flavor.trimmed().toLower() == QLatin1String("flowseal")
-        ? QStringLiteral("flowseal")
-        : QStringLiteral("zapret2");
+    const QString fl = normalizeZapretFlavor(flavor);
     if (m_demoMode) {
-        if (fl == QLatin1String("zapret2")) {
+        if (fl == QLatin1String("byedpi")) {
+            m_zapretStatusMap.insert(QStringLiteral("byedpiInstalled"), true);
+            QVariantMap bd = m_zapretUpdatesMap.value(QStringLiteral("byedpi")).toMap();
+            bd.insert(QStringLiteral("installed"), true);
+            bd.insert(QStringLiteral("updateAvailable"), false);
+            bd.insert(QStringLiteral("status"), QStringLiteral("up-to-date"));
+            m_zapretUpdatesMap.insert(QStringLiteral("byedpi"), bd);
+        } else if (fl == QLatin1String("zapret2")) {
             m_zapretStatusMap.insert(QStringLiteral("zapret2Installed"), true);
             QVariantMap z2 = m_zapretUpdatesMap.value(QStringLiteral("zapret2")).toMap();
             z2.insert(QStringLiteral("installed"), true);
@@ -4188,23 +4205,251 @@ void PortmasterBackend::deleteZapretProfile(const QString& id) {
     });
 }
 
-void PortmasterBackend::startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply) {
-    const QString fl = flavor.trimmed().toLower() == QLatin1String("flowseal")
-        ? QStringLiteral("flowseal")
-        : QStringLiteral("zapret2");
+void PortmasterBackend::setWindowsMode(const QString& mode) {
+    const QString m = mode.trimmed().toLower() == QLatin1String("zapret")
+        ? QStringLiteral("zapret")
+        : QStringLiteral("portmaster");
+    if (m_demoMode) {
+        const bool isZapret = (m == QLatin1String("zapret"));
+        m_zapretStatusMap.insert(QStringLiteral("windowsMode"), m);
+        m_zapretStatusMap.insert(QStringLiteral("firewallPausedByZapret"), isZapret);
+        m_zapretStatusMap.insert(QStringLiteral("windowsFirewallActive"), !isZapret);
+        emit zapretChanged();
+        emit toastMessage(QStringLiteral("Mode"),
+            isZapret
+                ? (m_ru ? QStringLiteral("Режим Zapret активен (демо).") : QStringLiteral("Zapret mode active (demo)."))
+                : (m_ru ? QStringLiteral("Режим Portmaster активен (демо).") : QStringLiteral("Portmaster mode active (demo).")),
+            false);
+        return;
+    }
+    const QByteArray payload = QJsonDocument(QJsonObject{{QStringLiteral("mode"), m}}).toJson(QJsonDocument::Compact);
+    m_api->httpPost(QStringLiteral("/api/v1/zapret/windows-mode"), payload, QStringLiteral("application/json"),
+        [this, m](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                m_zapretStatusMap = QJsonDocument::fromJson(resp).object().toVariantMap();
+                m_lastZapretStatusBytes = resp;
+                emit zapretChanged();
+                const bool isZapret = (m == QLatin1String("zapret"));
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    isZapret
+                        ? (m_ru ? QStringLiteral("Включён режим Zapret (WinDivert). Фаервол Portmaster на паузе.")
+                                : QStringLiteral("Switched to Zapret (WinDivert) mode. Portmaster firewall paused."))
+                        : (m_ru ? QStringLiteral("Включён режим Portmaster. Фаервол активен.")
+                                : QStringLiteral("Switched to Portmaster mode. Firewall active.")),
+                    false);
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Zapret"),
+                    msg.isEmpty() ? (m_ru ? QStringLiteral("Не удалось переключить режим.") : QStringLiteral("Failed to switch mode.")) : msg,
+                    true);
+            }
+            refreshHttpData();
+        });
+}
+
+void PortmasterBackend::setZapretWatchdog(bool enabled, bool checkNow) {
+    if (m_demoMode) {
+        m_zapretStatusMap.insert(QStringLiteral("watchdogEnabled"), enabled);
+        m_zapretStatusMap.insert(QStringLiteral("watchdogStatus"), enabled ? QStringLiteral("healthy") : QStringLiteral("disabled"));
+        emit zapretChanged();
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("enabled"), enabled}, {QStringLiteral("checkNow"), checkNow}};
+    m_api->httpPost(QStringLiteral("/api/v1/zapret/watchdog"),
+        QJsonDocument(body).toJson(QJsonDocument::Compact),
+        QStringLiteral("application/json"),
+        [this, checkNow](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                const QJsonObject obj = QJsonDocument::fromJson(resp).object();
+                m_zapretStatusMap = obj.toVariantMap();
+                m_lastZapretStatusBytes = resp;
+                emit zapretChanged();
+                const QString wdMsg = obj.value(QStringLiteral("watchdogMessage")).toString();
+                if (!wdMsg.isEmpty()) {
+                    emit toastMessage(QStringLiteral("Watchdog"), wdMsg, false);
+                } else if (checkNow) {
+                    emit toastMessage(QStringLiteral("Watchdog"),
+                        m_ru ? QStringLiteral("Проверка завершена.") : QStringLiteral("Health check completed."),
+                        false);
+                }
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Watchdog"), msg.isEmpty() ? QStringLiteral("Failed") : msg, true);
+            }
+        });
+}
+
+void PortmasterBackend::refreshScenarios() {
+    if (m_demoMode) {
+        if (m_scenariosList.isEmpty()) {
+            m_scenariosList = {
+                QVariantMap{{QStringLiteral("id"), QStringLiteral("balanced")}, {QStringLiteral("nameEn"), QStringLiteral("Balanced")}, {QStringLiteral("nameRu"), QStringLiteral("Обычный")}, {QStringLiteral("active"), true}},
+                QVariantMap{{QStringLiteral("id"), QStringLiteral("gaming")}, {QStringLiteral("nameEn"), QStringLiteral("Gaming")}, {QStringLiteral("nameRu"), QStringLiteral("Игры")}, {QStringLiteral("active"), false}},
+                QVariantMap{{QStringLiteral("id"), QStringLiteral("privacy")}, {QStringLiteral("nameEn"), QStringLiteral("Privacy")}, {QStringLiteral("nameRu"), QStringLiteral("Приватность")}, {QStringLiteral("active"), false}},
+                QVariantMap{{QStringLiteral("id"), QStringLiteral("public_wifi")}, {QStringLiteral("nameEn"), QStringLiteral("Public Wi-Fi")}, {QStringLiteral("nameRu"), QStringLiteral("Публичный Wi-Fi")}, {QStringLiteral("active"), false}},
+            };
+            emit scenariosChanged();
+        }
+        return;
+    }
+    m_api->httpGet(QStringLiteral("/api/v1/scenarios"), [this](int code, const QByteArray& body, const QString&) {
+        if (code == 200) {
+            const QJsonArray arr = QJsonDocument::fromJson(body).object().value(QStringLiteral("scenarios")).toArray();
+            QVariantList out;
+            for (const auto& v : arr) {
+                if (v.isObject()) out.append(v.toObject().toVariantMap());
+            }
+            m_scenariosList = std::move(out);
+            emit scenariosChanged();
+        }
+    });
+}
+
+void PortmasterBackend::applyScenario(const QString& id) {
+    if (m_demoMode) {
+        for (int i = 0; i < m_scenariosList.size(); ++i) {
+            QVariantMap m = m_scenariosList[i].toMap();
+            m.insert(QStringLiteral("active"), m.value(QStringLiteral("id")).toString() == id);
+            m_scenariosList[i] = m;
+        }
+        emit scenariosChanged();
+        emit toastMessage(QStringLiteral("Scenario"), id, false);
+        return;
+    }
+    const QByteArray payload = QJsonDocument(QJsonObject{{QStringLiteral("id"), id}}).toJson(QJsonDocument::Compact);
+    m_api->httpPost(QStringLiteral("/api/v1/scenarios/apply"), payload, QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                const QJsonArray arr = QJsonDocument::fromJson(resp).object().value(QStringLiteral("scenarios")).toArray();
+                QVariantList out;
+                for (const auto& v : arr) {
+                    if (v.isObject()) out.append(v.toObject().toVariantMap());
+                }
+                m_scenariosList = std::move(out);
+                emit scenariosChanged();
+                emit toastMessage(QStringLiteral("Scenario"),
+                    m_ru ? QStringLiteral("Сценарий применён.") : QStringLiteral("Scenario applied."),
+                    false);
+                refreshHttpData();
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Scenario"), msg.isEmpty() ? QStringLiteral("Failed") : msg, true);
+            }
+        });
+}
+
+void PortmasterBackend::runSelfTest() {
+    if (m_selfTestBusy) return;
+    m_selfTestBusy = true;
+    emit selfTestChanged();
+    if (m_demoMode) {
+        m_selfTestReportMap = QVariantMap{
+            {QStringLiteral("grade"), QStringLiteral("protected")},
+            {QStringLiteral("externalIp"), QStringLiteral("198.51.100.10")},
+            {QStringLiteral("countryCode"), QStringLiteral("DE")},
+            {QStringLiteral("encryptedDns"), true},
+            {QStringLiteral("youtubeOk"), true},
+            {QStringLiteral("youtubeMs"), 118},
+            {QStringLiteral("discordOk"), true},
+            {QStringLiteral("discordMs"), 142},
+        };
+        m_selfTestBusy = false;
+        emit selfTestChanged();
+        return;
+    }
+    m_api->httpGet(QStringLiteral("/api/v1/diagnostics/self-test"), [this](int code, const QByteArray& body, const QString& netErr) {
+        m_selfTestBusy = false;
+        if (code == 200) {
+            m_selfTestReportMap = QJsonDocument::fromJson(body).object().toVariantMap();
+        } else {
+            const QString msg = extractApiErrorMsg(body, netErr);
+            emit toastMessage(QStringLiteral("Self-Test"), msg.isEmpty() ? QStringLiteral("Failed") : msg, true);
+        }
+        emit selfTestChanged();
+    });
+}
+
+void PortmasterBackend::exportFullBackup() {
+    if (m_demoMode) {
+        m_modalTitle = m_ru ? QStringLiteral("Полный бэкап (демо)") : QStringLiteral("Full Backup (demo)");
+        m_modalBody = QStringLiteral("{\"version\":1,\"exportedAt\":0,\"profiles\":[],\"xray\":[],\"zapret\":[]}");
+        emit modalChanged();
+        return;
+    }
+    m_api->httpGet(QStringLiteral("/api/v1/backup/export"), [this](int code, const QByteArray& body, const QString& netErr) {
+        if (code == 200) {
+            m_modalTitle = m_ru ? QStringLiteral("Полный бэкап Portmaster (JSON)") : QStringLiteral("Full Portmaster Backup (JSON)");
+            m_modalBody = QString::fromUtf8(body);
+            emit modalChanged();
+        } else {
+            const QString msg = extractApiErrorMsg(body, netErr);
+            emit toastMessage(QStringLiteral("Backup"), msg.isEmpty() ? QStringLiteral("Export failed") : msg, true);
+        }
+    });
+}
+
+void PortmasterBackend::importFullBackup(const QString& json) {
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("Backup"), QStringLiteral("Imported (demo)."), false);
+        return;
+    }
+    m_api->httpPost(QStringLiteral("/api/v1/backup/import"), json.toUtf8(), QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                emit toastMessage(QStringLiteral("Backup"),
+                    m_ru ? QStringLiteral("Полный бэкап восстановлен.") : QStringLiteral("Full backup restored."),
+                    false);
+                refreshHttpData();
+                refreshScenarios();
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Backup"), msg.isEmpty() ? QStringLiteral("Import failed") : msg, true);
+            }
+        });
+}
+
+void PortmasterBackend::answerPromptWithRoute(const QString& promptId, const QString& appId, const QString& route) {
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("Prompt"), route, false);
+        return;
+    }
+    const QJsonObject body{
+        {QStringLiteral("promptId"), promptId},
+        {QStringLiteral("appId"), appId},
+        {QStringLiteral("route"), route},
+    };
+    m_api->httpPost(QStringLiteral("/api/v1/prompts/route"),
+        QJsonDocument(body).toJson(QJsonDocument::Compact),
+        QStringLiteral("application/json"),
+        [this, route](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                emit toastMessage(QStringLiteral("Prompt"), route, false);
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Prompt"), msg.isEmpty() ? QStringLiteral("Failed") : msg, true);
+            }
+        });
+}
+
+void PortmasterBackend::startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply, const QString& mode) {
+    const QString fl = normalizeZapretFlavor(flavor);
+    const QString effMode = mode.trimmed().isEmpty()
+        ? (fl == QLatin1String("byedpi") ? QStringLiteral("byebyedpi") : QStringLiteral("presets"))
+        : mode.trimmed().toLower();
     if (m_demoMode) {
         m_zapretAutotuneMap = QVariantMap{
             {QStringLiteral("running"), false},
             {QStringLiteral("flavor"), fl},
+            {QStringLiteral("mode"), effMode},
             {QStringLiteral("targets"), QStringList{QStringLiteral("youtube"), QStringLiteral("discord")}},
             {QStringLiteral("currentIndex"), 3},
             {QStringLiteral("total"), 3},
             {QStringLiteral("currentProfile"), QStringLiteral("done")},
             {QStringLiteral("bestProfileId"), QStringLiteral("zapret2-youtube-discord-multisplit")},
             {QStringLiteral("results"), QVariantList{
-                QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-youtube-discord-multisplit")}, {QStringLiteral("name"), QStringLiteral("YouTube + Discord (Multisplit + Fake)")}, {QStringLiteral("flavor"), fl}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 142}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 98}, {QStringLiteral("score"), 1760}},
-                QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-fakedsplit-tls")}, {QStringLiteral("name"), QStringLiteral("TLS Fakedsplit Balanced")}, {QStringLiteral("flavor"), fl}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 184}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 115}, {QStringLiteral("score"), 1701}},
-                QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-discord-only")}, {QStringLiteral("name"), QStringLiteral("Discord Voice & Media")}, {QStringLiteral("flavor"), fl}, {QStringLiteral("youtubeOk"), false}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 92}, {QStringLiteral("score"), 908}},
+                QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-youtube-discord-multisplit")}, {QStringLiteral("name"), QStringLiteral("YouTube + Discord (Multisplit + Fake)")}, {QStringLiteral("flavor"), fl}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 142}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 98}, {QStringLiteral("passedChecks"), 15}, {QStringLiteral("totalChecks"), 15}, {QStringLiteral("successPercent"), 100}, {QStringLiteral("medianMs"), 120}, {QStringLiteral("score"), 999880}},
+                QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-fakedsplit-tls")}, {QStringLiteral("name"), QStringLiteral("TLS Fakedsplit Balanced")}, {QStringLiteral("flavor"), fl}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 184}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 115}, {QStringLiteral("passedChecks"), 13}, {QStringLiteral("totalChecks"), 15}, {QStringLiteral("successPercent"), 86}, {QStringLiteral("medianMs"), 155}, {QStringLiteral("score"), 859845}},
+                QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-discord-only")}, {QStringLiteral("name"), QStringLiteral("Discord Voice & Media")}, {QStringLiteral("flavor"), fl}, {QStringLiteral("youtubeOk"), false}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 92}, {QStringLiteral("passedChecks"), 7}, {QStringLiteral("totalChecks"), 15}, {QStringLiteral("successPercent"), 46}, {QStringLiteral("medianMs"), 92}, {QStringLiteral("score"), 459908}},
             }},
         };
         emit zapretAutotuneChanged();
@@ -4212,6 +4457,7 @@ void PortmasterBackend::startZapretAutotune(const QString& flavor, bool youtube,
     }
     const QByteArray payload = QJsonDocument(QJsonObject{
         {QStringLiteral("flavor"), fl},
+        {QStringLiteral("mode"), effMode},
         {QStringLiteral("youtube"), youtube},
         {QStringLiteral("discord"), discord},
         {QStringLiteral("autoApply"), autoApply},
@@ -4951,16 +5197,29 @@ void PortmasterBackend::loadDemoData() {
         {QStringLiteral("flavor"), QStringLiteral("zapret2")},
         {QStringLiteral("activeProfileId"), QStringLiteral("zapret2-youtube-discord-multisplit")},
         {QStringLiteral("activeProfileName"), QStringLiteral("YouTube + Discord (Multisplit + Fake)")},
+        {QStringLiteral("byedpiInstalled"), true},
+        {QStringLiteral("byedpiVersion"), QStringLiteral("v0.17.3")},
         {QStringLiteral("zapret2Installed"), true},
         {QStringLiteral("zapret2Version"), QStringLiteral("v0.9.5")},
         {QStringLiteral("flowsealInstalled"), false},
         {QStringLiteral("flowsealVersion"), QStringLiteral("")},
         {QStringLiteral("supportsFlowseal"), true},
+        {QStringLiteral("usesWindivert"), false},
+        {QStringLiteral("windowsMode"), QStringLiteral("portmaster")},
+        {QStringLiteral("firewallPausedByZapret"), false},
         {QStringLiteral("perAppIsolation"), QStringLiteral("nfqueue-connmark")},
         {QStringLiteral("pids"), QVariantList{4128}},
     };
     m_zapretUpdatesMap = QVariantMap{
         {QStringLiteral("checkedAt"), QDateTime::currentSecsSinceEpoch()},
+        {QStringLiteral("byedpi"), QVariantMap{
+            {QStringLiteral("installed"), true},
+            {QStringLiteral("repo"), QStringLiteral("hufrea/byedpi")},
+            {QStringLiteral("installedTag"), QStringLiteral("v0.17.3")},
+            {QStringLiteral("latestTag"), QStringLiteral("v0.17.3")},
+            {QStringLiteral("updateAvailable"), false},
+            {QStringLiteral("status"), QStringLiteral("up-to-date")},
+        }},
         {QStringLiteral("zapret2"), QVariantMap{
             {QStringLiteral("installed"), true},
             {QStringLiteral("repo"), QStringLiteral("bol-van/zapret2")},

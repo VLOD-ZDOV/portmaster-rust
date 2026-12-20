@@ -70,11 +70,13 @@ pub enum ViewTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[derive(Default)]
 pub enum Page {
+    Dashboard,
     Monitor,
     #[default]
     Apps,
     AppDetail(String),
     Xray,
+    Zapret,
     Settings,
     Support,
 }
@@ -92,6 +94,194 @@ pub struct AppNotification {
     pub is_prompt: bool,
     /// Unix expiry time, if the notification has one.
     pub expires_at: Option<i64>,
+    /// Optional scoped app profile ID (`local/...`) associated with this prompt.
+    pub app_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ZapretStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub active_profile_id: String,
+    #[serde(default)]
+    pub active_profile_name: String,
+    #[serde(default)]
+    pub byedpi_installed: bool,
+    #[serde(default)]
+    pub byedpi_version: String,
+    #[serde(default)]
+    pub zapret2_installed: bool,
+    #[serde(default)]
+    pub zapret2_version: String,
+    #[serde(default)]
+    pub flowseal_installed: bool,
+    #[serde(default)]
+    pub flowseal_version: String,
+    #[serde(default)]
+    pub supports_flowseal: bool,
+    #[serde(default)]
+    pub uses_windivert: bool,
+    #[serde(default)]
+    pub per_app_isolation: String,
+    #[serde(default)]
+    pub windows_mode: String,
+    #[serde(default)]
+    pub firewall_paused_by_zapret: bool,
+    #[serde(default)]
+    pub watchdog_enabled: bool,
+    #[serde(default)]
+    pub watchdog_status: String,
+    #[serde(default)]
+    pub watchdog_last_check: i64,
+    #[serde(default)]
+    pub watchdog_last_switch: Option<String>,
+    #[serde(default)]
+    pub watchdog_failures: u32,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ZapretProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub tcp_ports: String,
+    #[serde(default)]
+    pub udp_ports: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTuneCandidate {
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub youtube_ok: bool,
+    #[serde(default)]
+    pub discord_ok: bool,
+    #[serde(default)]
+    pub passed_checks: usize,
+    #[serde(default)]
+    pub total_checks: usize,
+    #[serde(default)]
+    pub success_percent: u8,
+    #[serde(default)]
+    pub median_ms: Option<u64>,
+    #[serde(default)]
+    pub score: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTuneStatus {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub completed: usize,
+    #[serde(default)]
+    pub current_profile: String,
+    #[serde(default)]
+    pub best_profile_id: Option<String>,
+    #[serde(default)]
+    pub results: Vec<AutoTuneCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name_en: String,
+    #[serde(default)]
+    pub name_ru: String,
+    #[serde(default)]
+    pub description_en: String,
+    #[serde(default)]
+    pub description_ru: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfTestCheck {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfTestReport {
+    #[serde(default)]
+    pub grade: String,
+    #[serde(default)]
+    pub checked_at: i64,
+    #[serde(default)]
+    pub external_ip: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub country_name: Option<String>,
+    #[serde(default)]
+    pub asn: Option<u32>,
+    #[serde(default)]
+    pub as_org: Option<String>,
+    #[serde(default)]
+    pub firewall_running: bool,
+    #[serde(default)]
+    pub encrypted_dns: bool,
+    #[serde(default)]
+    pub youtube_ok: bool,
+    #[serde(default)]
+    pub youtube_ms: Option<u64>,
+    #[serde(default)]
+    pub discord_ok: bool,
+    #[serde(default)]
+    pub discord_ms: Option<u64>,
+    #[serde(default)]
+    pub checks: Vec<SelfTestCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastBanner {
+    pub title: String,
+    pub message: String,
+    pub is_err: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -198,6 +388,21 @@ pub struct AppState {
     pub set_busy: WriteSignal<bool>,
     pub filter_query: ReadSignal<String>,
     pub set_filter_query: WriteSignal<String>,
+
+    pub zapret_status: ReadSignal<ZapretStatus>,
+    pub set_zapret_status: WriteSignal<ZapretStatus>,
+    pub zapret_profiles: ReadSignal<Vec<ZapretProfile>>,
+    pub set_zapret_profiles: WriteSignal<Vec<ZapretProfile>>,
+    pub zapret_autotune: ReadSignal<AutoTuneStatus>,
+    pub set_zapret_autotune: WriteSignal<AutoTuneStatus>,
+    pub scenarios: ReadSignal<Vec<ScenarioInfo>>,
+    pub set_scenarios: WriteSignal<Vec<ScenarioInfo>>,
+    pub self_test_report: ReadSignal<Option<SelfTestReport>>,
+    pub set_self_test_report: WriteSignal<Option<SelfTestReport>>,
+    pub self_test_busy: ReadSignal<bool>,
+    pub set_self_test_busy: WriteSignal<bool>,
+    pub toast: ReadSignal<Option<ToastBanner>>,
+    pub set_toast: WriteSignal<Option<ToastBanner>>,
 }
 
 impl AppState {
@@ -227,6 +432,13 @@ impl AppState {
         let (settings, set_settings) = signal(Vec::<Setting>::new());
         let (is_busy, set_busy) = signal(false);
         let (filter_query, set_filter_query) = signal(String::new());
+        let (zapret_status, set_zapret_status) = signal(ZapretStatus::default());
+        let (zapret_profiles, set_zapret_profiles) = signal(Vec::<ZapretProfile>::new());
+        let (zapret_autotune, set_zapret_autotune) = signal(AutoTuneStatus::default());
+        let (scenarios, set_scenarios) = signal(Vec::<ScenarioInfo>::new());
+        let (self_test_report, set_self_test_report) = signal(None::<SelfTestReport>);
+        let (self_test_busy, set_self_test_busy) = signal(false);
+        let (toast, set_toast) = signal(None::<ToastBanner>);
 
         let state = Self {
             client,
@@ -278,10 +490,27 @@ impl AppState {
             set_busy,
             filter_query,
             set_filter_query,
+
+            zapret_status,
+            set_zapret_status,
+            zapret_profiles,
+            set_zapret_profiles,
+            zapret_autotune,
+            set_zapret_autotune,
+            scenarios,
+            set_scenarios,
+            self_test_report,
+            set_self_test_report,
+            self_test_busy,
+            set_self_test_busy,
+            toast,
+            set_toast,
         };
 
         // Subscribe to live database streams
         state.init_subscriptions();
+        state.refresh_zapret();
+        state.refresh_scenarios();
 
         state
     }
@@ -547,6 +776,15 @@ impl AppState {
                         });
                     } else {
                         notif_set.update(|list: &mut Vec<AppNotification>| {
+                            let app_id = val
+                                .get("EventData")
+                                .and_then(|ed| {
+                                    ed.get("Profile")
+                                        .or_else(|| ed.get("Process").and_then(|p| p.get("Profile")))
+                                })
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .filter(|s| !s.is_empty());
                             let item = AppNotification {
                                 id: id.clone(),
                                 title,
@@ -555,6 +793,7 @@ impl AppState {
                                 time: "Now",
                                 is_prompt: active_prompt,
                                 expires_at,
+                                app_id,
                             };
                             if let Some(pos) = list.iter().position(|n| n.id == id) {
                                 list[pos] = item;
@@ -704,7 +943,7 @@ impl AppState {
             Page::Monitor => {
                 self.set_active_view.set(ViewTab::Monitor);
             }
-            Page::Support => {}
+            Page::Support | Page::Dashboard | Page::Zapret => {}
         }
         self.set_current_page.set(page);
     }
@@ -738,6 +977,7 @@ impl AppState {
                 time: "Now",
                 is_prompt: false,
                 expires_at: None,
+                app_id: None,
             });
         });
     }
@@ -788,6 +1028,7 @@ impl AppState {
                         time: "Now",
                         is_prompt: false,
                         expires_at: None,
+                        app_id: None,
                     });
                 });
             }
@@ -1276,6 +1517,7 @@ impl AppState {
                         time: "Now",
                         is_prompt: false,
                         expires_at: None,
+                        app_id: None,
                     });
                 });
             }
@@ -1938,6 +2180,326 @@ impl AppState {
                 }
             }
             state.notify_local("Sync", "Failed to import profile. Check format.", "error");
+        });
+    }
+
+    pub fn show_toast(&self, title: &str, message: &str, is_err: bool) {
+        let set_toast = self.set_toast;
+        set_toast.set(Some(ToastBanner {
+            title: title.to_string(),
+            message: message.to_string(),
+            is_err,
+        }));
+    }
+
+    pub fn refresh_zapret(&self) {
+        let base = api_base_url();
+        let set_status = self.set_zapret_status;
+        let set_profiles = self.set_zapret_profiles;
+        let set_tune = self.set_zapret_autotune;
+        spawn_local(async move {
+            if let Ok(resp) = gloo_net::http::Request::get(&format!("{base}/api/v1/zapret/status")).send().await {
+                if let Ok(st) = resp.json::<ZapretStatus>().await {
+                    set_status.set(st);
+                }
+            }
+            if let Ok(resp) = gloo_net::http::Request::get(&format!("{base}/api/v1/zapret/profiles")).send().await {
+                if let Ok(profs) = resp.json::<Vec<ZapretProfile>>().await {
+                    set_profiles.set(profs);
+                }
+            }
+            if let Ok(resp) = gloo_net::http::Request::get(&format!("{base}/api/v1/zapret/autotune/status")).send().await {
+                if let Ok(tune) = resp.json::<AutoTuneStatus>().await {
+                    set_tune.set(tune);
+                }
+            }
+        });
+    }
+
+    pub fn zapret_action(&self, action: &'static str) {
+        let url = format!("{}/api/v1/zapret/{action}", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            match gloo_net::http::Request::post(&url).send().await {
+                Ok(resp) if resp.ok() => {
+                    if let Ok(st) = resp.json::<ZapretStatus>().await {
+                        state.set_zapret_status.set(st);
+                    }
+                    state.show_toast("DPI Bypass", &format!("Action '{action}' completed"), false);
+                }
+                Ok(resp) => {
+                    let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                    state.show_toast("DPI Bypass", &msg, true);
+                }
+                Err(e) => state.show_toast("DPI Bypass", &e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn zapret_download(&self, flavor: String) {
+        let url = format!("{}/api/v1/zapret/download", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({ "flavor": flavor }).to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(body) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        state.show_toast("DPI Bypass", "Engine downloaded successfully", false);
+                        state.refresh_zapret();
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("DPI Download Failed", &msg, true);
+                    }
+                    Err(e) => state.show_toast("DPI Download Failed", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn zapret_select_profile(&self, profile_id: String, flavor: String) {
+        let url = format!("{}/api/v1/zapret/select", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({
+            "profileId": profile_id,
+            "flavor": flavor,
+            "restart": true,
+        })
+        .to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(body) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(st) = resp.json::<ZapretStatus>().await {
+                            state.set_zapret_status.set(st);
+                        }
+                        state.refresh_zapret();
+                        state.show_toast("DPI Bypass", "Strategy applied", false);
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("DPI Bypass", &msg, true);
+                    }
+                    Err(e) => state.show_toast("DPI Bypass", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn zapret_set_windows_mode(&self, mode: &'static str) {
+        let url = format!("{}/api/v1/zapret/windows-mode", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({ "mode": mode }).to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(body) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(st) = resp.json::<ZapretStatus>().await {
+                            state.set_zapret_status.set(st);
+                        }
+                        state.show_toast("Windows Mode", &format!("Switched to {mode} mode"), false);
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Mode Switch Failed", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Mode Switch Failed", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn zapret_set_watchdog(&self, enabled: bool, check_now: bool) {
+        let url = format!("{}/api/v1/zapret/watchdog", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({ "enabled": enabled, "checkNow": check_now }).to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(body) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(st) = resp.json::<ZapretStatus>().await {
+                            state.set_zapret_status.set(st);
+                        }
+                        if check_now {
+                            state.show_toast("Watchdog", "Health check completed", false);
+                        }
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Watchdog", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Watchdog", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn zapret_start_autotune(&self, mode: String, flavor: String) {
+        let url = format!("{}/api/v1/zapret/autotune/start", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({
+            "mode": mode,
+            "flavor": flavor,
+            "youtube": true,
+            "discord": true,
+            "autoApply": true,
+        })
+        .to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(body) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(tune) = resp.json::<AutoTuneStatus>().await {
+                            state.set_zapret_autotune.set(tune);
+                        }
+                        state.show_toast("Auto-Tune", "Strategy search started", false);
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Auto-Tune", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Auto-Tune", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn zapret_stop_autotune(&self) {
+        let url = format!("{}/api/v1/zapret/autotune/stop", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(resp) = gloo_net::http::Request::post(&url).send().await {
+                if let Ok(tune) = resp.json::<AutoTuneStatus>().await {
+                    state.set_zapret_autotune.set(tune);
+                }
+            }
+        });
+    }
+
+    pub fn refresh_scenarios(&self) {
+        let url = format!("{}/api/v1/scenarios", api_base_url());
+        let set_sc = self.set_scenarios;
+        spawn_local(async move {
+            if let Ok(resp) = gloo_net::http::Request::get(&url).send().await {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = val.get("scenarios").cloned() {
+                        if let Ok(list) = serde_json::from_value::<Vec<ScenarioInfo>>(arr) {
+                            set_sc.set(list);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn apply_scenario(&self, id: String) {
+        let url = format!("{}/api/v1/scenarios/apply", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({ "id": id }).to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(body) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            if let Some(arr) = val.get("scenarios").cloned() {
+                                if let Ok(list) = serde_json::from_value::<Vec<ScenarioInfo>>(arr) {
+                                    state.set_scenarios.set(list);
+                                }
+                            }
+                        }
+                        state.show_toast("Scenario", "Protection scenario applied", false);
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Scenario", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Scenario", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn run_self_test(&self) {
+        let url = format!("{}/api/v1/diagnostics/self-test", api_base_url());
+        let state = self.clone();
+        state.set_self_test_busy.set(true);
+        spawn_local(async move {
+            match gloo_net::http::Request::get(&url).send().await {
+                Ok(resp) if resp.ok() => {
+                    if let Ok(report) = resp.json::<SelfTestReport>().await {
+                        state.set_self_test_report.set(Some(report));
+                    }
+                }
+                Ok(resp) => {
+                    let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                    state.show_toast("Self-Test", &msg, true);
+                }
+                Err(e) => state.show_toast("Self-Test", &e.to_string(), true),
+            }
+            state.set_self_test_busy.set(false);
+        });
+    }
+
+    pub fn export_full_backup(&self) {
+        let url = format!("{}/api/v1/backup/export", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(resp) = gloo_net::http::Request::get(&url).send().await {
+                if resp.ok() {
+                    if let Ok(txt) = resp.text().await {
+                        state.set_sync_modal_text.set(Some(("Full Portmaster Backup (JSON)".to_string(), txt)));
+                        return;
+                    }
+                }
+            }
+            state.show_toast("Backup", "Failed to export full backup", true);
+        });
+    }
+
+    pub fn import_full_backup(&self, payload: String) {
+        let url = format!("{}/api/v1/backup/import", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(payload) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        state.show_toast("Backup", "Full backup restored successfully", false);
+                        state.refresh_zapret();
+                        state.refresh_scenarios();
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Backup Import Failed", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Backup Import Failed", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn route_prompt(&self, prompt_id: String, app_id: String, route: &'static str) {
+        let url = format!("{}/api/v1/prompts/route", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({
+            "promptId": prompt_id,
+            "appId": app_id,
+            "route": route,
+        })
+        .to_string();
+        state.set_notifications.update(|list| list.retain(|n| n.id != prompt_id));
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).header("Content-Type", "application/json").body(body) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        state.show_toast("Prompt", &format!("Decision applied: {route}"), false);
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Prompt", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Prompt", &e.to_string(), true),
+                }
+            }
         });
     }
 }

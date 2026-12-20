@@ -1,4 +1,4 @@
-//! Zapret v2 (`bol-van/zapret2`) and Flowseal (`Flowseal/zapret-discord-youtube`)
+//! ByeDPI (`hufrea/byedpi`), Zapret v2 (`bol-van/zapret2`), and Flowseal (`Flowseal/zapret-discord-youtube`)
 //! DPI bypass integration for Portmaster.
 
 pub mod api;
@@ -24,17 +24,17 @@ use serde_json::{json, Value};
 
 use crate::autotune::AutoTuneController;
 use crate::downloader::{
-    check_updates as compute_zapret_updates, download_flowseal, download_zapret2,
-    installed_tag, zapret2_binary_path,
+    byedpi_binary_path, check_updates as compute_zapret_updates, download_byedpi,
+    download_flowseal, download_zapret2, installed_tag, zapret2_binary_path,
 };
 use crate::flowseal_parser::load_flowseal_profiles;
 pub use crate::iptables_linux::{cleanup_iptables, MAX_ZAPRET_SLOTS, ZAPRET_MARK_BASE};
-use crate::manager::{SlotSpec, ZapretManager};
+use crate::manager::{parse_port_ranges, port_matches_ranges, SlotSpec, ZapretManager};
 pub use crate::model::{
     ActiveSlotInfo, AppZapretOverride, AutoTuneCandidateResult, AutoTuneStatus, ZapretFlavor,
     ZapretProfile, ZapretStatus,
 };
-use crate::presets::builtin_zapret2_profiles;
+use crate::presets::{builtin_byedpi_profiles, builtin_zapret2_profiles};
 use crate::store::ZapretStore;
 
 pub use error::{Error, Result};
@@ -47,6 +47,26 @@ pub const CFG_ZAPRET_ACTIVE_PROFILE: &str = "zapret/activeProfile";
 pub const CFG_ZAPRET_GAME_FILTER: &str = "zapret/gameFilter";
 pub const CFG_ZAPRET_CUSTOM_HOSTLIST: &str = "zapret/customHostlist";
 pub const CFG_ZAPRET_EXCLUDE_HOSTLIST: &str = "zapret/excludeHostlist";
+pub const CFG_ZAPRET_WATCHDOG: &str = "zapret/watchdog";
+
+/// Returns the platform-default DPI bypass engine (`byedpi` on Windows to avoid
+/// WinDivert conflicts with Portmaster's WFP driver, `zapret2` on Linux).
+pub const fn default_flavor_str() -> &'static str {
+    if cfg!(windows) {
+        "byedpi"
+    } else {
+        "zapret2"
+    }
+}
+
+/// Returns the platform-default DPI bypass strategy profile ID.
+pub const fn default_profile_id_str() -> &'static str {
+    if cfg!(windows) {
+        "byedpi-youtube-discord-auto"
+    } else {
+        "zapret2-youtube-discord-multisplit"
+    }
+}
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -91,7 +111,7 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
         ConfigOption::new(
             "Enable Zapret DPI Bypass",
             CFG_ZAPRET_ENABLE,
-            "Enables Zapret v2 / Flowseal DPI circumvention module.",
+            "Enables ByeDPI (userspace), Zapret v2, or Flowseal DPI circumvention module.",
             pm_config::OPT_TYPE_BOOL,
             Value::Bool(false),
         )
@@ -103,12 +123,17 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
         ConfigOption::new(
             "Zapret Engine Flavor",
             CFG_ZAPRET_FLAVOR,
-            "Selects Zapret v2 (Linux & Windows) or Flowseal zapret-discord-youtube (Windows only).",
+            "Selects ByeDPI (userspace, no WinDivert), Zapret v2 (Linux & Windows), or Flowseal (Windows only).",
             pm_config::OPT_TYPE_STRING,
-            Value::String("zapret2".to_string()),
+            Value::String(default_flavor_str().to_string()),
         )
         .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
         .with_possible_values(vec![
+            PossibleValue {
+                name: "ByeDPI (Userspace — No WinDivert)".to_string(),
+                description: "Userspace SOCKS5 DPI bypass routed via Portmaster; keeps Windows firewall active".to_string(),
+                value: Value::String("byedpi".to_string()),
+            },
             PossibleValue {
                 name: "Zapret v2 (bol-van/zapret2)".to_string(),
                 description: "Original Zapret v2 (nfqws2 on Linux, winws2 on Windows)".to_string(),
@@ -154,7 +179,7 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
             CFG_ZAPRET_ACTIVE_PROFILE,
             "ID of the active global Zapret DPI bypass strategy.",
             pm_config::OPT_TYPE_STRING,
-            Value::String("zapret2-youtube-discord-multisplit".to_string()),
+            Value::String(default_profile_id_str().to_string()),
         )
         .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(5))
@@ -196,6 +221,18 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(8))
         .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
     )?;
+    config.register(
+        ConfigOption::new(
+            "Zapret Watchdog Self-Healing",
+            CFG_ZAPRET_WATCHDOG,
+            "Automatically checks YouTube/Discord reachability and switches to the next working strategy when failures persist.",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(false),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(9))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
     Ok(())
 }
 
@@ -220,7 +257,35 @@ struct AppliedState {
     app_overrides: Vec<AppZapretOverride>,
 }
 
-/// Main Zapret service integrated into `pm-core`.
+#[derive(Debug, Clone)]
+struct ByeDpiSlotRoute {
+    port: u16,
+    tcp_ports: Vec<(u16, u16)>,
+    udp_ports: Vec<(u16, u16)>,
+}
+
+#[derive(Debug, Clone)]
+struct WatchdogState {
+    status: String,
+    last_check: i64,
+    last_switch: Option<String>,
+    consecutive_failures: u32,
+    tried_ids: HashSet<String>,
+}
+
+impl Default for WatchdogState {
+    fn default() -> Self {
+        Self {
+            status: "disabled".to_string(),
+            last_check: 0,
+            last_switch: None,
+            consecutive_failures: 0,
+            tried_ids: HashSet::new(),
+        }
+    }
+}
+
+/// Main Zapret / ByeDPI service integrated into `pm-core`.
 pub struct Zapret {
     pub config: Arc<Config>,
     pub store: ZapretStore,
@@ -231,12 +296,17 @@ pub struct Zapret {
     app_overrides: RwLock<Vec<AppZapretOverride>>,
     app_slots: RwLock<HashMap<String, Option<u8>>>,
     global_slot_active: AtomicBool,
+    byedpi_active: AtomicBool,
+    byedpi_routes: RwLock<HashMap<u8, ByeDpiSlotRoute>>,
+    byedpi_ports: RwLock<HashSet<u16>>,
+    byedpi_exclude_hosts: RwLock<Vec<String>>,
     runtime_ready: AtomicBool,
     applied_state: Mutex<Option<AppliedState>>,
     on_routing_changed: RwLock<Option<RoutingChangedCallback>>,
     firewall_hooks: RwLock<Option<FirewallHooks>>,
     firewall_paused: AtomicBool,
     update_cache: Mutex<Option<(i64, Value)>>,
+    watchdog: Mutex<WatchdogState>,
 }
 
 impl Zapret {
@@ -257,12 +327,17 @@ impl Zapret {
             app_overrides: RwLock::new(Vec::new()),
             app_slots: RwLock::new(HashMap::new()),
             global_slot_active: AtomicBool::new(false),
+            byedpi_active: AtomicBool::new(false),
+            byedpi_routes: RwLock::new(HashMap::new()),
+            byedpi_ports: RwLock::new(HashSet::new()),
+            byedpi_exclude_hosts: RwLock::new(Vec::new()),
             runtime_ready: AtomicBool::new(false),
             applied_state: Mutex::new(None),
             on_routing_changed: RwLock::new(None),
             firewall_hooks: RwLock::new(None),
             firewall_paused: AtomicBool::new(false),
             update_cache: Mutex::new(None),
+            watchdog: Mutex::new(WatchdogState::default()),
         })
     }
 
@@ -374,7 +449,7 @@ impl Zapret {
     }
 
     pub fn flavor(&self) -> ZapretFlavor {
-        let raw = self.config.get_as_string(CFG_ZAPRET_FLAVOR, "zapret2")();
+        let raw = self.config.get_as_string(CFG_ZAPRET_FLAVOR, default_flavor_str())();
         let parsed = ZapretFlavor::parse(&raw);
         if parsed == ZapretFlavor::Flowseal && !cfg!(windows) {
             ZapretFlavor::Zapret2
@@ -385,14 +460,15 @@ impl Zapret {
 
     pub fn active_profile_id(&self) -> String {
         self.config
-            .get_as_string(CFG_ZAPRET_ACTIVE_PROFILE, "zapret2-youtube-discord-multisplit")()
+            .get_as_string(CFG_ZAPRET_ACTIVE_PROFILE, default_profile_id_str())()
             .trim()
             .to_string()
     }
 
     pub fn list_profiles(&self) -> Vec<ZapretProfile> {
         let gf = self.game_filter_enabled();
-        let mut out = builtin_zapret2_profiles();
+        let mut out = builtin_byedpi_profiles();
+        out.extend(builtin_zapret2_profiles());
         if gf {
             for p in &mut out {
                 p.game_filter = true;
@@ -446,6 +522,9 @@ impl Zapret {
     }
 
     pub fn supports_per_app_isolation(&self) -> bool {
+        if self.flavor() == ZapretFlavor::ByeDpi {
+            return true;
+        }
         #[cfg(target_os = "linux")]
         {
             true
@@ -468,12 +547,13 @@ impl Zapret {
     }
 
     fn has_actionable_enabled_app_overrides(&self) -> bool {
+        let byedpi = self.flavor() == ZapretFlavor::ByeDpi;
         self.app_overrides
             .read()
             .map(|list| {
                 list.iter().any(|ov| {
                     Self::override_enables_zapret(ov)
-                        && (cfg!(target_os = "linux") || !ov.process_names.is_empty())
+                        && (cfg!(target_os = "linux") || byedpi || !ov.process_names.is_empty())
                 })
             })
             .unwrap_or(false)
@@ -609,9 +689,10 @@ impl Zapret {
         self.compute_slot_plan_for(flavor, true)
     }
 
-    /// Returns the Linux Zapret NFQUEUE slot for `app_id`, or `None` when disabled for this app.
+    /// Returns the Linux Zapret NFQUEUE slot for `app_id`, or `None` when disabled
+    /// for this app or when userspace ByeDPI proxy routing is active.
     pub fn slot_for_app(&self, app_id: &str) -> Option<u8> {
-        if !self.manager.is_running() {
+        if self.byedpi_active.load(Ordering::Acquire) || !self.manager.is_running() {
             return None;
         }
         let guard = self.app_slots.read().ok()?;
@@ -619,6 +700,116 @@ impl Zapret {
             Some(opt) => *opt,
             None => self.global_slot_active.load(Ordering::Acquire).then_some(0),
         }
+    }
+
+    fn clear_byedpi_routing(&self) {
+        self.byedpi_active.store(false, Ordering::Release);
+        if let Ok(mut routes) = self.byedpi_routes.write() {
+            routes.clear();
+        }
+        if let Ok(mut ports) = self.byedpi_ports.write() {
+            ports.clear();
+        }
+        if let Ok(mut excludes) = self.byedpi_exclude_hosts.write() {
+            excludes.clear();
+        }
+    }
+
+    fn refresh_byedpi_routing(&self, specs: &[SlotSpec], exclude_hostlist: &[String]) {
+        let active_slots = self.manager.active_slots();
+        let mut routes: HashMap<u8, ByeDpiSlotRoute> = HashMap::new();
+        let mut ports: HashSet<u16> = HashSet::new();
+        for info in active_slots {
+            if info.port == 0 {
+                continue;
+            }
+            let Some(spec) = specs.iter().find(|s| s.slot == info.slot) else {
+                continue;
+            };
+            ports.insert(info.port);
+            routes.insert(
+                info.slot,
+                ByeDpiSlotRoute {
+                    port: info.port,
+                    tcp_ports: parse_port_ranges(&spec.profile.tcp_ports),
+                    udp_ports: parse_port_ranges(&spec.profile.udp_ports),
+                },
+            );
+        }
+        let normalized_excludes: Vec<String> = exclude_hostlist
+            .iter()
+            .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let has_routes = !routes.is_empty();
+        if let Ok(mut guard) = self.byedpi_routes.write() {
+            *guard = routes;
+        }
+        if let Ok(mut guard) = self.byedpi_ports.write() {
+            *guard = ports;
+        }
+        if let Ok(mut guard) = self.byedpi_exclude_hosts.write() {
+            *guard = normalized_excludes;
+        }
+        self.byedpi_active.store(has_routes, Ordering::Release);
+    }
+
+    /// Returns true when Portmaster's local redirect proxy (port 719) must run for ByeDPI.
+    pub fn needs_local_proxy(&self) -> bool {
+        self.byedpi_active.load(Ordering::Acquire) && self.manager.is_running()
+    }
+
+    /// Returns true if `port` belongs to a running ByeDPI child process.
+    pub fn is_byedpi_port(&self, port: u16) -> bool {
+        port > 0
+            && self.byedpi_active.load(Ordering::Acquire)
+            && self
+                .byedpi_ports
+                .read()
+                .ok()
+                .is_some_and(|ports| ports.contains(&port))
+    }
+
+    /// Returns the `socks5://127.0.0.1:<port>` URL if the given connection should be
+    /// routed through an active ByeDPI slot.
+    pub fn byedpi_proxy_for_connection(
+        &self,
+        app_id: &str,
+        ip_protocol: u8,
+        dst_port: u16,
+        domain: &str,
+    ) -> Option<String> {
+        if !self.needs_local_proxy() {
+            return None;
+        }
+        let norm_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !norm_domain.is_empty() {
+            if let Ok(excludes) = self.byedpi_exclude_hosts.read() {
+                if excludes.iter().any(|entry| {
+                    norm_domain == *entry
+                        || (norm_domain.len() > entry.len()
+                            && norm_domain.ends_with(entry.as_str())
+                            && norm_domain.as_bytes()[norm_domain.len() - entry.len() - 1] == b'.')
+                }) {
+                    return None;
+                }
+            }
+        }
+        let slot = {
+            let guard = self.app_slots.read().ok()?;
+            match guard.get(app_id) {
+                Some(opt) => (*opt)?,
+                None => self.global_slot_active.load(Ordering::Acquire).then_some(0)?,
+            }
+        };
+        let routes = self.byedpi_routes.read().ok()?;
+        let route = routes.get(&slot)?;
+        let matches_port = match ip_protocol {
+            6 => port_matches_ranges(&route.tcp_ports, dst_port),
+            17 => port_matches_ranges(&route.udp_ports, dst_port),
+            _ => false,
+        };
+        matches_port.then(|| format!("socks5://127.0.0.1:{}", route.port))
     }
 
     fn current_desired_state(&self, include_global: bool) -> AppliedState {
@@ -657,7 +848,7 @@ impl Zapret {
         if let Ok(mut guard) = self.app_slots.write() {
             *guard = app_map;
         }
-        let has_effective_work = if cfg!(target_os = "linux") {
+        let has_effective_work = if cfg!(target_os = "linux") || desired.flavor == ZapretFlavor::ByeDpi {
             !specs.is_empty()
         } else {
             let applist_ok = self.manager.supports_applist(desired.flavor);
@@ -666,12 +857,17 @@ impl Zapret {
                 .any(|s| s.is_global || (applist_ok && !s.process_names.is_empty()))
         };
         if !has_effective_work {
+            self.clear_byedpi_routing();
             self.manager.stop();
             *applied = None;
             self.resume_windows_firewall();
             return Ok(());
         }
-        self.pause_windows_firewall();
+        if desired.flavor.uses_local_proxy() {
+            self.resume_windows_firewall();
+        } else {
+            self.pause_windows_firewall();
+        }
         match self.manager.start_slots(
             desired.flavor,
             &specs,
@@ -681,17 +877,26 @@ impl Zapret {
         ) {
             Ok(()) => {
                 if self.manager.is_running() {
+                    if desired.flavor == ZapretFlavor::ByeDpi {
+                        self.refresh_byedpi_routing(&specs, &desired.exclude_hostlist);
+                    } else {
+                        self.clear_byedpi_routing();
+                    }
                     *applied = Some(desired);
                 } else {
+                    self.clear_byedpi_routing();
                     *applied = None;
                     self.resume_windows_firewall();
                 }
                 Ok(())
             }
             Err(error) => {
+                self.clear_byedpi_routing();
                 self.global_slot_active.store(false, Ordering::Release);
                 *applied = None;
-                self.resume_windows_firewall();
+                if !desired.flavor.uses_local_proxy() {
+                    self.resume_windows_firewall();
+                }
                 Err(error)
             }
         }
@@ -718,6 +923,7 @@ impl Zapret {
             } else if self.manager.is_running() {
                 {
                     let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.clear_byedpi_routing();
                     self.manager.stop();
                     self.global_slot_active.store(false, Ordering::Release);
                     *applied = None;
@@ -769,6 +975,7 @@ impl Zapret {
                     tracing::warn!(%error, "zapret: failed to keep per-app slots active after global stop");
                 }
             } else {
+                self.clear_byedpi_routing();
                 self.global_slot_active.store(false, Ordering::Release);
                 if let Ok(mut guard) = self.app_slots.write() {
                     guard.clear();
@@ -785,6 +992,7 @@ impl Zapret {
     /// or the Windows firewall pause state.
     fn suspend_processes(&self) {
         let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_byedpi_routing();
         self.global_slot_active.store(false, Ordering::Release);
         self.manager.stop();
         *applied = None;
@@ -819,6 +1027,7 @@ impl Zapret {
             let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
             if !self.should_run() {
                 if self.manager.is_running() {
+                    self.clear_byedpi_routing();
                     self.global_slot_active.store(false, Ordering::Release);
                     self.manager.stop();
                     *applied = None;
@@ -889,6 +1098,101 @@ impl Zapret {
         Ok(())
     }
 
+    /// Selects an existing profile, or persists a discovered ByeByeDPI auto-tune
+    /// candidate (with the Discord UDP fake group attached) before selecting it.
+    pub fn select_or_save_profile(
+        &self,
+        id: &str,
+        flavor_opt: Option<ZapretFlavor>,
+        apply: bool,
+    ) -> Result<()> {
+        if self
+            .list_profiles()
+            .iter()
+            .any(|p| p.id == id && flavor_opt.is_none_or(|f| f == p.flavor))
+        {
+            return self.select_profile(id, flavor_opt, apply);
+        }
+        let candidate = self
+            .autotune
+            .status
+            .lock()
+            .ok()
+            .and_then(|st| st.results.iter().find(|r| r.profile_id == id).cloned())
+            .ok_or_else(|| Error::ProfileNotFound(id.to_string()))?;
+        let cand_flavor = ZapretFlavor::parse(&candidate.flavor);
+        if candidate.args.is_empty() {
+            return Err(Error::ProfileNotFound(id.to_string()));
+        }
+        let mut args = candidate.args.clone();
+        if cand_flavor == ZapretFlavor::ByeDpi {
+            ensure_byedpi_discord_udp_group(&mut args);
+        }
+        let profile = ZapretProfile {
+            id: candidate.profile_id,
+            name: candidate.name,
+            flavor: cand_flavor,
+            description: format!(
+                "Auto-tuned strategy ({}/{} checks passed, {}%)",
+                candidate.passed_checks, candidate.total_checks, candidate.success_percent
+            ),
+            args,
+            tcp_ports: "80,443,2053,2083,2087,2096,8443".to_string(),
+            udp_ports: "443,19294-19344,50000-65535".to_string(),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: false,
+            source_file: None,
+        };
+        let saved = self.store.upsert_profile(profile)?;
+        self.select_profile(&saved.id, Some(saved.flavor), apply)
+    }
+
+    /// Switches between Portmaster firewall mode (`"portmaster"`) and WinDivert
+    /// Zapret mode (`"zapret"`) on Windows.
+    pub fn set_windows_mode(&self, mode: &str) -> Result<ZapretStatus> {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "portmaster" => {
+                if !self.flavor().uses_local_proxy() {
+                    self.stop();
+                } else {
+                    self.resume_windows_firewall();
+                }
+                Ok(self.status())
+            }
+            "zapret" => {
+                let target_flavor = if !self.flavor().uses_local_proxy() {
+                    self.flavor()
+                } else if self.data_dir.join("zapret/.flowseal_meta.json").is_file() {
+                    ZapretFlavor::Flowseal
+                } else {
+                    ZapretFlavor::Zapret2
+                };
+                {
+                    let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.config
+                        .set_config_option(
+                            CFG_ZAPRET_FLAVOR,
+                            Value::String(target_flavor.as_str().to_string()),
+                        )
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    if let Err(error) = self
+                        .config
+                        .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(true))
+                    {
+                        tracing::warn!(%error, "zapret: failed to persist zapret/enable=true");
+                    }
+                    self.apply_locked(&mut applied, true)?;
+                }
+                self.notify_routing_changed();
+                Ok(self.status())
+            }
+            _ => Err(Error::InvalidRequest(
+                "mode must be 'portmaster' or 'zapret'".into(),
+            )),
+        }
+    }
+
     pub fn save_custom_profile(&self, profile: ZapretProfile) -> Result<ZapretProfile> {
         if profile.name.trim().is_empty() {
             return Err(Error::InvalidRequest("profile name cannot be empty".into()));
@@ -920,6 +1224,7 @@ impl Zapret {
         if was_running {
             {
                 let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
+                self.clear_byedpi_routing();
                 self.global_slot_active.store(false, Ordering::Release);
                 self.manager.stop();
                 *applied = None;
@@ -927,6 +1232,7 @@ impl Zapret {
             self.notify_routing_changed();
         }
         let download_res = match flavor {
+            ZapretFlavor::ByeDpi => download_byedpi(&self.bin_dir, &self.data_dir),
             ZapretFlavor::Zapret2 => download_zapret2(&self.bin_dir, &self.data_dir),
             ZapretFlavor::Flowseal => download_flowseal(&self.bin_dir, &self.data_dir),
         };
@@ -984,6 +1290,10 @@ impl Zapret {
         }
 
         let updates = self.check_updates(true);
+        let bd_ok = updates
+            .pointer("/byedpi/status")
+            .and_then(Value::as_str)
+            != Some("error");
         let z2_ok = updates
             .pointer("/zapret2/status")
             .and_then(Value::as_str)
@@ -993,9 +1303,18 @@ impl Zapret {
                 .pointer("/flowseal/status")
                 .and_then(Value::as_str)
                 != Some("error");
-        if z2_ok || fs_ok {
+        if bd_ok || z2_ok || fs_ok {
             let _ = std::fs::create_dir_all(self.data_dir.join("zapret"));
             let _ = std::fs::write(&stamp_path, now_unix().to_string().as_bytes());
+        }
+        if updates
+            .pointer("/byedpi/updateAvailable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Err(err) = self.download_and_install(ZapretFlavor::ByeDpi) {
+                tracing::warn!(%err, "zapret: byedpi auto-update failed");
+            }
         }
         if updates
             .pointer("/zapret2/updateAvailable")
@@ -1038,6 +1357,22 @@ impl Zapret {
                         }
                     }
                 }
+                let (remaining_ports, has_routes) = if let Ok(mut routes) = self.byedpi_routes.write() {
+                    for ds in &dead_slots {
+                        routes.remove(ds);
+                    }
+                    let ports: HashSet<u16> = routes.values().map(|r| r.port).collect();
+                    (ports, !routes.is_empty())
+                } else {
+                    (HashSet::new(), false)
+                };
+                if let Ok(mut ports) = self.byedpi_ports.write() {
+                    *ports = remaining_ports;
+                }
+                self.byedpi_active.store(has_routes, Ordering::Release);
+            }
+            if !self.manager.is_running() {
+                self.clear_byedpi_routing();
             }
             self.notify_routing_changed();
             let autotune_running = self
@@ -1052,18 +1387,37 @@ impl Zapret {
         }
         let flavor = self.flavor();
         let active = self.resolve_active_profile(flavor);
+        let paused = self.firewall_paused.load(Ordering::SeqCst);
+        let watchdog_enabled = self.watchdog_enabled();
+        let wd = self
+            .watchdog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let watchdog_status = if !watchdog_enabled {
+            "disabled".to_string()
+        } else if wd.status == "disabled" {
+            "idle".to_string()
+        } else {
+            wd.status
+        };
         ZapretStatus {
             enabled: self.is_enabled(),
             running: self.manager.is_running(),
             flavor: flavor.as_str().to_string(),
             active_profile_id: active.id,
             active_profile_name: active.name,
+            byedpi_installed: byedpi_binary_path(&self.bin_dir).is_some(),
+            byedpi_version: installed_tag(&self.data_dir, ZapretFlavor::ByeDpi),
             zapret2_installed: zapret2_binary_path(&self.bin_dir).is_some(),
             zapret2_version: installed_tag(&self.data_dir, ZapretFlavor::Zapret2),
             flowseal_installed: self.data_dir.join("zapret/.flowseal_meta.json").is_file(),
             flowseal_version: installed_tag(&self.data_dir, ZapretFlavor::Flowseal),
             supports_flowseal: cfg!(windows),
-            per_app_isolation: if cfg!(target_os = "linux") {
+            uses_windivert: flavor.uses_windivert(),
+            per_app_isolation: if flavor == ZapretFlavor::ByeDpi {
+                "byedpi-proxy".to_string()
+            } else if cfg!(target_os = "linux") {
                 "nfqueue".to_string()
             } else if cfg!(windows) && self.manager.supports_applist(flavor) {
                 "winws2-applist".to_string()
@@ -1072,10 +1426,192 @@ impl Zapret {
             },
             pids: self.manager.pids(),
             active_slots: self.manager.active_slots(),
-            windows_firewall_active: self.firewall_is_running(),
+            windows_firewall_active: !flavor.uses_local_proxy() && self.firewall_is_running(),
+            windows_mode: if paused {
+                "zapret".to_string()
+            } else {
+                "portmaster".to_string()
+            },
+            firewall_paused_by_zapret: paused,
+            watchdog_enabled,
+            watchdog_status,
+            watchdog_last_check: wd.last_check,
+            watchdog_last_switch: wd.last_switch,
+            watchdog_failures: wd.consecutive_failures,
             error: self.manager.last_error(),
         }
     }
+
+    pub fn watchdog_enabled(&self) -> bool {
+        self.config.get_as_bool(CFG_ZAPRET_WATCHDOG, false)()
+    }
+
+    pub fn set_watchdog_enabled(&self, enabled: bool) -> Result<()> {
+        self.config
+            .set_config_option(CFG_ZAPRET_WATCHDOG, Value::Bool(enabled))
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let mut wd = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+        wd.consecutive_failures = 0;
+        wd.tried_ids.clear();
+        wd.status = if enabled {
+            "idle".to_string()
+        } else {
+            "disabled".to_string()
+        };
+        Ok(())
+    }
+
+    pub fn active_byedpi_proxy_port(&self) -> Option<u16> {
+        if !self.byedpi_active.load(Ordering::Acquire) {
+            return None;
+        }
+        let routes = self.byedpi_routes.read().ok()?;
+        routes.get(&0).or_else(|| routes.values().next()).map(|r| r.port)
+    }
+
+    pub fn probe_live_health(&self) -> autotune::LiveHealthReport {
+        autotune::probe_live_health(self.active_byedpi_proxy_port())
+    }
+
+    pub fn probe_external_ip(&self) -> Option<String> {
+        autotune::probe_external_ip(None)
+    }
+
+    pub fn pick_next_watchdog_candidate(
+        &self,
+        tried: &HashSet<String>,
+    ) -> Option<(String, String)> {
+        let flavor = self.flavor();
+        let active_id = self.active_profile_id();
+        let tuned = self
+            .autotune
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .results
+            .clone();
+        for cand in tuned {
+            if cand.score > 0
+                && cand.flavor == flavor.as_str()
+                && cand.profile_id != active_id
+                && !tried.contains(&cand.profile_id)
+            {
+                return Some((cand.profile_id, cand.name));
+            }
+        }
+        for prof in self.list_profiles() {
+            if prof.flavor == flavor && prof.id != active_id && !tried.contains(&prof.id) {
+                return Some((prof.id, prof.name));
+            }
+        }
+        None
+    }
+
+    /// Runs a single DPI reachability check; switches to the next working
+    /// strategy when failures persist (returns a user notification on switch).
+    pub fn run_watchdog_tick(&self, force: bool) -> Option<String> {
+        if !self.manager.is_running() {
+            return None;
+        }
+        if !force && !self.watchdog_enabled() {
+            return None;
+        }
+        let tuning = self
+            .autotune
+            .status
+            .lock()
+            .map(|st| st.running)
+            .unwrap_or(false);
+        if tuning {
+            return None;
+        }
+
+        let health = self.probe_live_health();
+        let now = now_unix();
+        let healthy = health.youtube_ok && health.discord_ok;
+
+        let switch_target = {
+            let mut wd = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+            wd.last_check = now;
+            if healthy {
+                wd.consecutive_failures = 0;
+                wd.status = "healthy".to_string();
+                return None;
+            }
+            wd.consecutive_failures = wd.consecutive_failures.saturating_add(1);
+            wd.status = "degraded".to_string();
+            if wd.consecutive_failures < 2 && !force {
+                return None;
+            }
+            let current_id = self.active_profile_id();
+            wd.tried_ids.insert(current_id);
+            let next = self.pick_next_watchdog_candidate(&wd.tried_ids);
+            if next.is_none() {
+                wd.tried_ids.clear();
+                let current_id = self.active_profile_id();
+                wd.tried_ids.insert(current_id);
+                self.pick_next_watchdog_candidate(&wd.tried_ids)
+            } else {
+                next
+            }
+        };
+
+        let (next_id, next_name) = switch_target?;
+        let flavor = self.flavor();
+        match self.select_or_save_profile(&next_id, Some(flavor), true) {
+            Ok(()) => {
+                let mut wd = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+                wd.consecutive_failures = 0;
+                wd.status = "switched".to_string();
+                wd.last_switch = Some(next_name.clone());
+                Some(format!("DPI watchdog switched strategy to {next_name} ({next_id})"))
+            }
+            Err(error) => {
+                tracing::warn!(%error, next_id, "zapret watchdog: failed to switch strategy");
+                None
+            }
+        }
+    }
+}
+
+/// Ensures a ByeDPI TCP strategy also contains a dedicated userspace UDP fake
+/// group for Discord voice/STUN and QUIC traffic.
+pub(crate) fn ensure_byedpi_discord_udp_group(args: &mut Vec<String>) {
+    let has_udp_group = args.windows(2).any(|w| {
+        (w[0] == "-K" || w[0] == "--proto")
+            && w[1]
+                .split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("u") || p.trim().eq_ignore_ascii_case("udp"))
+    }) || args
+        .iter()
+        .any(|a| a == "-Ku" || a == "--proto=u" || a == "--proto=udp");
+    if has_udp_group {
+        return;
+    }
+    let mut insert_at = 0usize;
+    while insert_at < args.len() {
+        let tok = &args[insert_at];
+        if crate::manager::byedpi_is_global_value_flag(tok) {
+            insert_at = (insert_at + 2).min(args.len());
+        } else if crate::manager::byedpi_is_global_eq_or_bool_flag(tok) {
+            insert_at += 1;
+        } else {
+            break;
+        }
+    }
+    let udp_prefix = [
+        "-K".to_string(),
+        "u".to_string(),
+        "-a".to_string(),
+        "6".to_string(),
+        "-t".to_string(),
+        "8".to_string(),
+        "-l".to_string(),
+        "{DISCORD_UDP_FAKE}".to_string(),
+        "-A".to_string(),
+        "none".to_string(),
+    ];
+    args.splice(insert_at..insert_at, udp_prefix);
 }
 
 fn merge_process_names(target: &mut Vec<String>, source: &[String]) {
@@ -1547,6 +2083,239 @@ mod tests {
         assert!(active.load(Ordering::SeqCst));
         assert!(!z.firewall_paused.load(Ordering::SeqCst));
         assert!(z.status().windows_firewall_active);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn byedpi_flavor_never_pauses_firewall_and_routes_per_app() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-byedpi-routing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+        let cfg_path = data_dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        cfg.start(&cfg_path).unwrap();
+        cfg.set_config_option(CFG_ZAPRET_FLAVOR, Value::String("byedpi".into()))
+            .unwrap();
+
+        assert_eq!(ZapretFlavor::parse("byedpi"), ZapretFlavor::ByeDpi);
+        assert_eq!(ZapretFlavor::parse("ciadpi"), ZapretFlavor::ByeDpi);
+        assert_eq!(ZapretFlavor::ByeDpi.as_str(), "byedpi");
+        assert!(ZapretFlavor::ByeDpi.uses_local_proxy());
+        assert!(!ZapretFlavor::ByeDpi.uses_windivert());
+        assert!(!ZapretFlavor::Zapret2.uses_local_proxy());
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        let active = Arc::new(AtomicBool::new(true));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let active_run = Arc::clone(&active);
+        let stops_cb = Arc::clone(&stops);
+        z.set_windows_firewall_hooks(
+            Arc::new(move || active_run.load(Ordering::SeqCst)),
+            Arc::new(move || {
+                stops_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(|| Ok(())),
+        );
+
+        // Even when start fails because ciadpi is missing, ByeDPI must not stop the firewall.
+        assert!(z.start().is_err());
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        let st = z.status();
+        assert!(!st.windows_firewall_active);
+        assert_eq!(st.per_app_isolation, "byedpi-proxy");
+        assert!(z.supports_per_app_isolation());
+
+        // Populate ByeDPI routing tables and verify per-app, port, and exclude-domain decisions.
+        {
+            let mut app_slots = z.app_slots.write().unwrap();
+            app_slots.insert("app-disabled".into(), None);
+            app_slots.insert("app-custom".into(), Some(1));
+        }
+        z.global_slot_active.store(true, Ordering::Release);
+        {
+            let mut routes = z.byedpi_routes.write().unwrap();
+            routes.insert(
+                0,
+                ByeDpiSlotRoute {
+                    port: 10810,
+                    tcp_ports: parse_port_ranges("80,443"),
+                    udp_ports: parse_port_ranges("443,50000-50100"),
+                },
+            );
+            routes.insert(
+                1,
+                ByeDpiSlotRoute {
+                    port: 10811,
+                    tcp_ports: parse_port_ranges("443"),
+                    udp_ports: Vec::new(),
+                },
+            );
+        }
+        {
+            let mut ports = z.byedpi_ports.write().unwrap();
+            ports.insert(10810);
+            ports.insert(10811);
+        }
+        {
+            let mut excl = z.byedpi_exclude_hosts.write().unwrap();
+            excl.push("bank.example".into());
+        }
+        z.byedpi_active.store(true, Ordering::Release);
+        z.manager.set_running_for_test(true);
+
+        assert!(z.needs_local_proxy());
+        assert!(z.is_byedpi_port(10810));
+        assert!(z.is_byedpi_port(10811));
+        assert!(!z.is_byedpi_port(9999));
+        // NFQUEUE slot_for_app must yield while ByeDPI is active.
+        assert_eq!(z.slot_for_app("any-app"), None);
+
+        assert_eq!(
+            z.byedpi_proxy_for_connection("any-app", 6, 443, "youtube.com"),
+            Some("socks5://127.0.0.1:10810".to_string())
+        );
+        assert_eq!(
+            z.byedpi_proxy_for_connection("any-app", 17, 50050, ""),
+            Some("socks5://127.0.0.1:10810".to_string())
+        );
+        assert_eq!(
+            z.byedpi_proxy_for_connection("any-app", 6, 22, "example.com"),
+            None
+        );
+        assert_eq!(
+            z.byedpi_proxy_for_connection("app-disabled", 6, 443, "youtube.com"),
+            None
+        );
+        assert_eq!(
+            z.byedpi_proxy_for_connection("app-custom", 6, 443, "discord.com"),
+            Some("socks5://127.0.0.1:10811".to_string())
+        );
+        assert_eq!(
+            z.byedpi_proxy_for_connection("app-custom", 17, 443, "discord.com"),
+            None
+        );
+        // Excluded domain (exact + subdomain) bypasses ByeDPI, unrelated suffix does not.
+        assert_eq!(
+            z.byedpi_proxy_for_connection("any-app", 6, 443, "bank.example"),
+            None
+        );
+        assert_eq!(
+            z.byedpi_proxy_for_connection("any-app", 6, 443, "api.bank.example."),
+            None
+        );
+        assert_eq!(
+            z.byedpi_proxy_for_connection("any-app", 6, 443, "notbank.example"),
+            Some("socks5://127.0.0.1:10810".to_string())
+        );
+
+        z.manager.set_running_for_test(false);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn windows_mode_switch_and_discord_udp_helper() {
+        let mut args = vec!["-T".into(), "2".into(), "-L".into(), "3".into(), "-d1".into(), "-r1+s".into()];
+        ensure_byedpi_discord_udp_group(&mut args);
+        assert_eq!(&args[..4], &["-T", "2", "-L", "3"]);
+        assert_eq!(&args[4..14], &["-K", "u", "-a", "6", "-t", "8", "-l", "{DISCORD_UDP_FAKE}", "-A", "none"]);
+        assert_eq!(&args[14..], &["-d1", "-r1+s"]);
+        // Calling twice is idempotent.
+        let prev = args.clone();
+        ensure_byedpi_discord_udp_group(&mut args);
+        assert_eq!(args, prev);
+
+        let temp = std::env::temp_dir().join(format!("pm-zapret-winmode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+        let cfg_path = data_dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        cfg.start(&cfg_path).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        let active = Arc::new(AtomicBool::new(true));
+        let active_run = Arc::clone(&active);
+        let active_stop = Arc::clone(&active);
+        let active_start = Arc::clone(&active);
+        z.set_windows_firewall_hooks(
+            Arc::new(move || active_run.load(Ordering::SeqCst)),
+            Arc::new(move || active_stop.store(false, Ordering::SeqCst)),
+            Arc::new(move || {
+                active_start.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+
+        assert!(z.set_windows_mode("invalid").is_err());
+        // Switching to "zapret" fails because winws2 isn't installed, and rolls back firewall.
+        assert!(z.set_windows_mode("zapret").is_err());
+        assert!(active.load(Ordering::SeqCst));
+        assert_eq!(z.status().windows_mode, "portmaster");
+        assert!(!z.status().firewall_paused_by_zapret);
+
+        // Switching back to "portmaster" succeeds and keeps firewall active.
+        let st = z.set_windows_mode("portmaster").unwrap();
+        assert_eq!(st.windows_mode, "portmaster");
+        assert!(!st.firewall_paused_by_zapret);
+        assert!(active.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn watchdog_toggle_and_candidate_fallback() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-watchdog-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data_dir = temp.join("data");
+        let bin_dir = temp.join("bin");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data_dir).unwrap());
+        cfg.register_database(&dbs).unwrap();
+        let cfg_path = data_dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        cfg.start(&cfg_path).unwrap();
+
+        let z = Zapret::new(&cfg, &dbs, data_dir, bin_dir, Arc::new(RwLock::new(HashSet::new())));
+        assert!(!z.status().watchdog_enabled);
+        assert_eq!(z.status().watchdog_status, "disabled");
+
+        z.set_watchdog_enabled(true).unwrap();
+        assert!(z.status().watchdog_enabled);
+        assert_eq!(z.status().watchdog_status, "idle");
+
+        // Fallback picks another profile of the active flavor excluding active and tried IDs.
+        let mut tried = HashSet::new();
+        tried.insert(z.active_profile_id());
+        let next = z.pick_next_watchdog_candidate(&tried);
+        assert!(next.is_some());
+        assert_ne!(next.unwrap().0, z.active_profile_id());
 
         let _ = std::fs::remove_dir_all(&temp);
     }

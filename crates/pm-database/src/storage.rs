@@ -18,7 +18,25 @@ use crate::{now, Error, Result};
 pub trait Storage: Send + Sync {
     fn get(&self, key: &str) -> Result<Record>;
     fn put(&self, record: Record) -> Result<Record>;
+    fn put_batch(&self, records: Vec<Record>) -> Result<Vec<Record>> {
+        let mut out = Vec::with_capacity(records.len());
+        for record in records {
+            out.push(self.put(record)?);
+        }
+        Ok(out)
+    }
     fn delete(&self, key: &str) -> Result<()>;
+
+    /// Deletes records whose database-local key starts with `prefix` and whose
+    /// `modified` timestamp is strictly less than `cutoff_modified`.
+    fn purge_prefix_before(&self, _prefix: &str, _cutoff_modified: i64) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Releases unused page-cache memory back to the allocator.
+    fn shrink_memory(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Returns all records matching the query that the caller may access.
     fn query(&self, query: &Query, local: bool, internal: bool) -> Result<Vec<Record>>;
@@ -142,6 +160,13 @@ impl Storage for MemoryStorage {
     fn delete(&self, key: &str) -> Result<()> {
         self.records.write().unwrap_or_else(|error| error.into_inner()).remove(key);
         Ok(())
+    }
+
+    fn purge_prefix_before(&self, prefix: &str, cutoff_modified: i64) -> Result<usize> {
+        let mut records = self.records.write().unwrap_or_else(|error| error.into_inner());
+        let before = records.len();
+        records.retain(|k, r| !(k.starts_with(prefix) && r.meta.modified < cutoff_modified));
+        Ok(before.saturating_sub(records.len()))
     }
 
     fn query(&self, query: &Query, local: bool, internal: bool) -> Result<Vec<Record>> {

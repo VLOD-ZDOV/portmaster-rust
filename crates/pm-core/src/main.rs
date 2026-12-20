@@ -20,6 +20,7 @@ const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 windows_service::define_windows_service!(ffi_service_main, win_service_main);
 
 fn main() -> ExitCode {
+    pm_core::configure_allocator_for_low_ram();
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let options = match cli::parse(std::env::args().skip(1)) {
         Ok(options) => options,

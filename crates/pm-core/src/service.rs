@@ -235,6 +235,7 @@ impl Service {
                 "xray-rust.exe".to_string(),
                 "xray".to_string(),
                 "xray.exe".to_string(),
+                "byedpi".to_string(),
                 "zapret2".to_string(),
                 "zapret-flowseal".to_string(),
                 "rust-ui".to_string(),
@@ -377,6 +378,7 @@ impl Service {
         )?;
         pm_xray::register_options(&config)?;
         pm_zapret::register_options(&config)?;
+        crate::features_api::register_options(&config)?;
         pm_profile::options::register_options(&config)?;
         pm_firewall::register_options(&config)?;
         pm_splittun::register_options(&config)?;
@@ -916,9 +918,57 @@ impl Service {
         zapret
             .register_api(&api)
             .map_err(|error| anyhow::anyhow!("register zapret api: {error}"))?;
+        crate::features_api::register_api(
+            &api,
+            crate::features_api::FeaturesApiDeps {
+                databases: Arc::clone(&databases),
+                config: Arc::clone(&config),
+                geoip: Arc::clone(&geoip),
+                xray: Arc::clone(&xray),
+                zapret: Arc::clone(&zapret),
+                notifications: Arc::clone(&notifications),
+                profiles: Arc::clone(&firewall.profiles),
+                firewall: Arc::clone(&firewall),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("register features api: {error}"))?;
         let fw_for_zapret = Arc::clone(&firewall);
+        let cfg_for_zapret = Arc::clone(&config);
+        let zapret_for_cb = Arc::clone(&zapret);
+        let split_proxies_for_zapret = Arc::clone(&split_proxies);
+        let split_queue_for_zapret = Arc::clone(&split_queue);
+        let ifaces_for_zapret = Arc::clone(&system_interfaces);
+        let rt_for_zapret = tokio::runtime::Handle::try_current().ok();
         zapret.set_on_routing_changed(Arc::new(move || {
+            let split_wanted = cfg_for_zapret.get_as_bool("splittun/enable", false)()
+                || zapret_for_cb.needs_local_proxy();
+            // Ensure port 719 listener is ready BEFORE flushing flows so ByeDPI routing activates immediately.
+            if split_wanted && !split_proxies_for_zapret.is_ready() {
+                if let Some(rt_handle) = rt_for_zapret.clone() {
+                    let proxies = Arc::clone(&split_proxies_for_zapret);
+                    let queue = Arc::clone(&split_queue_for_zapret);
+                    let ifaces = Arc::clone(&ifaces_for_zapret);
+                    let res = std::thread::spawn(move || {
+                        rt_handle.block_on(async move {
+                            proxies.start(queue, ifaces.as_ref()).await
+                        })
+                    })
+                    .join();
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::error!(%err, "splittun: failed to start proxies on port 719 for ByeDPI");
+                        }
+                        Err(_) => {
+                            tracing::error!("splittun: starter thread panicked while starting port 719 for ByeDPI");
+                        }
+                    }
+                }
+            }
             fw_for_zapret.reset_zapret_flows();
+            if !split_wanted && split_proxies_for_zapret.is_ready() {
+                split_proxies_for_zapret.stop();
+            }
         }));
         #[cfg(windows)]
         {
@@ -1319,10 +1369,13 @@ impl Service {
             }
             let read_zapret_cfg = |cfg: &Arc<Config>| ZapretCfg {
                 enable: cfg.get_as_bool(pm_zapret::CFG_ZAPRET_ENABLE, false)(),
-                flavor: cfg.get_as_string(pm_zapret::CFG_ZAPRET_FLAVOR, "zapret2")(),
+                flavor: cfg.get_as_string(
+                    pm_zapret::CFG_ZAPRET_FLAVOR,
+                    pm_zapret::default_flavor_str(),
+                )(),
                 active_profile: cfg.get_as_string(
                     pm_zapret::CFG_ZAPRET_ACTIVE_PROFILE,
-                    "zapret2-youtube-discord-multisplit",
+                    pm_zapret::default_profile_id_str(),
                 )(),
                 game_filter: cfg.get_as_bool(pm_zapret::CFG_ZAPRET_GAME_FILTER, false)(),
                 custom_hostlist: cfg.get_as_string_array(pm_zapret::CFG_ZAPRET_CUSTOM_HOSTLIST, &[])(),
@@ -1389,7 +1442,8 @@ impl Service {
                     let profs = Arc::clone(&firewall_profiles);
                     tokio::task::spawn_blocking(move || {
                         let _ = module.handle_resources_updated(|| {
-                            updater.update_check().map_err(|error| error.to_string())?;
+                            run_intel_update_op(&updater, &geoip, || updater.update_check())
+                                .map_err(|error| error.to_string())?;
                             apply_intel_update(&updater, &lists, &geoip, Some(&pcfg), Some(&profs))
                         });
                     });
@@ -1556,8 +1610,7 @@ impl Service {
                     let result = tokio::task::spawn_blocking(move || {
                         let res = if intel_auto {
                             module.handle_resources_updated(|| {
-                                updater
-                                    .update_check()
+                                run_intel_update_op(&updater, &geoip, || updater.update_check())
                                     .map_err(|error| error.to_string())?;
                                 apply_intel_update(&updater, &lists, &geoip, Some(&pcfg), Some(&profs))
                             })
@@ -1660,7 +1713,8 @@ impl Service {
         });
 
         // Start Split Tunnel (719) and VPN/Xray Tunnel (717) independently.
-        let initial_split = self.config.get_as_bool("splittun/enable", false)();
+        let initial_split = self.config.get_as_bool("splittun/enable", false)()
+            || self.zapret.needs_local_proxy();
         let initial_tunnel = self.config.get_as_bool("spn/enable", false)();
         sync_proxy_pair(
             &self.split_proxies,
@@ -1682,6 +1736,7 @@ impl Service {
         let ifaces_dyn = Arc::clone(&self.system_interfaces);
         let config_dyn = Arc::clone(&self.config);
         let firewall_dyn = Arc::clone(&self.firewall);
+        let zapret_dyn = Arc::clone(&self.zapret);
         let mut config_rx = self.config.subscribe_changes();
         let stop_token_dyn = self.stop_token.clone();
         let proxies_dyn_worker = tokio::spawn(async move {
@@ -1699,7 +1754,7 @@ impl Service {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                         let current = routing_config_snapshot(&config_dyn);
-                        let splittun_on = current.splittun_enable;
+                        let splittun_on = current.splittun_enable || zapret_dyn.needs_local_proxy();
                         let spn_on = current.spn_enable;
 
                         // Start newly requested proxy listeners BEFORE flushing
@@ -1814,8 +1869,9 @@ impl Service {
         self.api.set_ready(true);
 
         let maintenance_db = Arc::clone(&databases);
+        let maintenance_geoip = Arc::clone(&self.geoip);
         let maintenance_worker = tokio::spawn(async move {
-            maintenance(maintenance_db).await;
+            maintenance(maintenance_db, maintenance_geoip).await;
         });
 
         let netquery_live_worker = tokio::spawn(pm_netquery::workers::run_live_cleaner(
@@ -1830,6 +1886,26 @@ impl Service {
             }),
             self.stop_token.clone(),
         ));
+
+        let watchdog_zapret = Arc::clone(&self.zapret);
+        let watchdog_notifs = Arc::clone(&self.notifications);
+        let watchdog_stop = self.stop_token.clone();
+        let zapret_watchdog_worker = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(120));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = watchdog_stop.cancelled() => break,
+                    _ = interval.tick() => {
+                        let z = Arc::clone(&watchdog_zapret);
+                        if let Ok(Some(msg)) = tokio::task::spawn_blocking(move || z.run_watchdog_tick(false)).await {
+                            let id = format!("zapret:watchdog:{}", pm_zapret::now_unix());
+                            let _ = watchdog_notifs.notify_info(&id, "DPI Watchdog", &msg);
+                        }
+                    }
+                }
+            }
+        });
 
         let outcome: anyhow::Result<()> = tokio::select! {
             _ = shutdown_signal() => {
@@ -1868,6 +1944,7 @@ impl Service {
         maintenance_worker.abort();
         netquery_live_worker.abort();
         netquery_history_worker.abort();
+        zapret_watchdog_worker.abort();
 
         // Mark API not ready immediately
         self.api.set_ready(false);
@@ -2370,8 +2447,7 @@ fn register_update_endpoints(
                     tracing::warn!(%error, "updates/binaries: update check failed");
                 }
                 let _ = module.handle_resources_updated(|| {
-                    intel_updater
-                        .update_check()
+                    run_intel_update_op(&intel_updater, &geoip, || intel_updater.update_check())
                         .map_err(|error| error.to_string())?;
                     apply_intel_update(
                         &intel_updater,
@@ -2438,8 +2514,7 @@ fn register_update_endpoints(
                         tracing::warn!(%error, "updates/binaries: upgrade failed");
                     }
                     let _ = module.handle_resources_updated(|| {
-                        intel_updater
-                            .upgrade()
+                        run_intel_update_op(&intel_updater, &geoip, || intel_updater.upgrade())
                             .map_err(|error| error.to_string())?;
                         apply_intel_update(
                             &intel_updater,
@@ -2462,6 +2537,35 @@ fn register_update_endpoints(
     .map_err(|error| anyhow::anyhow!("register updates/apply: {error}"))?;
 
     Ok(())
+}
+
+/// Runs an intel updater operation (`update_check` / `upgrade`), releasing
+/// memory-mapped `.mmdb` handles on Windows first so `rename` never fails with
+/// `ERROR_USER_MAPPED_FILE`, and reloading them unconditionally on drop.
+fn run_intel_update_op<T>(
+    updater: &pm_updates::Updater,
+    geoip: &pm_geoip::GeoIp,
+    op: impl FnOnce() -> T,
+) -> T {
+    #[cfg(windows)]
+    struct ReloadGuard<'a> {
+        updater: &'a pm_updates::Updater,
+        geoip: &'a pm_geoip::GeoIp,
+    }
+    #[cfg(windows)]
+    impl Drop for ReloadGuard<'_> {
+        fn drop(&mut self) {
+            load_geoip_databases(self.updater, self.geoip);
+        }
+    }
+    #[cfg(windows)]
+    let _guard = {
+        geoip.clear();
+        ReloadGuard { updater, geoip }
+    };
+    #[cfg(not(windows))]
+    let _ = (updater, geoip);
+    op()
 }
 
 /// Loads `geoipv4.mmdb` and `geoipv6.mmdb` into `geoip` from the updater index
@@ -2547,6 +2651,8 @@ fn apply_intel_update(
             tracing::warn!(%error, "intel/filterlists: failed to refresh local profiles");
         }
     }
+    let _ = lists.cache().shrink_memory();
+    crate::trim_process_memory();
 
     Ok(())
 }
@@ -2624,7 +2730,10 @@ impl pm_netquery::workers::HistoryRetention for CoreHistoryRetention {
     }
 }
 
-async fn maintenance(databases: Arc<Databases>) {
+async fn maintenance(databases: Arc<Databases>, geoip: Arc<pm_geoip::GeoIp>) {
+    geoip.trim_mapped_pages();
+    let _ = databases.shrink_memory();
+    crate::trim_process_memory();
     let mut interval = tokio::time::interval(Duration::from_secs(5 * 60));
     loop {
         interval.tick().await;
@@ -2634,5 +2743,8 @@ async fn maintenance(databases: Arc<Databases>) {
         if let Err(error) = databases.maintain() {
             tracing::warn!(%error, "database vacuum failed");
         }
+        geoip.trim_mapped_pages();
+        let _ = databases.shrink_memory();
+        crate::trim_process_memory();
     }
 }

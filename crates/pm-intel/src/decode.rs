@@ -94,10 +94,24 @@ fn decode_entry(blob: &[u8], format: u8) -> Result<ListEntry, Error> {
 
 /// Decodes a DSDL filterlist file, like Go `decodeFile`.
 ///
-/// The Go implementation streams entries through a channel; this returns all
-/// entries at once. Unlike Go, an unsupported format or a single bad entry does
-/// not abort the whole update: the file/entry is skipped with a warning.
-pub fn decode_file(mut reader: impl Read) -> Result<Vec<ListEntry>, Error> {
+/// This compatibility API returns all entries at once. Update paths use
+/// [`for_each_entry`] to process entries without buffering the whole file.
+/// Unsupported formats and undecodable entries are skipped with a warning.
+pub fn decode_file(reader: impl Read) -> Result<Vec<ListEntry>, Error> {
+    let mut entries = Vec::new();
+    for_each_entry(reader, |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+/// Decodes entries one at a time, like the Go channel-based `decodeFile`.
+pub(crate) fn for_each_entry<R, F>(mut reader: R, callback: F) -> Result<(), Error>
+where
+    R: Read,
+    F: FnMut(ListEntry) -> Result<(), Error>,
+{
     let (compressed, format) = parse_header(&mut reader)?;
 
     if !is_decodable_format(format) {
@@ -105,43 +119,62 @@ pub fn decode_file(mut reader: impl Read) -> Result<Vec<ListEntry>, Error> {
             format,
             "intel/filterlists: skipping DSDL list with unsupported DSD format"
         );
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    const MAX_DSDL_BYTES: u64 = 128 * 1024 * 1024;
-    let mut data = Vec::new();
-    let bytes_read = if compressed {
-        MultiGzDecoder::new(reader)
-            .take(MAX_DSDL_BYTES + 1)
-            .read_to_end(&mut data)?
+    if compressed {
+        for_each_entry_inner(MultiGzDecoder::new(reader), format, callback)
     } else {
-        reader.take(MAX_DSDL_BYTES + 1).read_to_end(&mut data)?
-    };
-    if bytes_read as u64 > MAX_DSDL_BYTES {
+        for_each_entry_inner(reader, format, callback)
+    }
+}
+
+fn for_each_entry_inner<R, F>(reader: R, format: u8, callback: F) -> Result<(), Error>
+where
+    R: Read,
+    F: FnMut(ListEntry) -> Result<(), Error>,
+{
+    const MAX_DSDL_BYTES: u64 = 128 * 1024 * 1024;
+    let mut limited = reader.take(MAX_DSDL_BYTES + 1);
+    let result = decode_entries(&mut limited, format, callback);
+    if result.is_ok() && limited.limit() == 0 {
         return Err(Error::Decode(format!(
             "DSDL payload exceeds maximum allowed size of {MAX_DSDL_BYTES} bytes"
         )));
     }
+    result
+}
 
-    let mut entries = Vec::new();
-    let mut remaining = data.as_slice();
+fn decode_entries<R, F>(reader: &mut R, format: u8, mut callback: F) -> Result<(), Error>
+where
+    R: Read,
+    F: FnMut(ListEntry) -> Result<(), Error>,
+{
     loop {
-        let Some(length) = read_uvarint(&mut remaining)? else {
-            return Ok(entries);
+        let Some(length) = read_uvarint_from_reader(reader)? else {
+            return Ok(());
         };
         let length = usize::try_from(length)
             .map_err(|_| Error::Decode(format!("entity length out of range: {length}")))?;
-        if remaining.len() < length {
+        if length as u64 > 128 * 1024 * 1024 {
+            return Err(Error::Decode(
+                "DSDL entity exceeds maximum allowed size".to_string(),
+            ));
+        }
+
+        // Read only this entry. `Take` avoids a huge allocation when a
+        // malicious length exceeds the available input.
+        let mut blob = Vec::new();
+        let bytes_read = reader.take(length as u64).read_to_end(&mut blob)?;
+        if bytes_read as u64 != length as u64 {
             return Err(Error::Decode(format!(
                 "unexpected end of file: entity needs {length} bytes, {} left",
-                remaining.len()
+                blob.len()
             )));
         }
 
-        let (blob, rest) = remaining.split_at(length);
-        remaining = rest;
-        match decode_entry(blob, format) {
-            Ok(entry) => entries.push(entry),
+        match decode_entry(&blob, format) {
+            Ok(entry) => callback(entry)?,
             Err(error) => {
                 tracing::warn!(?error, "intel/filterlists: skipping undecodable DSDL entry");
             }
@@ -149,11 +182,48 @@ pub fn decode_file(mut reader: impl Read) -> Result<Vec<ListEntry>, Error> {
     }
 }
 
+fn read_uvarint_from_reader(reader: &mut impl Read) -> Result<Option<u64>, Error> {
+    const MAX_LEN: usize = 10;
+    const OVERFLOW: &str = "varint overflows 64 bits";
+
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for index in 0..MAX_LEN {
+        let mut byte = [0u8; 1];
+        loop {
+            match reader.read(&mut byte) {
+                Ok(0) => {
+                    return if index == 0 {
+                        Ok(None)
+                    } else {
+                        Err(Error::Decode("unexpected end of varint".to_string()))
+                    };
+                }
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        let byte = byte[0];
+        if byte < 0x80 {
+            if index == MAX_LEN - 1 && byte > 1 {
+                return Err(Error::Decode(OVERFLOW.to_string()));
+            }
+            return Ok(Some(value | (u64::from(byte) << shift)));
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        shift += 7;
+    }
+
+    Err(Error::Decode(OVERFLOW.to_string()))
+}
+
 /// Reads a LEB128 unsigned varint, like Go's `binary.ReadUvarint`.
 ///
 /// A `u64` takes at most 10 bytes; the 10th byte may only be 0 or 1. Go rejects
 /// a larger value instead of silently truncating it. Returns `None` when the
 /// input ends cleanly before the first byte.
+#[cfg(test)]
 fn read_uvarint(data: &mut &[u8]) -> Result<Option<u64>, Error> {
     const MAX_LEN: usize = 10;
     const OVERFLOW: &str = "varint overflows 64 bits";
@@ -297,6 +367,57 @@ mod tests {
             out.extend_from_slice(blob);
         }
         out
+    }
+
+    struct TrackingReader<'a> {
+        data: &'a [u8],
+        position: usize,
+        shared_position: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Read for TrackingReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = buffer.len().min(self.data.len() - self.position);
+            buffer[..count].copy_from_slice(&self.data[self.position..self.position + count]);
+            self.position += count;
+            self.shared_position.set(self.position);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn for_each_entry_streams_before_reading_the_whole_file() {
+        let first = sample_entry();
+        let second = ListEntry {
+            entity: "second.example".to_string(),
+            ..sample_entry()
+        };
+        let file = make_file(
+            pm_dsd::format::JSON,
+            &[
+                encoded_entry(pm_dsd::format::JSON, &first),
+                encoded_entry(pm_dsd::format::JSON, &second),
+            ],
+        );
+        let position = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reader = TrackingReader {
+            data: &file,
+            position: 0,
+            shared_position: position.clone(),
+        };
+        let mut entries = Vec::new();
+        for_each_entry(reader, |entry| {
+            if entries.is_empty() {
+                assert!(
+                    position.get() < file.len(),
+                    "the whole file was buffered before the first callback"
+                );
+            }
+            entries.push(entry);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(entries, vec![first, second]);
     }
 
     #[test]

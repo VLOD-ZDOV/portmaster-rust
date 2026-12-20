@@ -93,12 +93,18 @@ pub fn SettingsView() -> impl IntoView {
                         >"EN"</button>
                     </div>
 
-                    // Export / Import Settings (#388)
+                    // Export / Import Settings (#388) + Full Backup
                     <button
                         on:click={ let s = state.clone(); move |_| s.export_settings_sync() }
                         class="btn-pm !bg-[#222222] text-[#4e97fa] border border-[#2c2c2c] text-[11px]"
                     >
                         {move || t(lang.get(), "set.export")}
+                    </button>
+                    <button
+                        on:click={ let s = state.clone(); move |_| s.export_full_backup() }
+                        class="pm-btn pm-btn-primary text-[11px]"
+                    >
+                        {move || if lang.get() == Lang::Ru { "Бэкап (всё)" } else { "Full Backup" }}
                     </button>
                     <button
                         on:click=move |_| set_show_import.update(|v| *v = !*v)
@@ -157,7 +163,11 @@ pub fn SettingsView() -> impl IntoView {
                                     on:click=move |_| {
                                         let raw = import_raw.get();
                                         if !raw.trim().is_empty() {
-                                            s.import_settings_sync(raw);
+                                            if raw.contains("\"exportedAt\"") || raw.contains("\"profiles\"") {
+                                                s.import_full_backup(raw);
+                                            } else {
+                                                s.import_settings_sync(raw);
+                                            }
                                             set_import_raw.set(String::new());
                                             set_show_import.set(false);
                                         }

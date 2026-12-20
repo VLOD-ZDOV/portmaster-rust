@@ -190,10 +190,51 @@ pub fn Navigation() -> impl IntoView {
                         view! { <span/> }.into_any()
                     }
                 }
+
+                // Windows Zapret Mode Pill (click to return to Portmaster firewall mode)
+                {
+                    let state = state.clone();
+                    move || if state.zapret_status.get().firewall_paused_by_zapret {
+                        let s_ret = state.clone();
+                        view! {
+                            <button
+                                on:click=move |_| s_ret.zapret_set_windows_mode("portmaster")
+                                title="Zapret WinDivert mode active — click to restore Portmaster firewall"
+                                class="pm-zap-pill"
+                            >
+                                "ZAP"
+                            </button>
+                        }.into_any()
+                    } else {
+                        view! { <span/> }.into_any()
+                    }
+                }
             </div>
 
-            // MIDDLE SECTION: 5 Main Navigation Links matching Portmaster 1:1
+            // MIDDLE SECTION: Main Navigation Links matching Portmaster Qt6
             <nav class="flex flex-col items-center w-full">
+                // 0. Dashboard Overview
+                {
+                    let state = state.clone();
+                    view! {
+                        <div
+                            on:click=move |_| state.navigate(Page::Dashboard)
+                            title="Dashboard"
+                            class=move || {
+                                if current_page.get() == Page::Dashboard {
+                                    "w-8 h-8 my-2 rounded-[10px] flex items-center justify-center cursor-pointer bg-[#2c2c2c] text-white transition-all scale-105"
+                                } else {
+                                    "w-8 h-8 my-2 rounded-[10px] flex items-center justify-center cursor-pointer text-[#ababab] opacity-50 hover:opacity-100 hover:text-white transition-all"
+                                }
+                            }
+                        >
+                            <svg viewBox="0 0 24 24" class="w-4 h-4 text-white stroke-current fill-none" stroke-width="2">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z" />
+                            </svg>
+                        </div>
+                    }
+                }
+
                 // 1. Network Activity (Monitor)
                 {
                     let state = state.clone();
@@ -265,6 +306,28 @@ pub fn Navigation() -> impl IntoView {
                                     <path d="M3 12h18" />
                                     <path d="M12 3c2.5 2.5 3.8 5.5 3.8 9S14.5 18.5 12 21c-2.5-2.5-3.8-5.5-3.8-9S9.5 5.5 12 3z" />
                                 </g>
+                            </svg>
+                        </div>
+                    }
+                }
+
+                // 3b. Zapret / ByeDPI DPI Bypass
+                {
+                    let state = state.clone();
+                    view! {
+                        <div
+                            on:click=move |_| state.navigate(Page::Zapret)
+                            title="DPI Bypass (ByeDPI / Zapret)"
+                            class=move || {
+                                if current_page.get() == Page::Zapret {
+                                    "w-8 h-8 my-2 rounded-[10px] flex items-center justify-center cursor-pointer bg-[#2c2c2c] text-white transition-all scale-105"
+                                } else {
+                                    "w-8 h-8 my-2 rounded-[10px] flex items-center justify-center cursor-pointer text-[#ababab] opacity-50 hover:opacity-100 hover:text-white transition-all"
+                                }
+                            }
+                        >
+                            <svg viewBox="0 0 24 24" class="w-4 h-4 text-white stroke-current fill-none" stroke-width="2">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
                             </svg>
                         </div>
                     }

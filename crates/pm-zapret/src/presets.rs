@@ -1,6 +1,148 @@
-//! Built-in curated Zapret v2 (`nfqws2` / `winws2`) strategy presets.
+//! Built-in curated Zapret v2 (`nfqws2` / `winws2`) and ByeDPI (`ciadpi`) strategy presets.
 
 use crate::model::{ZapretFlavor, ZapretProfile};
+
+/// Returns built-in curated userspace strategies for `hufrea/byedpi` (`ciadpi` / `ciadpi.exe`).
+///
+/// All presets avoid Linux-only flags (`-S`, `-Y`) so they run identically on Windows and Linux
+/// without WinDivert or kernel-driver conflicts.
+pub fn builtin_byedpi_profiles() -> Vec<ZapretProfile> {
+    let s = |v: &str| v.to_string();
+    let v = |items: &[&str]| items.iter().map(|i| s(i)).collect::<Vec<String>>();
+    vec![
+        ZapretProfile {
+            id: s("byedpi-youtube-discord-auto"),
+            name: s("YouTube + Discord (Auto Fallback + UDP Fake)"),
+            flavor: ZapretFlavor::ByeDpi,
+            description: s("Userspace SOCKS5 preset with automatic fallback across split/disorder, OOB, and fake TTL strategies plus UDP fakes for Discord/QUIC."),
+            args: v(&[
+                "-T", "2", "-L", "3",
+                "-K", "u", "-a", "6", "-t", "8", "-l", "{DISCORD_UDP_FAKE}",
+                "-A", "none",
+                "-s", "1+s", "-d", "3+s", "-r", "1+s",
+                "-A", "torst,ssl_err",
+                "-o", "1+s", "-r", "1+s",
+                "-A", "torst,ssl_err",
+                "-d", "1", "-f", "-1", "-t", "8", "-n", "www.google.com",
+                "-A", "torst,ssl_err",
+                "-q", "1+s", "-r", "3+s",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        },
+        ZapretProfile {
+            id: s("byedpi-youtube-discord-oob-tlsrec"),
+            name: s("YouTube + Discord (OOB + TLSRec + UDP Fake)"),
+            flavor: ZapretFlavor::ByeDpi,
+            description: s("Uses TCP OOB bytes, TLS record splitting, HTTP Host casing/spacing tweaks, and disoob fallback with UDP fakes."),
+            args: v(&[
+                "-T", "2", "-L", "3",
+                "-o", "1", "-o", "2+s", "-r", "1+s", "-M", "h,d", "-a", "2",
+                "-A", "torst,ssl_err",
+                "-q", "1+s", "-r", "3+s", "-a", "3",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        },
+        ZapretProfile {
+            id: s("byedpi-youtube-discord-fake-disorder"),
+            name: s("YouTube + Discord (Fake + Disorder)"),
+            flavor: ZapretFlavor::ByeDpi,
+            description: s("Sends TTL-limited fake TLS ClientHello with randomized fields before disordered original segments."),
+            args: v(&[
+                "-T", "2", "-L", "3",
+                "-d", "1", "-f", "-1", "-t", "8", "-Q", "rand,orig", "-n", "www.google.com", "-r", "1+s", "-a", "3",
+                "-A", "torst,ssl_err",
+                "-d", "1", "-f", "-1", "-t", "5", "-n", "www.google.com", "-a", "4",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        },
+        ZapretProfile {
+            id: s("byedpi-youtube-discord-split-disorder"),
+            name: s("YouTube + Discord (Split + Disorder, No Fake)"),
+            flavor: ZapretFlavor::ByeDpi,
+            description: s("Zero fake-packet TCP overhead: combines split/disorder around SNI and TLS record splitting."),
+            args: v(&[
+                "-T", "2", "-L", "3",
+                "-s", "1+s", "-d", "3+s", "-M", "h,d", "-a", "2",
+                "-A", "torst,ssl_err",
+                "-s", "1", "-r", "1+s", "-d", "2+s", "-a", "2",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        },
+        ZapretProfile {
+            id: s("byedpi-youtube-only"),
+            name: s("YouTube Only (TCP TLS Auto Fallback)"),
+            flavor: ZapretFlavor::ByeDpi,
+            description: s("Targets only YouTube/GoogleVideo domains over TCP 443 with OOB, split/disorder, and fake TTL fallback."),
+            args: v(&[
+                "-T", "2", "-L", "3",
+                "-o", "1+s", "-r", "1+s",
+                "-A", "torst,ssl_err",
+                "-s", "1+s", "-d", "3+s",
+                "-A", "torst,ssl_err",
+                "-d", "1", "-f", "-1", "-t", "8", "-n", "www.google.com",
+            ]),
+            tcp_ports: s("443"),
+            udp_ports: s(""),
+            hostlist: v(&[
+                "youtube.com",
+                "youtu.be",
+                "googlevideo.com",
+                "ytimg.com",
+                "ggpht.com",
+                "youtubei.googleapis.com",
+            ]),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        },
+        ZapretProfile {
+            id: s("byedpi-discord-only"),
+            name: s("Discord Only (TCP + Voice UDP)"),
+            flavor: ZapretFlavor::ByeDpi,
+            description: s("Targets Discord web/gateway/CDN domains over TCP and voice/STUN UDP ports with UDP fakes."),
+            args: v(&[
+                "-T", "2", "-L", "3",
+                "-K", "u", "-a", "6", "-t", "8", "-l", "{DISCORD_UDP_FAKE}",
+                "-A", "none",
+                "-K", "t,h", "-s", "1+s", "-d", "3+s", "-r", "1+s",
+                "-A", "torst,ssl_err",
+                "-K", "t,h", "-o", "1+s", "-r", "1+s",
+            ]),
+            tcp_ports: s("443,2053,2083,2087,2096,8443"),
+            udp_ports: s("19294-19344,50000-65535"),
+            hostlist: v(&[
+                "discord.com",
+                "discordapp.com",
+                "discordapp.net",
+                "discord.gg",
+                "discord.media",
+            ]),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        },
+    ]
+}
 
 /// Returns built-in curated strategies for `bol-van/zapret2` (`nfqws2` on Linux, `winws2.exe` on Windows).
 ///

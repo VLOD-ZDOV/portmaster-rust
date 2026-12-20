@@ -7,7 +7,7 @@
 .DESCRIPTION
     Usage in PowerShell (Run as Administrator):
         irm https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/patch-portmaster.ps1 | iex
-        .\scripts\patch-portmaster.ps1 [-Core rs|go] [-Tag latest|<tag>] [-Restore]
+        .\scripts\patch-portmaster.ps1 [-Core rs|go] [-Tag latest|<tag>] [-Restore] [-Uninstall] [-Purge]
 #>
 
 function Invoke-PortmasterPatch {
@@ -18,7 +18,11 @@ function Invoke-PortmasterPatch {
 
         [string]$Tag = "latest",
 
-        [switch]$Restore
+        [switch]$Restore,
+
+        [switch]$Uninstall,
+
+        [switch]$Purge
     )
 
     # Support environment variables for piped execution (irm ... | iex)
@@ -27,6 +31,12 @@ function Invoke-PortmasterPatch {
     }
     if ($env:PORTMASTER_TAG -and (-not $PSBoundParameters.ContainsKey('Tag'))) {
         $Tag = $env:PORTMASTER_TAG
+    }
+    if ($env:PORTMASTER_UNINSTALL -and ($env:PORTMASTER_UNINSTALL -in @("1", "true", "yes"))) {
+        $Uninstall = $true
+    }
+    if ($env:PORTMASTER_PURGE -and ($env:PORTMASTER_PURGE -in @("1", "true", "yes"))) {
+        $Purge = $true
     }
 
     $ErrorActionPreference = "Stop"
@@ -144,6 +154,124 @@ function Invoke-PortmasterPatch {
     }
     if (-not (Test-Path $BackupDir)) {
         New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+    }
+
+    function Register-PortmasterDesktopIntegration {
+        param (
+            [string]$TargetInstallDir,
+            [string]$TargetDataDir
+        )
+
+        $shortcutTarget = Join-Path $TargetInstallDir "portmaster.exe"
+        if (-not (Test-Path $shortcutTarget)) {
+            $qtTarget = Join-Path $TargetInstallDir "qt\portmaster-qt.exe"
+            if (Test-Path $qtTarget) {
+                $shortcutTarget = $qtTarget
+            }
+        }
+
+        $startMenuDir = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs"
+        if (-not $env:ProgramData) {
+            $startMenuDir = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs"
+        }
+        $shortcutPath = Join-Path $startMenuDir "Portmaster.lnk"
+        if ((Test-Path $startMenuDir) -and (Test-Path $shortcutTarget)) {
+            try {
+                $wsh = New-Object -ComObject WScript.Shell
+                $lnk = $wsh.CreateShortcut($shortcutPath)
+                $lnk.TargetPath = $shortcutTarget
+                $lnk.WorkingDirectory = (Split-Path -Path $shortcutTarget -Parent)
+                $lnk.IconLocation = "$shortcutTarget,0"
+                $lnk.Description = "Portmaster Application Firewall & DPI Bypass"
+                $lnk.Save()
+                Write-Host "[+] Start Menu shortcut created: $shortcutPath" -ForegroundColor Green
+            } catch {
+                Write-Host "[!] Could not create Start Menu shortcut: $_" -ForegroundColor Yellow
+            }
+        }
+
+        $uninstallScriptPath = Join-Path $TargetInstallDir "uninstall-portmaster.ps1"
+        $uninstallScript = @"
+param([switch]`$Purge)
+`$ErrorActionPreference = 'SilentlyContinue'
+foreach (`$p in @('portmaster','portmaster-qt','ciadpi','winws2','winws','xray-rust','xray')) {
+    Get-Process -Name `$p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+foreach (`$svc in @('PortmasterCore','Portmaster')) {
+    if (Get-Service -Name `$svc -ErrorAction SilentlyContinue) {
+        Stop-Service -Name `$svc -Force -ErrorAction SilentlyContinue
+        & sc.exe delete `$svc 2>`$null | Out-Null
+    }
+}
+& sc.exe stop PortmasterKext 2>`$null | Out-Null
+& sc.exe delete PortmasterKext 2>`$null | Out-Null
+Get-DnsClientServerAddress -ErrorAction SilentlyContinue | Where-Object {
+    `$_.ServerAddresses -and (`$_.ServerAddresses | Where-Object { `$_ -in @('127.0.0.1','127.0.0.17','::1') })
+} | ForEach-Object {
+    Set-DnsClientServerAddress -InterfaceIndex `$_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue
+}
+& ipconfig /flushdns 2>`$null | Out-Null
+Remove-Item -Path '$shortcutPath' -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'Portmaster' -ErrorAction SilentlyContinue
+Remove-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Portmaster' -Recurse -Force -ErrorAction SilentlyContinue
+if (`$Purge -and (Test-Path '$TargetDataDir')) {
+    Remove-Item -Path '$TargetDataDir' -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path '$TargetInstallDir') {
+    Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 2 >nul & rmdir /s /q "$TargetInstallDir"' -WindowStyle Hidden
+}
+Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
+"@
+        try {
+            Set-Content -Path $uninstallScriptPath -Value $uninstallScript -Encoding UTF8 -Force
+        } catch {}
+
+        $uninstallRegPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Portmaster"
+        try {
+            if (-not (Test-Path $uninstallRegPath)) {
+                New-Item -Path $uninstallRegPath -Force | Out-Null
+            }
+            Set-ItemProperty -Path $uninstallRegPath -Name "DisplayName" -Value "Portmaster"
+            Set-ItemProperty -Path $uninstallRegPath -Name "Publisher" -Value "Portmaster"
+            Set-ItemProperty -Path $uninstallRegPath -Name "InstallLocation" -Value $TargetInstallDir
+            Set-ItemProperty -Path $uninstallRegPath -Name "DisplayIcon" -Value "$shortcutTarget,0"
+            Set-ItemProperty -Path $uninstallRegPath -Name "NoModify" -Value 1 -Type DWord
+            Set-ItemProperty -Path $uninstallRegPath -Name "NoRepair" -Value 1 -Type DWord
+            Set-ItemProperty -Path $uninstallRegPath -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScriptPath`""
+            Write-Host "[+] Registered in Windows Apps & Features." -ForegroundColor Green
+        } catch {
+            Write-Host "[!] Could not register Uninstall entry: $_" -ForegroundColor Yellow
+        }
+    }
+
+    if ($Uninstall) {
+        Write-Host "[*] Uninstalling Portmaster..." -ForegroundColor Cyan
+        foreach ($procName in @("portmaster", "portmaster-qt", "ciadpi", "winws2", "winws", "xray-rust", "xray")) {
+            Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($svcName in @("PortmasterCore", "Portmaster")) {
+            if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+                Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+                & sc.exe delete $svcName 2>$null | Out-Null
+            }
+        }
+        Repair-NetworkState
+        $startMenuDir = if ($env:ProgramData) { Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs" } else { "C:\ProgramData\Microsoft\Windows\Start Menu\Programs" }
+        Remove-Item -Path (Join-Path $startMenuDir "Portmaster.lnk") -Force -ErrorAction SilentlyContinue
+        Remove-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "Portmaster" -ErrorAction SilentlyContinue
+        Remove-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Portmaster" -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $InstallDir) {
+            Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($Purge) {
+            if (Test-Path $DataDir) {
+                Remove-Item -Path $DataDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "[+] Portmaster and data directory ($DataDir) removed." -ForegroundColor Green
+        } else {
+            Write-Host "[+] Portmaster removed. Settings and data kept in $DataDir (pass -Purge to delete them)." -ForegroundColor Green
+        }
+        return
     }
 
     if ($Restore) {
@@ -654,6 +782,8 @@ function Invoke-PortmasterPatch {
                 }
             } catch {}
         }
+
+        Register-PortmasterDesktopIntegration -TargetInstallDir $InstallDir -TargetDataDir $DataDir
 
         # Restart Portmaster Service and verify Running state
         Write-Host "[*] Starting $ServiceName service..." -ForegroundColor Gray

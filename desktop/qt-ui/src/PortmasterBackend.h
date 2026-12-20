@@ -229,6 +229,9 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QVariantList zapretProfiles READ zapretProfiles NOTIFY zapretChanged)
     Q_PROPERTY(QVariantMap zapretUpdates READ zapretUpdates NOTIFY zapretUpdatesChanged)
     Q_PROPERTY(QVariantMap zapretAutotune READ zapretAutotune NOTIFY zapretAutotuneChanged)
+    Q_PROPERTY(QVariantList scenarios READ scenarios NOTIFY scenariosChanged)
+    Q_PROPERTY(QVariantMap selfTestReport READ selfTestReport NOTIFY selfTestChanged)
+    Q_PROPERTY(bool selfTestBusy READ selfTestBusy NOTIFY selfTestChanged)
     Q_PROPERTY(bool zapretAutoUpdate READ zapretAutoUpdate NOTIFY settingsChanged)
     Q_PROPERTY(bool zapretAutoStart READ zapretAutoStart NOTIFY settingsChanged)
     Q_PROPERTY(bool zapretGameFilter READ zapretGameFilter NOTIFY settingsChanged)
@@ -347,6 +350,9 @@ public:
     QVariantList zapretProfiles() const { return m_zapretProfilesList; }
     QVariantMap zapretUpdates() const { return m_zapretUpdatesMap; }
     QVariantMap zapretAutotune() const { return m_zapretAutotuneMap; }
+    QVariantList scenarios() const { return m_scenariosList; }
+    QVariantMap selfTestReport() const { return m_selfTestReportMap; }
+    bool selfTestBusy() const { return m_selfTestBusy; }
     bool zapretAutoUpdate() const;
     bool zapretAutoStart() const;
     bool zapretGameFilter() const;
@@ -469,7 +475,15 @@ public:
     Q_INVOKABLE void selectZapretProfile(const QString& id, const QString& flavor = QString(), bool apply = true);
     Q_INVOKABLE void saveZapretProfile(const QVariantMap& fields);
     Q_INVOKABLE void deleteZapretProfile(const QString& id);
-    Q_INVOKABLE void startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply);
+    Q_INVOKABLE void setWindowsMode(const QString& mode);
+    Q_INVOKABLE void setZapretWatchdog(bool enabled, bool checkNow = false);
+    Q_INVOKABLE void refreshScenarios();
+    Q_INVOKABLE void applyScenario(const QString& id);
+    Q_INVOKABLE void runSelfTest();
+    Q_INVOKABLE void exportFullBackup();
+    Q_INVOKABLE void importFullBackup(const QString& json);
+    Q_INVOKABLE void answerPromptWithRoute(const QString& promptId, const QString& appId, const QString& route);
+    Q_INVOKABLE void startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply, const QString& mode = QString());
     Q_INVOKABLE void stopZapretAutotune();
     Q_INVOKABLE void pollZapretAutotune();
 
@@ -522,6 +536,8 @@ signals:
     void zapretChanged();
     void zapretUpdatesChanged();
     void zapretAutotuneChanged();
+    void scenariosChanged();
+    void selfTestChanged();
     void worldMapReady();
     void uiReportChanged();
     void geodataHintsChanged();
@@ -694,6 +710,9 @@ private:
     QVariantList m_zapretProfilesList;
     QVariantMap m_zapretUpdatesMap;
     QVariantMap m_zapretAutotuneMap;
+    QVariantList m_scenariosList;
+    QVariantMap m_selfTestReportMap;
+    bool m_selfTestBusy = false;
     QVariantMap m_nodeSpeedTests;
     QString m_xrayPingMode = QStringLiteral("tcp");
     QVariantMap m_speedTestMap;

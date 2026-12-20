@@ -345,6 +345,23 @@ impl Databases {
         }
     }
 
+    /// Releases unused SQLite page-cache memory across all open databases.
+    pub fn shrink_memory(&self) -> Result<()> {
+        let mut first_err: Option<Error> = None;
+        for controller in self.snapshot() {
+            if let Err(err) = controller.shrink_memory() {
+                tracing::debug!(%err, "database: shrink_memory failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Maintains record states on all open databases.
     pub fn maintain_record_states(&self) -> Result<()> {
         let purge_deleted_before = now();

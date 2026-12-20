@@ -26,6 +26,7 @@
 mod api;
 mod database;
 pub mod device_location;
+mod mmap;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -34,7 +35,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 pub use api::{register_api, COUNTRIES_ENDPOINT_PATH};
-pub use database::{Error, GeoIp, V4_RESOURCE, V6_RESOURCE};
+pub use database::{Error, GeoIp, MmdbReader, V4_RESOURCE, V6_RESOURCE};
+pub use mmap::{MappedFile, MmdbSource};
 pub use device_location::{
     location_from_timezone, lookup_with, DeviceLocation, DeviceLocationService,
     DeviceLocationSource, DeviceLocations, IpVersion, LocationEnvironment,

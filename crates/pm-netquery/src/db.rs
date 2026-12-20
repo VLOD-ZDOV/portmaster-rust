@@ -74,8 +74,8 @@ impl Database {
             "PRAGMA foreign_keys=ON;
              PRAGMA history.synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;
-             PRAGMA main.cache_size=-2000;
-             PRAGMA history.cache_size=-4000;",
+             PRAGMA main.cache_size=-1000;
+             PRAGMA history.cache_size=-1500;",
         )?;
         for db in ["main", "history"] {
             conn.execute_batch(&create_statement(db, true))?;
@@ -294,6 +294,7 @@ impl Database {
             "DELETE FROM main.bandwidth WHERE time < :bw_cutoff",
             rusqlite::named_params! {":bw_cutoff": bw_cutoff},
         )?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
         Ok(n)
     }
 
@@ -377,6 +378,7 @@ impl Database {
                 errors.push(format!("profile {profile}: {e}"));
             }
         }
+        let _ = self.lock().execute_batch("PRAGMA shrink_memory;");
         Ok(errors)
     }
 }

@@ -20,10 +20,12 @@ Item {
     property bool tuneYoutube: true
     property bool tuneDiscord: true
     property bool tuneAutoApply: true
+    property string tuneMode: "byebyedpi"
     property bool showFirewallWarning: false
 
     function currentFlavor() {
         var f = (pm.zapretStatus.flavor || "zapret2").toString().toLowerCase()
+        if (f === "byedpi" || f === "ciadpi") return "byedpi"
         return f === "flowseal" ? "flowseal" : "zapret2"
     }
 
@@ -39,7 +41,9 @@ Item {
         root.editDesc = ""
         root.editTcpPorts = "80,443"
         root.editUdpPorts = "443,19294-19344,50000-50100"
-        root.editArgs = "--lua-desync=fake:blob=fake_default_tls --lua-desync=multisplit:pos=1,midsld"
+        root.editArgs = root.editFlavor === "byedpi"
+            ? "-T 2 -L 3 -s 1+s -d 3+s -r 1+s -a 2"
+            : "--lua-desync=fake:blob=fake_default_tls --lua-desync=multisplit:pos=1,midsld"
         root.showEditorDrawer = true
     }
 
@@ -207,12 +211,17 @@ Item {
                     }
                     Label {
                         property string profNm: pm.zapretStatus.activeProfileName || pm.zapretStatus.activeProfileId || "—"
+                        property string bdTag: pm.zapretStatus.byedpiVersion || ""
                         property string z2Tag: pm.zapretStatus.zapret2Version || ""
                         property string fsTag: pm.zapretStatus.flowsealVersion || ""
+                        property string isoText: pm.zapretStatus.perAppIsolation === "byedpi-proxy"
+                            ? (pm.isRu ? "userspace-прокси" : "userspace proxy")
+                            : (pm.zapretStatus.perAppIsolation || "")
                         text: profNm
+                              + (bdTag !== "" ? (" • ByeDPI " + bdTag) : "")
                               + (z2Tag !== "" ? (" • z2 " + z2Tag) : "")
                               + (fsTag !== "" ? (" • Flowseal " + fsTag) : "")
-                              + (pm.zapretStatus.perAppIsolation ? (" • " + pm.zapretStatus.perAppIsolation) : "")
+                              + (isoText !== "" ? (" • " + isoText) : "")
                         color: "#8e8e98"
                         font.pixelSize: 11
                         elide: Text.ElideRight
@@ -222,11 +231,12 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
-                // Flavor switcher: Zapret v2 vs Flowseal (Windows)
+                // Flavor switcher: ByeDPI (Userspace) vs Zapret v2 vs Flowseal (Windows)
                 Row {
                     spacing: 4
                     Repeater {
                         model: [
+                            { id: "byedpi", label: "ByeDPI (Userspace)", winOnly: false },
                             { id: "zapret2", label: "Zapret v2", winOnly: false },
                             { id: "flowseal", label: "Flowseal (Win)", winOnly: true }
                         ]
@@ -241,7 +251,9 @@ Item {
                             ToolTip.visible: flMa.containsMouse
                             ToolTip.text: unsupported
                                 ? (pm.isRu ? "Flowseal работает только на Windows; пресеты доступны для просмотра" : "Flowseal binaries run on Windows only")
-                                : modelData.label
+                                : (modelData.id === "byedpi"
+                                    ? (pm.isRu ? "Работает в user-space без WinDivert и не конфликтует с фильтром Portmaster" : "Runs in userspace without WinDivert; works alongside the Portmaster firewall")
+                                    : modelData.label)
                             Label {
                                 id: flLbl; anchors.centerIn: parent
                                 text: modelData.label
@@ -308,7 +320,9 @@ Item {
                 Rectangle {
                     id: dlZapretBtn
                     property var info: root.updateInfo(root.currentFlavor())
-                    property bool installed: root.currentFlavor() === "flowseal" ? !!pm.zapretStatus.flowsealInstalled : !!pm.zapretStatus.zapret2Installed
+                    property bool installed: root.currentFlavor() === "byedpi"
+                        ? !!pm.zapretStatus.byedpiInstalled
+                        : (root.currentFlavor() === "flowseal" ? !!pm.zapretStatus.flowsealInstalled : !!pm.zapretStatus.zapret2Installed)
                     property bool hasUpd: !!info.updateAvailable
                     height: 30; radius: 5
                     width: dlLbl.implicitWidth + (hasUpd ? 30 : 18)
@@ -343,12 +357,80 @@ Item {
                     color: chkMa.containsMouse ? "#2c2c34" : "#222228"
                     border.color: "#36363e"
                     ToolTip.visible: chkMa.containsMouse
-                    ToolTip.text: pm.isRu ? "Проверить обновления Zapret v2 / Flowseal" : "Check GitHub updates for Zapret v2 & Flowseal"
+                    ToolTip.text: pm.isRu ? "Проверить обновления ByeDPI / Zapret v2 / Flowseal" : "Check GitHub updates for ByeDPI, Zapret v2 & Flowseal"
                     Label { anchors.centerIn: parent; text: "↻"; color: "#cacaca"; font.pixelSize: 14 }
                     MouseArea {
                         id: chkMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: pm.refreshZapretUpdates()
                     }
+                }
+            }
+        }
+
+        // 1.5 Windows Mode Switcher (Portmaster Firewall vs WinDivert Zapret)
+        Rectangle {
+            visible: !!pm.zapretStatus.supportsFlowseal
+            Layout.fillWidth: true
+            height: 46
+            radius: 6
+            color: !!pm.zapretStatus.firewallPausedByZapret ? "#261d14" : "#14201b"
+            border.color: !!pm.zapretStatus.firewallPausedByZapret ? "#d97706" : "#1f5a38"
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                spacing: 12
+
+                Label {
+                    text: pm.isRu ? "Режим работы Windows:" : "Windows Mode:"
+                    color: "#e8e8ee"; font.pixelSize: 12; font.bold: true
+                }
+
+                Row {
+                    spacing: 6
+                    Rectangle {
+                        property bool isPm: (pm.zapretStatus.windowsMode || "portmaster") !== "zapret"
+                        height: 28; radius: 5
+                        width: pmModeLbl.implicitWidth + 18
+                        color: isPm ? "#153d26" : "#222228"
+                        border.color: isPm ? "#1de966" : "#3a3a44"
+                        Label {
+                            id: pmModeLbl; anchors.centerIn: parent
+                            text: pm.isRu ? "🛡 Режим Portmaster" : "🛡 Portmaster Mode"
+                            color: "#ffffff"; font.pixelSize: 11; font.bold: isPm
+                        }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: pm.setWindowsMode("portmaster")
+                        }
+                    }
+                    Rectangle {
+                        property bool isZap: (pm.zapretStatus.windowsMode || "portmaster") === "zapret"
+                        height: 28; radius: 5
+                        width: zapModeLbl.implicitWidth + 18
+                        color: isZap ? "#472c12" : "#222228"
+                        border.color: isZap ? "#f59e0b" : "#3a3a44"
+                        Label {
+                            id: zapModeLbl; anchors.centerIn: parent
+                            text: pm.isRu ? "⚡ Режим Zapret (WinDivert)" : "⚡ Zapret Mode (WinDivert)"
+                            color: "#ffffff"; font.pixelSize: 11; font.bold: isZap
+                        }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: pm.setWindowsMode("zapret")
+                        }
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    color: !!pm.zapretStatus.firewallPausedByZapret ? "#fbbf24" : "#9ae6b4"
+                    font.pixelSize: 11
+                    text: !!pm.zapretStatus.firewallPausedByZapret
+                        ? (pm.isRu ? "Фаервол Portmaster на паузе, работает WinDivert" : "Portmaster firewall paused; WinDivert is active")
+                        : (pm.isRu ? "Фаервол Portmaster активен + ByeDPI (userspace)" : "Portmaster firewall active + ByeDPI (userspace)")
                 }
             }
         }
@@ -409,12 +491,42 @@ Item {
                     }
                 }
 
+                Row {
+                    spacing: 8
+                    PmSwitch {
+                        anchors.verticalCenter: parent.verticalCenter
+                        checked: !!pm.zapretStatus.watchdogEnabled
+                        onToggled: pm.setZapretWatchdog(checked, false)
+                    }
+                    Label {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: pm.isRu ? "Watchdog (авто-смена)" : "Watchdog (auto-heal)"
+                        color: !!pm.zapretStatus.watchdogEnabled ? "#3df57f" : "#d4d4dc"; font.pixelSize: 12
+                    }
+                }
+
+                Rectangle {
+                    height: 26; radius: 4; color: "#22242c"; border.color: "#363846"
+                    implicitWidth: wdCheckLbl.implicitWidth + 16
+                    Label {
+                        id: wdCheckLbl; anchors.centerIn: parent
+                        text: pm.isRu ? "Проверить" : "Check"
+                        color: "#89b7ff"; font.pixelSize: 11
+                    }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: pm.setZapretWatchdog(!!pm.zapretStatus.watchdogEnabled, true)
+                    }
+                }
+
                 Item { Layout.fillWidth: true }
 
                 Label {
+                    property var bd: root.updateInfo("byedpi")
                     property var z2: root.updateInfo("zapret2")
                     property var fs: root.updateInfo("flowseal")
-                    text: "bol-van/zapret2: " + (z2.latestTag || z2.installedTag || z2.status || "—")
+                    text: "ByeDPI: " + (bd.latestTag || bd.installedTag || bd.status || "—")
+                          + "  |  zapret2: " + (z2.latestTag || z2.installedTag || z2.status || "—")
                           + "  |  Flowseal: " + (fs.latestTag || fs.installedTag || fs.status || "—")
                     color: "#7e7e8a"
                     font.pixelSize: 11
@@ -467,6 +579,35 @@ Item {
                         onToggled: root.tuneAutoApply = checked
                     }
 
+                    Row {
+                        visible: root.currentFlavor() === "byedpi"
+                        spacing: 4
+                        Repeater {
+                            model: [
+                                { id: "byebyedpi", label: pm.isRu ? "ByeByeDPI (полный)" : "ByeByeDPI (full)" },
+                                { id: "presets", label: pm.isRu ? "Быстрый (пресеты)" : "Fast (presets)" }
+                            ]
+                            delegate: Rectangle {
+                                property bool active: root.tuneMode === modelData.id
+                                height: 24; radius: 4
+                                width: tmLbl.implicitWidth + 12
+                                color: active ? "#153629" : "#222228"
+                                border.color: active ? "#2ab878" : "#32323a"
+                                Label {
+                                    id: tmLbl; anchors.centerIn: parent
+                                    text: modelData.label
+                                    color: active ? "#ffffff" : "#a8a8b2"
+                                    font.pixelSize: 10; font.bold: active
+                                }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    enabled: !pm.zapretAutotune.running
+                                    onClicked: root.tuneMode = modelData.id
+                                }
+                            }
+                        }
+                    }
+
                     Item { Layout.fillWidth: true }
 
                     Rectangle {
@@ -487,7 +628,8 @@ Item {
                                 if (pm.zapretAutotune.running) {
                                     pm.stopZapretAutotune()
                                 } else {
-                                    pm.startZapretAutotune(root.currentFlavor(), root.tuneYoutube, root.tuneDiscord, root.tuneAutoApply)
+                                    var m = root.currentFlavor() === "byedpi" ? root.tuneMode : "presets"
+                                    pm.startZapretAutotune(root.currentFlavor(), root.tuneYoutube, root.tuneDiscord, root.tuneAutoApply, m)
                                 }
                             }
                         }
@@ -541,6 +683,14 @@ Item {
                                     text: (isBest ? "★ " : "") + (modelData.name || modelData.profileId || "")
                                     color: "#ffffff"; font.pixelSize: 11; font.bold: isBest
                                     elide: Text.ElideRight
+                                }
+                                Label {
+                                    visible: (modelData.totalChecks || 0) > 0
+                                    text: (modelData.passedChecks || 0) + "/" + (modelData.totalChecks || 0)
+                                          + " (" + (modelData.successPercent || 0) + "%)"
+                                          + (modelData.medianMs ? (" • " + modelData.medianMs + " ms") : "")
+                                    color: (modelData.successPercent || 0) >= 80 ? "#1de966" : ((modelData.successPercent || 0) >= 40 ? "#fbbf24" : "#ef5350")
+                                    font.pixelSize: 10; font.family: "monospace"
                                 }
                                 Label {
                                     visible: root.tuneYoutube
@@ -613,6 +763,7 @@ Item {
                             Repeater {
                                 model: [
                                     { id: "all", label: pm.isRu ? "Все" : "All" },
+                                    { id: "byedpi", label: "ByeDPI" },
                                     { id: "zapret2", label: "Zapret v2" },
                                     { id: "flowseal", label: "Flowseal" }
                                 ]
@@ -697,7 +848,7 @@ Item {
                                     Label { id: edFlLbl; anchors.centerIn: parent; text: root.editFlavor; color: "#ffffff"; font.pixelSize: 11 }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                        onClicked: root.editFlavor = (root.editFlavor === "zapret2" ? "flowseal" : "zapret2")
+                                        onClicked: root.editFlavor = (root.editFlavor === "byedpi" ? "zapret2" : (root.editFlavor === "zapret2" ? "flowseal" : "byedpi"))
                                     }
                                 }
                             }
@@ -725,7 +876,7 @@ Item {
 
                             TextField {
                                 Layout.fillWidth: true; implicitHeight: 28
-                                placeholderText: pm.isRu ? "Аргументы nfqws2 / winws2 (через пробел)" : "nfqws2 / winws2 arguments"
+                                placeholderText: pm.isRu ? "Аргументы ciadpi / nfqws2 / winws2 (через пробел)" : "ciadpi / nfqws2 / winws2 arguments"
                                 text: root.editArgs
                                 onTextChanged: root.editArgs = text
                                 color: "#e8e8ee"; placeholderTextColor: "#6e6e78"; font.pixelSize: 11; font.family: "monospace"
@@ -797,11 +948,11 @@ Item {
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 height: 16; radius: 3
                                                 width: tagLbl.implicitWidth + 10
-                                                color: modelData.flavor === "flowseal" ? "#2e233b" : "#1c2d3f"
-                                                border.color: modelData.flavor === "flowseal" ? "#8b63c7" : "#3a5a80"
+                                                color: modelData.flavor === "byedpi" ? "#153629" : (modelData.flavor === "flowseal" ? "#2e233b" : "#1c2d3f")
+                                                border.color: modelData.flavor === "byedpi" ? "#2ab878" : (modelData.flavor === "flowseal" ? "#8b63c7" : "#3a5a80")
                                                 Label {
                                                     id: tagLbl; anchors.centerIn: parent
-                                                    text: modelData.flavor === "flowseal" ? "Flowseal" : "Zapret2"
+                                                    text: modelData.flavor === "byedpi" ? "ByeDPI" : (modelData.flavor === "flowseal" ? "Flowseal" : "Zapret2")
                                                     color: "#d8d8e6"; font.pixelSize: 9; font.bold: true
                                                 }
                                             }
@@ -1036,8 +1187,8 @@ Item {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     text: pm.isRu
-                        ? "Zapret использует WinDivert, который конфликтует с фильтром Portmaster (kext). При запуске Zapret фильтр Portmaster будет остановлен: защита и правила Portmaster перестанут работать, пока Zapret запущен. После остановки Zapret фильтр Portmaster будет запущен автоматически."
-                        : "Zapret uses WinDivert, which conflicts with the Portmaster firewall (kext). Starting Zapret will stop the Portmaster firewall: Portmaster protection and rules will be inactive while Zapret runs. The Portmaster firewall will be restarted automatically when Zapret stops."
+                        ? "Zapret использует WinDivert, который конфликтует с фильтром Portmaster (kext). При запуске Zapret фильтр Portmaster будет остановлен: защита и правила Portmaster перестанут работать, пока Zapret запущен. После остановки Zapret фильтр Portmaster будет запущен автоматически.\n\nЧтобы сохранить защиту Portmaster, выберите движок «ByeDPI (Userspace)»."
+                        : "Zapret uses WinDivert, which conflicts with the Portmaster firewall (kext). Starting Zapret will stop the Portmaster firewall: Portmaster protection and rules will be inactive while Zapret runs. The Portmaster firewall will be restarted automatically when Zapret stops.\n\nTo keep Portmaster protection active, switch to the \"ByeDPI (Userspace)\" engine."
                     color: "#b8b8c2"; font.pixelSize: 12
                 }
                 RowLayout {

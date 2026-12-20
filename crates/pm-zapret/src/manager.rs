@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
-use crate::downloader::{flowseal_binary_path, zapret2_binary_path};
+use crate::downloader::{byedpi_binary_path, flowseal_binary_path, zapret2_binary_path};
 use crate::iptables_linux::cleanup_iptables;
 #[cfg(target_os = "linux")]
 use crate::iptables_linux::{apply_slot_rules, AUTOTUNE_QNUM, ZAPRET_MARK_BASE};
@@ -142,6 +142,7 @@ impl ZapretManager {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
             let bin = match flavor {
+                ZapretFlavor::ByeDpi => return false,
                 ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir),
                 ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir),
             };
@@ -207,6 +208,11 @@ impl ZapretManager {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running_for_test(&self, running: bool) {
+        self.running.store(running, Ordering::Release);
     }
 
     pub fn pids(&self) -> Vec<u32> {
@@ -426,6 +432,208 @@ impl ZapretManager {
         }
 
         expanded
+    }
+
+    /// Builds `ciadpi` arguments enforcing loopback bind address/port, concurrency,
+    /// domain resolution policy, global exclude hostlist, and per-profile hostlists.
+    pub fn prepare_byedpi_args(
+        &self,
+        profile: &ZapretProfile,
+        port: u16,
+        max_conn: u16,
+        allow_domain: bool,
+        custom_hostlist: &[String],
+        exclude_hostlist: &[String],
+    ) -> Vec<String> {
+        let mut out = vec![
+            "-i".to_string(),
+            "127.0.0.1".to_string(),
+            "-p".to_string(),
+            port.to_string(),
+        ];
+
+        let mut has_max_conn = false;
+        let mut has_no_domain = false;
+        let mut filtered: Vec<String> = Vec::with_capacity(profile.args.len());
+        let mut iter = profile.args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "-i" || arg == "--ip" || arg == "-p" || arg == "--port" {
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--ip=") || arg.starts_with("--port=") {
+                continue;
+            }
+            if (arg.starts_with("-i") && arg.len() > 2)
+                || (arg.starts_with("-p") && arg.len() > 2)
+            {
+                continue;
+            }
+            if arg == "-c" || arg == "--max-conn" {
+                has_max_conn = true;
+                filtered.push(arg.clone());
+                if let Some(v) = iter.next() {
+                    filtered.push(v.clone());
+                }
+                continue;
+            }
+            if arg.starts_with("--max-conn=") || (arg.starts_with("-c") && arg.len() > 2) {
+                has_max_conn = true;
+                filtered.push(arg.clone());
+                continue;
+            }
+            if arg == "-N" || arg == "--no-domain" {
+                has_no_domain = true;
+                filtered.push(arg.clone());
+                continue;
+            }
+            filtered.push(arg.clone());
+        }
+
+        if !has_max_conn {
+            out.push("-c".to_string());
+            out.push(max_conn.to_string());
+        }
+        if !allow_domain && !has_no_domain {
+            out.push("-N".to_string());
+        }
+
+        // Partition leading global pre-group flags from desync group arguments so
+        // injected exclude rules sit after global flags and before the first group.
+        let mut global_flags: Vec<String> = Vec::new();
+        let mut group_tokens: Vec<String> = Vec::new();
+        let mut in_groups = false;
+        let mut i = 0;
+        while i < filtered.len() {
+            let tok = &filtered[i];
+            if !in_groups {
+                if byedpi_is_global_value_flag(tok) {
+                    global_flags.push(tok.clone());
+                    if i + 1 < filtered.len() {
+                        global_flags.push(filtered[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if byedpi_is_global_eq_or_bool_flag(tok) {
+                    global_flags.push(tok.clone());
+                    i += 1;
+                    continue;
+                }
+                in_groups = true;
+            }
+            group_tokens.push(tok.clone());
+            i += 1;
+        }
+        out.extend(global_flags);
+
+        let runtime_dir = self.data_dir.join("zapret").join("runtime");
+        let runtime_dir_ready = match std::fs::create_dir_all(&runtime_dir) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, path = %runtime_dir.display(), "byedpi: failed to create runtime dir for hostlists");
+                false
+            }
+        };
+
+        // Expand `{DISCORD_UDP_FAKE}` to a generated 74-byte Discord IP Discovery packet file.
+        if group_tokens.iter().any(|t| t.contains("{DISCORD_UDP_FAKE}")) && runtime_dir_ready {
+            let fake_path = runtime_dir.join("byedpi-discord-udp.bin");
+            if !fake_path.is_file() {
+                let mut payload = [0u8; 74];
+                payload[0] = 0x00;
+                payload[1] = 0x01; // request
+                payload[2] = 0x00;
+                payload[3] = 0x46; // length = 70
+                payload[7] = 0x01; // synthetic SSRC
+                if let Err(error) = std::fs::write(&fake_path, payload) {
+                    tracing::warn!(%error, path = %fake_path.display(), "byedpi: failed to write Discord UDP fake payload");
+                }
+            }
+            if fake_path.is_file() {
+                let path_str = fake_path.to_string_lossy();
+                for tok in &mut group_tokens {
+                    if tok.contains("{DISCORD_UDP_FAKE}") {
+                        *tok = tok.replace("{DISCORD_UDP_FAKE}", &path_str);
+                    }
+                }
+            }
+        }
+
+        let clean_excludes: Vec<&str> = exclude_hostlist
+            .iter()
+            .map(|s| s.trim().trim_end_matches('.'))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if runtime_dir_ready && !clean_excludes.is_empty() {
+            let exclude_path = runtime_dir.join("byedpi-exclude.txt");
+            match std::fs::write(&exclude_path, format!("{}\n", clean_excludes.join("\n"))) {
+                Ok(()) => {
+                    out.push("-H".to_string());
+                    out.push(exclude_path.to_string_lossy().into_owned());
+                    out.push("-A".to_string());
+                    out.push("none".to_string());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %exclude_path.display(), "byedpi: failed to write exclude hostlist file");
+                }
+            }
+        }
+
+        let hostlist_path = if runtime_dir_ready && !profile.hostlist.is_empty() {
+            let mut merged: Vec<String> = Vec::new();
+            for h in profile.hostlist.iter().chain(custom_hostlist.iter()) {
+                let t = h.trim().trim_end_matches('.');
+                if !t.is_empty() && !merged.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    merged.push(t.to_string());
+                }
+            }
+            if !merged.is_empty() {
+                let p = runtime_dir.join(format!("byedpi-hostlist-{}.txt", sanitize_id(&profile.id)));
+                match std::fs::write(&p, format!("{}\n", merged.join("\n"))) {
+                    Ok(()) => Some(p.to_string_lossy().into_owned()),
+                    Err(error) => {
+                        tracing::warn!(%error, path = %p.display(), "byedpi: failed to write hostlist file");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref hf) = hostlist_path {
+            let groups = split_byedpi_groups(&group_tokens);
+            let mut injected_any = false;
+            for (sep, body) in groups {
+                out.extend(sep);
+                let has_hosts = body.iter().any(|t| {
+                    t == "-H"
+                        || t == "--hosts"
+                        || t.starts_with("--hosts=")
+                        || (t.starts_with("-H") && t.len() > 2)
+                });
+                let is_udp_only = byedpi_group_is_udp_only(&body);
+                if !has_hosts && !is_udp_only {
+                    out.push("-H".to_string());
+                    out.push(hf.clone());
+                    injected_any = true;
+                }
+                out.extend(body);
+            }
+            if injected_any {
+                out.push("-A".to_string());
+                out.push("none".to_string());
+            }
+        } else {
+            out.extend(group_tokens);
+        }
+
+        out
     }
 
     /// Flowseal's `blobs.lua` resolves `*.bin` relative to the working directory,
@@ -920,6 +1128,11 @@ impl ZapretManager {
         }
 
         let binary = match flavor {
+            ZapretFlavor::ByeDpi => byedpi_binary_path(&self.bin_dir).ok_or_else(|| {
+                let msg = "ByeDPI binary (ciadpi) is not installed; download it first";
+                guard.error = Some(msg.to_string());
+                Error::Process(msg.into())
+            })?,
             ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir).ok_or_else(|| {
                 let msg = "zapret2 binary is not installed; download it first";
                 guard.error = Some(msg.to_string());
@@ -931,6 +1144,101 @@ impl ZapretManager {
                 Error::Process(msg.into())
             })?,
         };
+
+        if flavor == ZapretFlavor::ByeDpi {
+            let mut used_ports: HashSet<u16> = HashSet::new();
+            let mut spawned_children: Vec<RunningChild> = Vec::new();
+            let mut slot_infos: Vec<ActiveSlotInfo> = Vec::new();
+            let mut pids_set: HashSet<u32> = HashSet::new();
+
+            for spec in slots {
+                let preferred = 10810u16.saturating_add(u16::from(spec.slot));
+                let port = match allocate_loopback_port(preferred, &used_ports) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        for mut ch in spawned_children {
+                            ch.kill_and_wait();
+                        }
+                        guard.error = Some(e.to_string());
+                        return Err(e);
+                    }
+                };
+                used_ports.insert(port);
+                let args = self.prepare_byedpi_args(
+                    &spec.profile,
+                    port,
+                    2048,
+                    false,
+                    custom_hostlist,
+                    exclude_hostlist,
+                );
+                let work_dir = binary.parent();
+                match self.spawn_binary(&binary, work_dir, &args, &spec.profile.id) {
+                    Ok(rc) => {
+                        let pid = rc.pid;
+                        pids_set.insert(pid);
+                        spawned_children.push(rc);
+                        slot_infos.push(ActiveSlotInfo {
+                            slot: spec.slot,
+                            qnum: 0,
+                            mark: 0,
+                            port,
+                            profile_id: spec.profile.id.clone(),
+                            profile_name: spec.profile.name.clone(),
+                            pid: Some(pid),
+                            apps_count: spec.apps_count,
+                        });
+                    }
+                    Err(e) => {
+                        for mut ch in spawned_children {
+                            ch.kill_and_wait();
+                        }
+                        guard.error = Some(e.to_string());
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Record PIDs before readiness checks so firewall egress exemption applies immediately.
+            if let Ok(mut pids) = self.active_pids.write() {
+                *pids = pids_set;
+            }
+
+            let mut startup_err: Option<String> = None;
+            for (idx, ch) in spawned_children.iter_mut().enumerate() {
+                let info = &slot_infos[idx];
+                if let Err(e) = wait_for_tcp_ready(
+                    info.port,
+                    ch,
+                    &info.profile_id,
+                    std::time::Duration::from_millis(2000),
+                ) {
+                    startup_err = Some(e.to_string());
+                    break;
+                }
+            }
+            if let Some(err_msg) = startup_err {
+                for mut ch in spawned_children {
+                    ch.kill_and_wait();
+                }
+                if let Ok(mut pids) = self.active_pids.write() {
+                    pids.clear();
+                }
+                guard.running = false;
+                self.running.store(false, Ordering::Release);
+                guard.slots.clear();
+                guard.ipt_slots.clear();
+                guard.error = Some(err_msg.clone());
+                return Err(Error::Process(err_msg));
+            }
+
+            guard.children = spawned_children;
+            guard.slots = slot_infos;
+            guard.ipt_slots.clear();
+            guard.running = true;
+            self.running.store(true, Ordering::Release);
+            return Ok(());
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -968,6 +1276,7 @@ impl ZapretManager {
                             slot: spec.slot,
                             qnum,
                             mark,
+                            port: 0,
                             profile_id: spec.profile.id.clone(),
                             profile_name: spec.profile.name.clone(),
                             pid: Some(pid),
@@ -1090,6 +1399,7 @@ impl ZapretManager {
                             slot: s.slot,
                             qnum: 0,
                             mark: 0,
+                            port: 0,
                             profile_id: s.profile.id.clone(),
                             profile_name: s.profile.name.clone(),
                             pid: Some(pid),
@@ -1108,6 +1418,44 @@ impl ZapretManager {
         }
     }
 
+    /// Spawns a temporary `ciadpi` instance on an ephemeral loopback port for SOCKS5 auto-tuning.
+    pub fn spawn_byedpi_autotune_candidate(
+        &self,
+        profile: &ZapretProfile,
+        allow_domain: bool,
+    ) -> Result<(RunningChildHandle, u16)> {
+        let binary = byedpi_binary_path(&self.bin_dir).ok_or_else(|| {
+            Error::Process("ByeDPI binary (ciadpi) is not installed".into())
+        })?;
+        let used = HashSet::new();
+        let port = allocate_loopback_port(0, &used)?;
+        let args = self.prepare_byedpi_args(profile, port, 128, allow_domain, &[], &[]);
+        let mut rc = self.spawn_binary(&binary, binary.parent(), &args, "byedpi-autotune")?;
+        let pid = rc.pid;
+        if let Ok(mut pids) = self.active_pids.write() {
+            pids.insert(pid);
+        }
+        if let Err(err) = wait_for_tcp_ready(
+            port,
+            &mut rc,
+            "byedpi-autotune",
+            std::time::Duration::from_millis(500),
+        ) {
+            rc.kill_and_wait();
+            if let Ok(mut pids) = self.active_pids.write() {
+                pids.remove(&pid);
+            }
+            return Err(err);
+        }
+        Ok((
+            RunningChildHandle {
+                inner: Some(rc),
+                active_pids: Arc::clone(&self.active_pids),
+            },
+            port,
+        ))
+    }
+
     /// Spawns a temporary `nfqws2`/`winws2.exe` instance for auto-tuning a candidate profile.
     pub fn spawn_autotune_candidate(
         &self,
@@ -1115,6 +1463,11 @@ impl ZapretManager {
         profile: &ZapretProfile,
     ) -> Result<RunningChildHandle> {
         let binary = match flavor {
+            ZapretFlavor::ByeDpi => {
+                return Err(Error::InvalidRequest(
+                    "use spawn_byedpi_autotune_candidate for ByeDPI".into(),
+                ));
+            }
             ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir).ok_or_else(|| {
                 Error::Process("zapret2 binary is not installed".into())
             })?,
@@ -1259,6 +1612,175 @@ fn sanitize_id(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect()
+}
+
+pub(crate) fn parse_port_ranges(spec: &str) -> Vec<(u16, u16)> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((lo_s, hi_s)) = trimmed.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u16>(), hi_s.trim().parse::<u16>()) {
+                if lo <= hi && lo > 0 {
+                    ranges.push((lo, hi));
+                }
+            }
+        } else if let Ok(p) = trimmed.parse::<u16>() {
+            if p > 0 {
+                ranges.push((p, p));
+            }
+        }
+    }
+    ranges
+}
+
+pub(crate) fn port_matches_ranges(ranges: &[(u16, u16)], port: u16) -> bool {
+    ranges.iter().any(|&(lo, hi)| port >= lo && port <= hi)
+}
+
+fn allocate_loopback_port(preferred: u16, used: &HashSet<u16>) -> Result<u16> {
+    if preferred > 0 && !used.contains(&preferred) {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", preferred)) {
+            if let Ok(addr) = listener.local_addr() {
+                return Ok(addr.port());
+            }
+        }
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| Error::Process(format!("failed to bind ephemeral loopback port: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| Error::Process(format!("failed to query allocated loopback port: {e}")))?
+        .port();
+    Ok(port)
+}
+
+fn wait_for_tcp_ready(
+    port: u16,
+    rc: &mut RunningChild,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = rc.child.try_wait() {
+            return Err(Error::Process(format_exit_error(label, status, &rc.stderr_tail)));
+        }
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80)).is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Process(format!(
+                "byedpi ({label}) did not start listening on 127.0.0.1:{port} within {}ms",
+                timeout.as_millis()
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+pub(crate) fn byedpi_is_global_value_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-T" | "--timeout"
+            | "-L" | "--auto-mode"
+            | "-u" | "--cache-ttl"
+            | "-b" | "--buf-size"
+            | "-g" | "--def-ttl"
+            | "-x" | "--debug"
+            | "-w" | "--pidfile"
+            | "-y" | "--cache-dump"
+            | "-I" | "--conn-ip"
+    )
+}
+
+pub(crate) fn byedpi_is_global_eq_or_bool_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-U" | "--no-udp" | "-F" | "--tfo" | "-D" | "--daemon" | "-E" | "--transparent"
+    ) || [
+        "--timeout=",
+        "--auto-mode=",
+        "--cache-ttl=",
+        "--buf-size=",
+        "--def-ttl=",
+        "--debug=",
+        "--pidfile=",
+        "--cache-dump=",
+        "--conn-ip=",
+    ]
+    .iter()
+    .any(|prefix| tok.starts_with(prefix))
+}
+
+/// Splits desync tokens into `(auto_separator_tokens, group_body_tokens)` tuples.
+fn split_byedpi_groups(tokens: &[String]) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut groups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut cur_sep: Vec<String> = Vec::new();
+    let mut cur_body: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let is_auto_separate = tok == "-A" || tok == "--auto";
+        let is_auto_attached = tok.starts_with("--auto=") || (tok.starts_with("-A") && tok.len() > 2);
+        if is_auto_separate || is_auto_attached {
+            if !cur_sep.is_empty() || !cur_body.is_empty() {
+                groups.push((cur_sep, cur_body));
+                cur_sep = Vec::new();
+                cur_body = Vec::new();
+            }
+            cur_sep.push(tok.clone());
+            if is_auto_separate && i + 1 < tokens.len() {
+                cur_sep.push(tokens[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        cur_body.push(tok.clone());
+        i += 1;
+    }
+    if !cur_sep.is_empty() || !cur_body.is_empty() {
+        groups.push((cur_sep, cur_body));
+    }
+    groups
+}
+
+fn byedpi_group_is_udp_only(body: &[String]) -> bool {
+    let mut i = 0;
+    while i < body.len() {
+        let tok = &body[i];
+        let proto_val = if tok == "-K" || tok == "--proto" {
+            i += 1;
+            body.get(i).map(String::as_str)
+        } else if let Some(v) = tok.strip_prefix("--proto=") {
+            Some(v)
+        } else if let Some(v) = tok.strip_prefix("-K") {
+            (!v.is_empty()).then_some(v)
+        } else {
+            None
+        };
+        if let Some(val) = proto_val {
+            let parts: Vec<&str> = val
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| p.eq_ignore_ascii_case("u") || p.eq_ignore_ascii_case("udp"))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Hostlist matching only applies to HTTP/TLS/QUIC SNI sections, not IPSet or raw UDP/L7 game/voice.
@@ -1969,5 +2491,130 @@ mod tests {
             rewrite_blob_ref_in_arg("--lua-desync=multisplit:seqovl_pattern=b1,foo", "b1", "b1_s2"),
             "--lua-desync=multisplit:seqovl_pattern=b1_s2,foo"
         );
+    }
+
+    #[test]
+    fn port_range_parsing_and_matching() {
+        let ranges = parse_port_ranges("80, 443, 19294-19344, bad, 0, 50000-65535");
+        assert!(port_matches_ranges(&ranges, 80));
+        assert!(port_matches_ranges(&ranges, 443));
+        assert!(port_matches_ranges(&ranges, 19294));
+        assert!(port_matches_ranges(&ranges, 19344));
+        assert!(port_matches_ranges(&ranges, 60000));
+        assert!(!port_matches_ranges(&ranges, 22));
+        assert!(!port_matches_ranges(&ranges, 19345));
+    }
+
+    #[test]
+    fn prepare_byedpi_args_enforces_bind_excludes_and_hostlist() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-byedpi-args-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let mgr = ZapretManager::new(
+            temp.join("bin"),
+            temp.join("data"),
+            Arc::new(RwLock::new(HashSet::new())),
+        );
+        let profile = ZapretProfile {
+            id: "byedpi-discord-test".to_string(),
+            name: "Discord Test".to_string(),
+            flavor: ZapretFlavor::ByeDpi,
+            description: String::new(),
+            args: vec![
+                "-i".into(), "0.0.0.0".into(),
+                "--port=9999".into(),
+                "-T".into(), "2".into(),
+                "-L".into(), "3".into(),
+                "-K".into(), "u".into(), "-a".into(), "3".into(),
+                "-A".into(), "none".into(),
+                "-K".into(), "t,h".into(), "-s".into(), "1+s".into(),
+                "-A".into(), "torst,ssl_err".into(),
+                "-K".into(), "t,h".into(), "-o".into(), "1+s".into(),
+            ],
+            tcp_ports: "443".into(),
+            udp_ports: "19294-19344".into(),
+            hostlist: vec!["discord.com".into()],
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        };
+        let args = mgr.prepare_byedpi_args(
+            &profile,
+            10815,
+            512,
+            false,
+            &["discordapp.net".into()],
+            &["local.bank".into()],
+        );
+        assert_eq!(&args[..7], &["-i", "127.0.0.1", "-p", "10815", "-c", "512", "-N"]);
+        assert!(!args.iter().any(|a| a == "0.0.0.0" || a == "--port=9999"));
+        // Global flags precede the injected exclude rule.
+        assert_eq!(&args[7..11], &["-T", "2", "-L", "3"]);
+        assert_eq!(args[11], "-H");
+        assert!(args[12].ends_with("byedpi-exclude.txt"));
+        assert_eq!(&args[13..15], &["-A", "none"]);
+        // UDP-only group must NOT get `-H`.
+        assert_eq!(&args[15..19], &["-K", "u", "-a", "3"]);
+        // TCP groups DO get `-H byedpi-hostlist-byedpi-discord-test.txt`.
+        let hostlist_hits = args
+            .iter()
+            .filter(|a| a.ends_with("byedpi-hostlist-byedpi-discord-test.txt"))
+            .count();
+        assert_eq!(hostlist_hits, 2);
+        // Trailing `-A none` lets non-matching domains pass through.
+        assert_eq!(&args[args.len() - 2..], &["-A", "none"]);
+
+        let hf_content = std::fs::read_to_string(
+            temp.join("data/zapret/runtime/byedpi-hostlist-byedpi-discord-test.txt"),
+        )
+        .unwrap();
+        assert!(hf_content.contains("discord.com"));
+        assert!(hf_content.contains("discordapp.net"));
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn prepare_byedpi_args_expands_discord_udp_fake_token() {
+        let temp = std::env::temp_dir().join(format!(
+            "pm-zapret-discord-udp-fake-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let mgr = ZapretManager::new(
+            temp.join("bin"),
+            temp.join("data"),
+            Arc::new(RwLock::new(HashSet::new())),
+        );
+        let profile = ZapretProfile {
+            id: "byedpi-udp-fake-test".to_string(),
+            name: "UDP Fake Test".to_string(),
+            flavor: ZapretFlavor::ByeDpi,
+            description: String::new(),
+            args: vec![
+                "-K".into(), "u".into(),
+                "-a".into(), "6".into(),
+                "-t".into(), "8".into(),
+                "-l".into(), "{DISCORD_UDP_FAKE}".into(),
+                "-A".into(), "none".into(),
+                "-s".into(), "1+s".into(),
+            ],
+            tcp_ports: "443".into(),
+            udp_ports: "19294-19344,50000-65535".into(),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+        };
+        let args = mgr.prepare_byedpi_args(&profile, 10810, 512, false, &[], &[]);
+        assert!(!args.iter().any(|a| a.contains("{DISCORD_UDP_FAKE}")));
+        let fake_file = temp.join("data/zapret/runtime/byedpi-discord-udp.bin");
+        assert!(fake_file.is_file());
+        let bytes = std::fs::read(&fake_file).unwrap();
+        assert_eq!(bytes.len(), 74);
+        assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x46]);
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

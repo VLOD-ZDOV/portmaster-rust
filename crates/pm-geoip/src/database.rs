@@ -4,6 +4,7 @@
 //! `service/updates`. This crate only provides the database handle: callers
 //! load (or replace) databases with [`GeoIp::replace_database`].
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
@@ -17,11 +18,9 @@ pub const V4_RESOURCE: &str = "geoipv4.mmdb";
 /// Filename of the IPv6 database resource.
 pub const V6_RESOURCE: &str = "geoipv6.mmdb";
 
-/// A reader over one of the MaxMind databases.
-///
-/// The Go implementation memory-maps the file; `open_readfile` loads it into
-/// memory instead, which avoids `unsafe` in this crate.
-pub type MmdbReader = Reader<Vec<u8>>;
+/// A reader over one of the MaxMind databases backed by a read-only memory
+/// mapping (matching the Go implementation's mmap behavior).
+pub type MmdbReader = Reader<crate::MmdbSource>;
 
 /// Errors of the GeoIP database.
 #[derive(Debug, thiserror::Error)]
@@ -110,11 +109,19 @@ fn deserialize_float<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_any(FloatVisitor)
 }
 
+const GEOIP_CACHE_MAX: usize = 2048;
+
+struct DbSlot {
+    reader: Arc<MmdbReader>,
+    mapped: Option<Arc<crate::MappedFile>>,
+}
+
 /// Holds the IPv4 and IPv6 GeoIP databases.
 #[derive(Default)]
 pub struct GeoIp {
-    v4: RwLock<Option<Arc<MmdbReader>>>,
-    v6: RwLock<Option<Arc<MmdbReader>>>,
+    v4: RwLock<Option<DbSlot>>,
+    v6: RwLock<Option<DbSlot>>,
+    cache: RwLock<HashMap<IpAddr, Location>>,
 }
 
 impl GeoIp {
@@ -128,9 +135,39 @@ impl GeoIp {
     ///
     /// The previous reader is dropped once the last lookup using it finished.
     pub fn replace_database(&self, path: impl AsRef<std::path::Path>, v6: bool) -> Result<()> {
-        let reader = Reader::open_readfile(path)?;
-        self.replace_reader(Arc::new(reader), v6);
+        let source = crate::MmdbSource::open_file(path.as_ref())?;
+        let mapped = source.mapped_file();
+        let reader = Reader::from_source(source)?;
+        // Drop pages faulted while building maxminddb's prefix table.
+        if let Some(ref m) = mapped {
+            m.advise_dontneed();
+        }
+        let slot = if v6 { &self.v6 } else { &self.v4 };
+        *slot.write().unwrap_or_else(|error| error.into_inner()) = Some(DbSlot {
+            reader: Arc::new(reader),
+            mapped,
+        });
+        self.cache.write().unwrap_or_else(|error| error.into_inner()).clear();
         Ok(())
+    }
+
+    /// Drops both IPv4 and IPv6 readers, releasing mapped file handles (used
+    /// on Windows before replacing `.mmdb` files during intel updates).
+    pub fn clear(&self) {
+        *self.v4.write().unwrap_or_else(|error| error.into_inner()) = None;
+        *self.v6.write().unwrap_or_else(|error| error.into_inner()) = None;
+        self.cache.write().unwrap_or_else(|error| error.into_inner()).clear();
+    }
+
+    /// Releases clean resident MMDB pages back to the OS without unmapping.
+    pub fn trim_mapped_pages(&self) {
+        for slot in [&self.v4, &self.v6] {
+            if let Some(entry) = slot.read().unwrap_or_else(|error| error.into_inner()).as_ref() {
+                if let Some(ref mapped) = entry.mapped {
+                    mapped.advise_dontneed();
+                }
+            }
+        }
     }
 
     /// Replaces a database by its update resource name, like the Go updater
@@ -150,7 +187,11 @@ impl GeoIp {
     /// Replaces the database from an already opened reader.
     pub fn replace_reader(&self, reader: Arc<MmdbReader>, v6: bool) {
         let slot = if v6 { &self.v6 } else { &self.v4 };
-        *slot.write().unwrap_or_else(|error| error.into_inner()) = Some(reader);
+        *slot.write().unwrap_or_else(|error| error.into_inner()) = Some(DbSlot {
+            reader,
+            mapped: None,
+        });
+        self.cache.write().unwrap_or_else(|error| error.into_inner()).clear();
     }
 
     /// Returns whether a database is available for the given IP version,
@@ -162,7 +203,10 @@ impl GeoIp {
     /// Returns the reader for the given IP version, if a database is loaded.
     pub fn reader(&self, v6: bool) -> Option<Arc<MmdbReader>> {
         let slot = if v6 { &self.v6 } else { &self.v4 };
-        slot.read().unwrap_or_else(|error| error.into_inner()).clone()
+        slot.read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|entry| Arc::clone(&entry.reader))
     }
 
     /// Returns the location of an IP address, like Go `GetLocation`.
@@ -174,6 +218,14 @@ impl GeoIp {
         let ip = ip.to_canonical();
         let v6 = ip.is_ipv6();
         let reader = self.reader(v6).ok_or(Error::DatabaseNotAvailable)?;
+        if let Some(cached) = self
+            .cache
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&ip)
+        {
+            return Ok(cached.clone());
+        }
         // A missing record leaves the location empty, like Go.
         let record: MmdbRecord = reader.lookup(ip)?.decode()?.unwrap_or_default();
 
@@ -194,6 +246,13 @@ impl GeoIp {
             is_anonymous_proxy: record.is_anonymous_proxy,
         };
         location.add_country_info();
+        {
+            let mut cache = self.cache.write().unwrap_or_else(|error| error.into_inner());
+            if cache.len() >= GEOIP_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(ip, location.clone());
+        }
         Ok(location)
     }
 }

@@ -1356,6 +1356,263 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn byedpi_routes_accepted_traffic_and_protects_loopback_ports() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::os::unix::fs::PermissionsExt;
+    use pm_firewall::packet::PacketEnv;
+    use pm_intel::{Entity, FilterLists, StaticLocations};
+    use pm_network::{Connection, Verdict};
+    use pm_process::Process;
+
+    let data_dir = temp_dir("byedpi-routing");
+    let options = test_options(&data_dir);
+    let bin_byedpi = options.bin_dir.join("byedpi");
+    std::fs::create_dir_all(&bin_byedpi).unwrap();
+    let fake_ciadpi = bin_byedpi.join("ciadpi");
+    std::fs::write(
+        &fake_ciadpi,
+        r#"#!/usr/bin/env python3
+import socket, sys
+args = sys.argv[1:]
+ip = args[args.index("-i") + 1]
+port = int(args[args.index("-p") + 1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((ip, port))
+s.listen(8)
+s.settimeout(0.5)
+while True:
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except socket.timeout:
+        pass
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ciadpi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let service = Service::start(&options).await.unwrap();
+    // Ensure split proxy is ready on an unprivileged ephemeral port for the test environment.
+    if !service.split_proxies.is_ready() {
+        service
+            .split_proxies
+            .start_on(
+                0,
+                Arc::clone(&service.split_queue),
+                service.system_interfaces.as_ref(),
+            )
+            .await
+            .unwrap();
+    }
+
+    service
+        .config
+        .set_config_option(
+            pm_zapret::CFG_ZAPRET_FLAVOR,
+            serde_json::Value::String("byedpi".into()),
+        )
+        .unwrap();
+    service
+        .config
+        .set_config_option(
+            pm_zapret::CFG_ZAPRET_ACTIVE_PROFILE,
+            serde_json::Value::String("byedpi-youtube-discord-auto".into()),
+        )
+        .unwrap();
+    service
+        .config
+        .set_config_option(
+            pm_zapret::CFG_ZAPRET_EXCLUDE_HOSTLIST,
+            serde_json::json!(["excluded.example"]),
+        )
+        .unwrap();
+
+    service.zapret.start().unwrap();
+    assert!(service.zapret.needs_local_proxy());
+    let slots = service.zapret.manager.active_slots();
+    assert_eq!(slots.len(), 1);
+    let byedpi_port = slots[0].port;
+    let byedpi_pid = slots[0].pid.expect("ciadpi pid") as i32;
+    assert!(byedpi_port > 0);
+    assert!(service.zapret.is_byedpi_port(byedpi_port));
+
+    let make_conn = |pid: i32,
+                     ip: IpAddr,
+                     scope: pm_netstate::IpScope,
+                     proto: u8,
+                     port: u16,
+                     domain: &str,
+                     local_port: u16|
+     -> Connection {
+        let mut proc = Process::empty("browser-key");
+        proc.pid = pid;
+        proc.name = "browser".to_string();
+        proc.path = "/usr/bin/browser".to_string();
+
+        let mut entity = Entity::new(
+            Arc::new(FilterLists::new(pm_intel::cache_interface(&service.databases))),
+            Arc::new(StaticLocations::new()),
+        );
+        entity.ip = Some(ip);
+        entity.ip_scope = scope;
+        entity.port = port;
+        entity.domain = domain.to_string();
+
+        Connection {
+            inbound: false,
+            pid,
+            ip_protocol: proto,
+            local_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            local_port,
+            verdict: Verdict::Accept,
+            process: Some(Arc::new(proc)),
+            entity: Some(entity),
+            ..Connection::default()
+        }
+    };
+
+    // 1. Accepted global TCP 443 and Discord voice UDP route to ByeDPI via port 719.
+    let mut tcp_conn = make_conn(
+        55555,
+        IpAddr::V4(Ipv4Addr::new(142, 250, 74, 14)),
+        pm_netstate::IpScope::Global,
+        pm_network::protocol::TCP,
+        443,
+        "www.youtube.com",
+        40101,
+    );
+    PacketEnv::check_split_tunneling(&*service.firewall.env, &mut tcp_conn);
+    assert_eq!(tcp_conn.verdict, Verdict::RerouteToSplitTun);
+    PacketEnv::request_split_tunneling(&*service.firewall.env, &mut tcp_conn).unwrap();
+    let ctx = tcp_conn.split_tun_context.as_ref().expect("split context");
+    assert_eq!(ctx.interface, "ByeDPI");
+    assert_eq!(ctx.proxy, format!("socks5://127.0.0.1:{byedpi_port}"));
+
+    let mut udp_conn = make_conn(
+        55555,
+        IpAddr::V4(Ipv4Addr::new(162, 159, 130, 234)),
+        pm_netstate::IpScope::Global,
+        pm_network::protocol::UDP,
+        50010,
+        "voice.discord.media",
+        40102,
+    );
+    PacketEnv::check_split_tunneling(&*service.firewall.env, &mut udp_conn);
+    assert_eq!(udp_conn.verdict, Verdict::RerouteToSplitTun);
+    PacketEnv::request_split_tunneling(&*service.firewall.env, &mut udp_conn).unwrap();
+    assert_eq!(
+        udp_conn.split_tun_context.as_ref().unwrap().proxy,
+        format!("socks5://127.0.0.1:{byedpi_port}")
+    );
+
+    // 2. DNS, LAN, localhost, and excluded domains are NOT routed to ByeDPI.
+    for mut skip_conn in [
+        make_conn(55555, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), pm_netstate::IpScope::Global, pm_network::protocol::UDP, 53, "youtube.com", 40103),
+        make_conn(55555, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), pm_netstate::IpScope::SiteLocal, pm_network::protocol::TCP, 443, "router.local", 40104),
+        make_conn(55555, IpAddr::V4(Ipv4Addr::LOCALHOST), pm_netstate::IpScope::HostLocal, pm_network::protocol::TCP, 443, "localhost", 40105),
+        make_conn(55555, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), pm_netstate::IpScope::Global, pm_network::protocol::TCP, 443, "sub.excluded.example", 40106),
+    ] {
+        PacketEnv::check_split_tunneling(&*service.firewall.env, &mut skip_conn);
+        assert_eq!(skip_conn.verdict, Verdict::Accept);
+    }
+
+    // 3. Direct loopback connections from external apps to ByeDPI's port are blocked.
+    let direct_byedpi = make_conn(
+        55555,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        pm_netstate::IpScope::HostLocal,
+        pm_network::protocol::TCP,
+        byedpi_port,
+        "",
+        40107,
+    );
+    let blocked = service
+        .firewall
+        .env
+        .external_verdict(&direct_byedpi)
+        .expect("direct access to ByeDPI port must be blocked");
+    assert_eq!(blocked.verdict, Verdict::Block);
+    assert!(blocked.skip_tunnel);
+
+    // 4. ByeDPI's own outbound egress is allowed and skips tunneling.
+    let child_egress = make_conn(
+        byedpi_pid,
+        IpAddr::V4(Ipv4Addr::new(142, 250, 74, 14)),
+        pm_netstate::IpScope::Global,
+        pm_network::protocol::TCP,
+        443,
+        "www.youtube.com",
+        40108,
+    );
+    let allowed = service
+        .firewall
+        .env
+        .external_verdict(&child_egress)
+        .expect("ByeDPI child egress must be allowed");
+    assert_eq!(allowed.verdict, Verdict::Accept);
+    assert!(allowed.skip_tunnel);
+
+    service.zapret.stop();
+    assert!(!service.zapret.needs_local_proxy());
+    service.split_proxies.stop();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn features_backup_scenarios_and_watchdog_endpoints() {
+    let data_dir = temp_dir("features-api");
+    let options = test_options(&data_dir);
+    let service = Arc::new(Service::start(&options).await.unwrap());
+    let address = service.local_addr();
+    let server = tokio::spawn(Arc::clone(&service).run());
+
+    // Scenarios list returns 4 presets.
+    let sc_resp = http_get(address, "/api/v1/scenarios", "").await;
+    assert!(sc_resp.starts_with("HTTP/1.1 200"), "{sc_resp}");
+    let sc_json: serde_json::Value =
+        serde_json::from_str(sc_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(sc_json["scenarios"].as_array().unwrap().len(), 4);
+
+    // Applying a scenario updates config and active scenario.
+    let apply_resp = http_post(address, "/api/v1/scenarios/apply", r#"{"id":"gaming"}"#).await;
+    assert!(apply_resp.starts_with("HTTP/1.1 200"), "{apply_resp}");
+    let apply_json: serde_json::Value =
+        serde_json::from_str(apply_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(apply_json["active"], json!("gaming"));
+    assert!(service.config.get_as_bool("zapret/gameFilter", false)());
+
+    // Watchdog toggle endpoint updates status cleanly.
+    let wd_resp = http_post(address, "/api/v1/zapret/watchdog", r#"{"enabled":true}"#).await;
+    assert!(wd_resp.starts_with("HTTP/1.1 200"), "{wd_resp}");
+    let wd_json: serde_json::Value =
+        serde_json::from_str(wd_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(wd_json["watchdogEnabled"], json!(true));
+
+    // Full backup export -> import round-trip.
+    let exp_resp = http_get(address, "/api/v1/backup/export", "").await;
+    assert!(exp_resp.starts_with("HTTP/1.1 200"), "{exp_resp}");
+    let exp_body = exp_resp.split("\r\n\r\n").nth(1).unwrap();
+    let exp_json: serde_json::Value = serde_json::from_str(exp_body).unwrap();
+    assert_eq!(exp_json["version"], json!(1));
+
+    let imp_resp = http_post(address, "/api/v1/backup/import", exp_body).await;
+    assert!(imp_resp.starts_with("HTTP/1.1 200"), "{imp_resp}");
+    let imp_json: serde_json::Value =
+        serde_json::from_str(imp_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(imp_json["success"], json!(true));
+
+    // Invalid backup version is rejected cleanly.
+    let bad_imp = http_post(address, "/api/v1/backup/import", r#"{"version":999,"exportedAt":0}"#).await;
+    assert!(!bad_imp.starts_with("HTTP/1.1 200"), "{bad_imp}");
+
+    server.abort();
+    service.tunnel_proxies.stop();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 #[tokio::test]
 #[ignore = "manual sandbox runner for Qt / WASM UI live testing"]
 async fn ui_dev_sandbox_server() {

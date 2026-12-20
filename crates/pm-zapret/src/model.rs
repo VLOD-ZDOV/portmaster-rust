@@ -2,10 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Supported Zapret distribution flavors.
+/// Supported DPI bypass engine flavors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ZapretFlavor {
+    ByeDpi,
     Zapret2,
     Flowseal,
 }
@@ -13,6 +14,7 @@ pub enum ZapretFlavor {
 impl ZapretFlavor {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "byedpi" | "ciadpi" => Self::ByeDpi,
             "flowseal" => Self::Flowseal,
             _ => Self::Zapret2,
         }
@@ -20,9 +22,20 @@ impl ZapretFlavor {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ByeDpi => "byedpi",
             Self::Zapret2 => "zapret2",
             Self::Flowseal => "flowseal",
         }
+    }
+
+    /// Returns true for userspace proxy-based engines that never require WinDivert.
+    pub fn uses_local_proxy(self) -> bool {
+        self == Self::ByeDpi
+    }
+
+    /// Returns true when running this flavor on Windows conflicts with Portmaster's WFP driver.
+    pub fn uses_windivert(self) -> bool {
+        cfg!(windows) && !self.uses_local_proxy()
     }
 }
 
@@ -63,13 +76,15 @@ fn default_udp_ports() -> String {
     "443".to_string()
 }
 
-/// Active Linux NFQUEUE / process slot summary.
+/// Active DPI-bypass slot / process summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveSlotInfo {
     pub slot: u8,
     pub qnum: u16,
     pub mark: u32,
+    #[serde(default)]
+    pub port: u16,
     pub profile_id: String,
     pub profile_name: String,
     pub pid: Option<u32>,
@@ -85,19 +100,42 @@ pub struct ZapretStatus {
     pub flavor: String,
     pub active_profile_id: String,
     pub active_profile_name: String,
+    #[serde(default)]
+    pub byedpi_installed: bool,
+    #[serde(default)]
+    pub byedpi_version: String,
     pub zapret2_installed: bool,
     pub zapret2_version: String,
     pub flowseal_installed: bool,
     pub flowseal_version: String,
     pub supports_flowseal: bool,
+    #[serde(default)]
+    pub uses_windivert: bool,
     pub per_app_isolation: String,
     pub pids: Vec<u32>,
     #[serde(default)]
     pub active_slots: Vec<ActiveSlotInfo>,
     /// True when the Windows Portmaster firewall/kext is currently running and
-    /// will be stopped by `/zapret/start`. Always false on other platforms.
+    /// will be stopped by `/zapret/start`. Always false on other platforms or
+    /// for userspace engines (ByeDPI).
     #[serde(default)]
     pub windows_firewall_active: bool,
+    /// `"portmaster"` (firewall active, userspace ByeDPI allowed) or `"zapret"`
+    /// (Windows firewall paused while WinDivert Zapret runs).
+    #[serde(default)]
+    pub windows_mode: String,
+    #[serde(default)]
+    pub firewall_paused_by_zapret: bool,
+    #[serde(default)]
+    pub watchdog_enabled: bool,
+    #[serde(default)]
+    pub watchdog_status: String,
+    #[serde(default)]
+    pub watchdog_last_check: i64,
+    #[serde(default)]
+    pub watchdog_last_switch: Option<String>,
+    #[serde(default)]
+    pub watchdog_failures: u32,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -117,6 +155,16 @@ pub struct AutoTuneCandidateResult {
     pub discord_ms: Option<u64>,
     #[serde(default)]
     pub discord_error: Option<String>,
+    #[serde(default)]
+    pub passed_checks: usize,
+    #[serde(default)]
+    pub total_checks: usize,
+    #[serde(default)]
+    pub success_percent: u8,
+    #[serde(default)]
+    pub median_ms: Option<u64>,
+    #[serde(default)]
+    pub args: Vec<String>,
     pub score: i64,
 }
 
@@ -126,6 +174,8 @@ pub struct AutoTuneCandidateResult {
 pub struct AutoTuneStatus {
     pub running: bool,
     pub flavor: String,
+    #[serde(default)]
+    pub mode: String,
     pub targets: Vec<String>,
     pub current_index: usize,
     pub total: usize,
@@ -143,6 +193,7 @@ impl Default for AutoTuneStatus {
         Self {
             running: false,
             flavor: "zapret2".to_string(),
+            mode: "presets".to_string(),
             targets: vec!["youtube".to_string(), "discord".to_string()],
             current_index: 0,
             total: 0,

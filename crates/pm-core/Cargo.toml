@@ -70,6 +70,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 pm-winkext = { path = "../pm-winkext" }
 windows-service = "0.7"
@@ -80,5 +83,6 @@ pm-migration = { path = "../pm-migration" }
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
 
-[lints]
-workspace = true
+# Scoped opt-out of workspace `unsafe_code = "forbid"` for Linux glibc mallopt/malloc_trim.
+[lints.rust]
+unsafe_code = "deny"

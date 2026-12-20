@@ -1,4 +1,4 @@
-//! Hash-verified GitHub downloader for `bol-van/zapret2` and `Flowseal/zapret-discord-youtube`.
+//! Hash-verified GitHub downloader for `hufrea/byedpi`, `bol-van/zapret2`, and `Flowseal/zapret-discord-youtube`.
 
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::model::ZapretFlavor;
 use crate::{Error, Result};
 
+pub const BYEDPI_REPO: &str = "hufrea/byedpi";
 pub const ZAPRET2_REPO: &str = "bol-van/zapret2";
 pub const FLOWSEAL_REPO: &str = "Flowseal/zapret-discord-youtube";
 
@@ -225,6 +226,163 @@ fn read_zip_entry_limited<R: Read>(entry: R, limit: u64, label: &str) -> Result<
         )));
     }
     Ok(buf)
+}
+
+fn byedpi_asset_suffix() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("-x86_64-w64.zip"),
+        ("windows", "x86") => Ok("-i686-w64.zip"),
+        ("linux", "x86_64") => Ok("-x86_64.tar.gz"),
+        ("linux", "aarch64") => Ok("-aarch64.tar.gz"),
+        ("linux", "arm") => Ok("-armv7l.tar.gz"),
+        _ => Err(Error::Process(format!(
+            "unsupported OS/architecture for ByeDPI: {} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))),
+    }
+}
+
+fn select_byedpi_asset(assets: &[(String, String)]) -> Option<(String, String)> {
+    let suffix = byedpi_asset_suffix().ok()?;
+    assets
+        .iter()
+        .find(|(name, _)| name.starts_with("byedpi-") && name.ends_with(suffix))
+        .cloned()
+}
+
+pub(crate) fn extract_byedpi_from_tar_gz(payload: &[u8]) -> Result<Vec<u8>> {
+    const MAX_ENTRY_SIZE: u64 = 16 * 1024 * 1024;
+    let mut decoder = flate2::read::GzDecoder::new(Cursor::new(payload));
+    let mut header = [0u8; 512];
+    loop {
+        match decoder.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(Error::Process(format!("read byedpi tar header: {e}"))),
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let raw_name = std::str::from_utf8(&header[..name_end])
+            .unwrap_or("")
+            .trim();
+        let size_end = header[124..136]
+            .iter()
+            .position(|&b| b == 0 || b == b' ')
+            .unwrap_or(12);
+        let size_str = std::str::from_utf8(&header[124..124 + size_end])
+            .unwrap_or("0")
+            .trim();
+        let size = if size_str.is_empty() {
+            0
+        } else {
+            u64::from_str_radix(size_str, 8)
+                .map_err(|e| Error::Process(format!("invalid tar entry size {size_str:?}: {e}")))?
+        };
+        let typeflag = header[156];
+        let is_regular = typeflag == 0 || typeflag == b'0';
+        let norm = raw_name.replace('\\', "/");
+        let file_name = Path::new(&norm)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let is_safe = !norm.contains("..") && !file_name.is_empty();
+        if is_regular && is_safe && file_name.starts_with("ciadpi") {
+            if size > MAX_ENTRY_SIZE {
+                return Err(Error::Process(format!(
+                    "extract {file_name}: uncompressed entry exceeds {MAX_ENTRY_SIZE} bytes"
+                )));
+            }
+            let mut buf = vec![0u8; size as usize];
+            decoder
+                .read_exact(&mut buf)
+                .map_err(|e| Error::Process(format!("extract {file_name}: {e}")))?;
+            return Ok(buf);
+        }
+        let padded = (size + 511) & !511u64;
+        std::io::copy(&mut (&mut decoder).take(padded), &mut std::io::sink())
+            .map_err(|e| Error::Process(format!("skip tar entry {raw_name}: {e}")))?;
+    }
+    Err(Error::Process(
+        "ciadpi binary not found inside tar.gz archive".into(),
+    ))
+}
+
+/// Downloads and installs `hufrea/byedpi` (`ciadpi` / `ciadpi.exe`) into `<bin_dir>/byedpi`.
+pub fn download_byedpi(bin_dir: &Path, data_dir: &Path) -> Result<String> {
+    let suffix = byedpi_asset_suffix()?;
+    let agent = http_agent();
+    let (tag, assets) = latest_release(&agent, BYEDPI_REPO)?;
+    let (asset_name, expected_digest) = select_byedpi_asset(&assets).ok_or_else(|| {
+        Error::Fetch(format!(
+            "no ByeDPI asset matching *{suffix} in {BYEDPI_REPO} ({tag})"
+        ))
+    })?;
+    if expected_digest.is_empty() {
+        return Err(Error::Fetch(format!(
+            "missing SHA-256 digest for {asset_name} in {BYEDPI_REPO} ({tag})"
+        )));
+    }
+
+    tracing::info!(%tag, %asset_name, "downloading hufrea/byedpi");
+    let (payload, digest) =
+        download_verified_asset(&agent, BYEDPI_REPO, &tag, &asset_name, &expected_digest, 16 * 1024 * 1024)?;
+
+    let binary_bytes = if asset_name.ends_with(".zip") {
+        let mut archive = zip::ZipArchive::new(Cursor::new(payload))
+            .map_err(|e| Error::Process(format!("parse {asset_name}: {e}")))?;
+        let mut found = None;
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| Error::Process(format!("zip entry {i}: {e}")))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Ok(raw_name) = entry.name().map(|s| s.into_owned()) else {
+                continue;
+            };
+            let norm = raw_name.replace('\\', "/");
+            if norm.contains("..") {
+                continue;
+            }
+            let fname = Path::new(&norm)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if fname.eq_ignore_ascii_case("ciadpi.exe") {
+                found = Some(read_zip_entry_limited(entry, 16 * 1024 * 1024, fname)?);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            Error::Process(format!("ciadpi.exe missing inside {asset_name}"))
+        })?
+    } else {
+        extract_byedpi_from_tar_gz(&payload)?
+    };
+
+    let bin_dest = bin_dir.join("byedpi");
+    let target_name = if cfg!(windows) { "ciadpi.exe" } else { "ciadpi" };
+    write_file_atomic(&bin_dest.join(target_name), &binary_bytes, true)?;
+
+    let meta = json!({
+        "repo": BYEDPI_REPO,
+        "tag": tag,
+        "asset": asset_name,
+        "digest": digest,
+        "installedAt": now_unix(),
+    });
+    if let Err(err) = write_file_atomic(
+        &data_dir.join("zapret/.byedpi_meta.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        false,
+    ) {
+        tracing::warn!(%err, "zapret: failed to write .byedpi_meta.json");
+    }
+    Ok(tag)
 }
 
 fn select_zapret2_zip(assets: &[(String, String)]) -> Option<(String, String)> {
@@ -542,6 +700,7 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
 /// Reads installed version tag from metadata stamp file.
 pub fn installed_tag(data_dir: &Path, flavor: ZapretFlavor) -> String {
     let fname = match flavor {
+        ZapretFlavor::ByeDpi => ".byedpi_meta.json",
         ZapretFlavor::Zapret2 => ".zapret2_meta.json",
         ZapretFlavor::Flowseal => ".flowseal_meta.json",
     };
@@ -555,12 +714,13 @@ pub fn installed_tag(data_dir: &Path, flavor: ZapretFlavor) -> String {
         .unwrap_or_default()
 }
 
-/// Checks GitHub release update status for `zapret2` and (on Windows) `flowseal`.
+/// Checks GitHub release update status for `byedpi`, `zapret2`, and (on Windows) `flowseal`.
 pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
     let agent = http_agent();
 
     let check_one = |flavor: ZapretFlavor, repo: &str, installed: bool, select_fn: AssetSelector| -> Value {
         let meta_name = match flavor {
+            ZapretFlavor::ByeDpi => ".byedpi_meta.json",
             ZapretFlavor::Zapret2 => ".zapret2_meta.json",
             ZapretFlavor::Flowseal => ".flowseal_meta.json",
         };
@@ -616,14 +776,22 @@ pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
         obj
     };
 
+    let byedpi_installed = byedpi_binary_path(bin_dir).is_some();
     let zapret2_installed = zapret2_binary_path(bin_dir).is_some();
     let flowseal_installed = data_dir.join("zapret/.flowseal_meta.json").is_file();
 
     json!({
         "checkedAt": now_unix(),
+        "byedpi": check_one(ZapretFlavor::ByeDpi, BYEDPI_REPO, byedpi_installed, select_byedpi_asset),
         "zapret2": check_one(ZapretFlavor::Zapret2, ZAPRET2_REPO, zapret2_installed, select_zapret2_zip),
         "flowseal": check_one(ZapretFlavor::Flowseal, FLOWSEAL_REPO, flowseal_installed, select_flowseal_zip),
     })
+}
+
+pub fn byedpi_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
+    let name = if cfg!(windows) { "ciadpi.exe" } else { "ciadpi" };
+    let p = bin_dir.join("byedpi").join(name);
+    p.is_file().then_some(p)
 }
 
 pub fn zapret2_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
@@ -648,4 +816,43 @@ pub fn flowseal_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn append_tar_entry(tar: &mut Vec<u8>, name: &str, data: &[u8]) {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        let size_oct = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[156] = b'0';
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
+    }
+
+    #[test]
+    fn extract_byedpi_from_tar_gz_finds_binary_and_skips_traversal() {
+        let mut tar = Vec::new();
+        append_tar_entry(&mut tar, "../ciadpi-evil", b"BAD");
+        append_tar_entry(&mut tar, "README.txt", b"hello");
+        append_tar_entry(&mut tar, "ciadpi-x86_64", b"ELF-BYEDPI-BIN");
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        let payload = gz.finish().unwrap();
+
+        let extracted = extract_byedpi_from_tar_gz(&payload).unwrap();
+        assert_eq!(extracted, b"ELF-BYEDPI-BIN");
+    }
 }

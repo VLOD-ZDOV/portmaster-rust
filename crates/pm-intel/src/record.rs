@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
-use pm_database::{Interface, Query};
+use pm_database::Interface;
 use pm_record::{Key, Meta, Record};
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +90,7 @@ pub fn normalize_entry(entry: &mut ListEntry) {
 /// Builds the entity record of a filter list entry, like Go `processEntry`.
 pub fn entity_record(entry: &ListEntry, updated_at: i64) -> Result<Record> {
     let mut meta = Meta::default();
+    meta.update(updated_at);
     if entry.whitelist {
         meta.delete(updated_at);
     }
@@ -189,7 +190,7 @@ impl FilterLists {
         }
 
         let record = entity_record(&entry, updated_at)?;
-        self.cache.put(record.clone())?;
+        self.cache.put_at(record.clone(), updated_at)?;
         Ok(record)
     }
 
@@ -212,12 +213,14 @@ impl FilterLists {
         path: impl AsRef<std::path::Path>,
         updated_at: i64,
     ) -> Result<usize> {
-        let file = std::fs::File::open(path)?;
-        let entries = crate::decode_file(file)?;
-        for entry in &entries {
-            self.store_entry(entry, updated_at)?;
-        }
-        Ok(entries.len())
+        let file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut count = 0usize;
+        crate::decode::for_each_entry(file, |entry| {
+            self.store_entry(&entry, updated_at)?;
+            count += 1;
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     /// Applies update files in order, like Go `performUpdate`.
@@ -234,6 +237,10 @@ impl FilterLists {
         let mut new_filter: Option<ScopedBloom> = None;
         let mut entries = 0usize;
 
+        const BATCH_SIZE: usize = 2000;
+        let mut batch: Vec<Record> = Vec::with_capacity(BATCH_SIZE);
+        let update_ts = unix_now();
+
         for file in files {
             if crate::updater::is_base_file(&file.filename) {
                 if rebuilt {
@@ -246,7 +253,7 @@ impl FilterLists {
             }
 
             let reader = std::io::BufReader::new(std::fs::File::open(file.path())?);
-            for mut entry in crate::decode_file(reader)? {
+            crate::decode::for_each_entry(reader, |mut entry| {
                 normalize_entry(&mut entry);
                 if !entry.resources.is_empty() {
                     match new_filter.as_mut() {
@@ -258,10 +265,18 @@ impl FilterLists {
                             .add(&entry.type_, &entry.entity),
                     }
                 }
-                let record = entity_record(&entry, unix_now())?;
-                self.cache.put(record)?;
+                let record = entity_record(&entry, update_ts)?;
+                batch.push(record);
+                if batch.len() >= BATCH_SIZE {
+                    self.cache.put_batch_at(std::mem::take(&mut batch), update_ts)?;
+                }
                 entries += 1;
-            }
+                Ok(())
+            })?;
+        }
+
+        if !batch.is_empty() {
+            self.cache.put_batch_at(std::mem::take(&mut batch), update_ts)?;
         }
 
         if let Some(filter) = new_filter {
@@ -291,6 +306,7 @@ impl FilterLists {
                 Err(error) => return Err(error),
             }
         }
+        let _ = self.cache.shrink_memory();
 
         Ok(AppliedUpdate {
             files: files.len(),
@@ -299,25 +315,10 @@ impl FilterLists {
         })
     }
 
-    /// Removes cached list entries whose `UpdatedAt` is before `cutoff`, like
-    /// Go `removeAllObsoleteFilterEntries`.
-    ///
-    /// Go uses a database purge with an `UpdatedAt` condition; the Rust
-    /// database has no meta conditions yet, so the entries are filtered here.
+    /// Removes cached list entries whose `modified` timestamp is before `cutoff`
+    /// directly in SQL without materializing rows in RAM.
     pub fn remove_obsolete_entries(&self, cutoff: i64) -> Result<usize> {
-        let records = self.cache.query(&Query::new(LIST_KEY_PREFIX))?;
-        let mut removed = 0;
-        for record in records {
-            let Ok(entity) = serde_json::from_slice::<EntityRecord>(&record.data) else {
-                continue;
-            };
-            if entity.updated_at < cutoff {
-                let key = format!("{}:{}", record.key.db, record.key.key);
-                self.cache.delete(&key)?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
+        Ok(self.cache.purge_prefix_before(LIST_KEY_PREFIX, cutoff)?)
     }
 
     /// Looks up the sources that contain the entity, like Go `lookupBlockLists`.
