@@ -730,8 +730,11 @@ async fn restart_endpoint_requests_a_restart() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+static SUBPROCESS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn app_profile_returns_the_callers_profile() {
+    let _subprocess_guard = SUBPROCESS_TEST_LOCK.lock().await;
     let data_dir = temp_dir("app-profile");
     let exe = std::env::current_exe().expect("current exe");
     let mut options = test_options(&data_dir);
@@ -1359,6 +1362,7 @@ async fn xray_pid_anti_spoofing_and_internal_port_isolation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn byedpi_routes_accepted_traffic_and_protects_loopback_ports() {
+    let _subprocess_guard = SUBPROCESS_TEST_LOCK.lock().await;
     use std::net::{IpAddr, Ipv4Addr};
     use std::os::unix::fs::PermissionsExt;
     use pm_firewall::packet::PacketEnv;
