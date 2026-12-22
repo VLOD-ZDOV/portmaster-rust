@@ -71,15 +71,15 @@ fn run_ipt(bin: &str, args: &[&str]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_rule_at_top(bin: &str, table: &str, chain: &str, rule: &[&str]) {
+fn ensure_rule_at_top(bin: &str, table: &str, chain: &str, rule: &[&str]) -> bool {
     let mut check_args = vec!["-t", table, "-C", chain];
     check_args.extend_from_slice(rule);
     if run_ipt(bin, &check_args) {
-        return;
+        return true;
     }
     let mut ins_args = vec!["-t", table, "-I", chain, "1"];
     ins_args.extend_from_slice(rule);
-    let _ = run_ipt(bin, &ins_args);
+    run_ipt(bin, &ins_args)
 }
 
 #[cfg(target_os = "linux")]
@@ -336,46 +336,62 @@ pub fn apply_slot_rules(slots: &[(u8, String, String)]) {
 
 /// Temporarily routes Portmaster's own HTTPS/QUIC probe traffic (`mark 1709`) to the given
 /// target IPs through `AUTOTUNE_QNUM` so auto-tuning does not disturb user applications.
-pub fn set_autotune_probe_rules(target_ips: &[String], enable: bool) {
+/// Returns `false` when enabling failed; probes would then bypass the candidate.
+pub fn set_autotune_probe_rules(target_ips: &[String], enable: bool) -> bool {
+    set_probe_rules("PORTMASTER-ZAPRET-TUNE", AUTOTUNE_QNUM, target_ips, enable)
+}
+
+/// Routes Portmaster's own watchdog probes to the given IPs through the global slot 0
+/// NFQUEUE so the live health check measures the active strategy instead of direct traffic.
+pub fn set_watchdog_probe_rules(target_ips: &[String], enable: bool) -> bool {
+    set_probe_rules("PORTMASTER-ZAPRET-WD", ZAPRET_MARK_BASE as u16, target_ips, enable)
+}
+
+fn set_probe_rules(chain: &str, qnum: u16, target_ips: &[String], enable: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let qnum_str = AUTOTUNE_QNUM.to_string();
+        let qnum_str = qnum.to_string();
+        let mut ok = true;
+        if enable && target_ips.is_empty() {
+            ok = false;
+        }
         for bin in ["iptables", "ip6tables"] {
             let is_v6 = bin == "ip6tables";
-            // Always clear any previous autotune rules first.
-            let _ = run_ipt(bin, &["-t", "mangle", "-F", "PORTMASTER-ZAPRET-TUNE"]);
-            delete_rule_all(bin, "mangle", "POSTROUTING", &["-j", "PORTMASTER-ZAPRET-TUNE"]);
+            // Always clear any previous probe rules first.
+            let _ = run_ipt(bin, &["-t", "mangle", "-F", chain]);
+            delete_rule_all(bin, "mangle", "POSTROUTING", &["-j", chain]);
             if !enable {
-                let _ = run_ipt(bin, &["-t", "mangle", "-X", "PORTMASTER-ZAPRET-TUNE"]);
+                let _ = run_ipt(bin, &["-t", "mangle", "-X", chain]);
                 continue;
             }
-            ensure_rule_at_top(
+            let family_ips: Vec<&String> =
+                target_ips.iter().filter(|ip| ip.contains(':') == is_v6).collect();
+            if family_ips.is_empty() {
+                continue;
+            }
+            let mut family_ok = ensure_rule_at_top(
                 bin,
                 "mangle",
                 "PORTMASTER-INGEST-OUTPUT",
                 &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
             );
-            ensure_rule_at_top(
+            family_ok &= ensure_rule_at_top(
                 bin,
                 "filter",
                 "PORTMASTER-FILTER",
                 &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
             );
-            let _ = run_ipt(bin, &["-t", "mangle", "-N", "PORTMASTER-ZAPRET-TUNE"]);
-            ensure_rule_at_top(bin, "mangle", "POSTROUTING", &["-j", "PORTMASTER-ZAPRET-TUNE"]);
-            for ip in target_ips {
-                let addr_is_v6 = ip.contains(':');
-                if addr_is_v6 != is_v6 {
-                    continue;
-                }
+            let _ = run_ipt(bin, &["-t", "mangle", "-N", chain]);
+            family_ok &= ensure_rule_at_top(bin, "mangle", "POSTROUTING", &["-j", chain]);
+            for ip in family_ips {
                 for proto in ["tcp", "udp"] {
-                    let _ = run_ipt(
+                    family_ok &= run_ipt(
                         bin,
                         &[
                             "-t",
                             "mangle",
                             "-A",
-                            "PORTMASTER-ZAPRET-TUNE",
+                            chain,
                             "-d",
                             ip,
                             "-p",
@@ -408,10 +424,18 @@ pub fn set_autotune_probe_rules(target_ips: &[String], enable: bool) {
                     );
                 }
             }
+            if !family_ok {
+                tracing::warn!(bin, chain, "zapret: failed to install probe routing rules");
+                ok = false;
+            }
         }
+        ok
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (target_ips, enable);
+    {
+        let _ = (chain, qnum, target_ips, enable);
+        true
+    }
 }
 
 #[cfg(test)]

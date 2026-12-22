@@ -201,7 +201,7 @@ pub struct AutoTuneStatus {
     #[serde(default)]
     pub total: usize,
     #[serde(default)]
-    pub completed: usize,
+    pub current_index: usize,
     #[serde(default)]
     pub current_profile: String,
     #[serde(default)]
@@ -2258,12 +2258,12 @@ impl AppState {
     }
 
     pub fn zapret_select_profile(&self, profile_id: String, flavor: String) {
-        let url = format!("{}/api/v1/zapret/select", api_base_url());
+        let url = format!("{}/api/v1/zapret/select-profile", api_base_url());
         let state = self.clone();
         let body = serde_json::json!({
-            "profileId": profile_id,
+            "id": profile_id,
             "flavor": flavor,
-            "restart": true,
+            "apply": true,
         })
         .to_string();
         spawn_local(async move {
@@ -2353,6 +2353,7 @@ impl AppState {
                             state.set_zapret_autotune.set(tune);
                         }
                         state.show_toast("Auto-Tune", "Strategy search started", false);
+                        state.poll_autotune_until_done().await;
                     }
                     Ok(resp) => {
                         let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
@@ -2362,6 +2363,26 @@ impl AppState {
                 }
             }
         });
+    }
+
+    async fn poll_autotune_until_done(&self) {
+        let url = format!("{}/api/v1/zapret/autotune/status", api_base_url());
+        loop {
+            crate::client::ws::sleep_ms(1500).await;
+            let Ok(resp) = gloo_net::http::Request::get(&url).send().await else {
+                return;
+            };
+            let Ok(tune) = resp.json::<AutoTuneStatus>().await else {
+                return;
+            };
+            let running = tune.running;
+            self.set_zapret_autotune.set(tune);
+            if !running {
+                // Auto-apply may have switched the active profile.
+                self.refresh_zapret();
+                return;
+            }
+        }
     }
 
     pub fn zapret_stop_autotune(&self) {

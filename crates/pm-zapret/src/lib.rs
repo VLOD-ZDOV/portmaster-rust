@@ -1069,8 +1069,11 @@ impl Zapret {
         }
 
         let mut routing_changed = false;
-        {
+        let res = {
             let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_flavor = self.config.get_as_string(CFG_ZAPRET_FLAVOR, default_flavor_str())();
+            let prev_profile = self.active_profile_id();
+            let prev_enabled = self.is_enabled();
             self.config
                 .set_config_option(CFG_ZAPRET_FLAVOR, Value::String(found.flavor.as_str().to_string()))
                 .map_err(|e| Error::Config(e.to_string()))?;
@@ -1078,7 +1081,7 @@ impl Zapret {
                 .set_config_option(CFG_ZAPRET_ACTIVE_PROFILE, Value::String(found.id))
                 .map_err(|e| Error::Config(e.to_string()))?;
 
-            if apply {
+            let res = if apply {
                 if let Err(error) = self
                     .config
                     .set_config_option(CFG_ZAPRET_ENABLE, Value::Bool(true))
@@ -1086,16 +1089,32 @@ impl Zapret {
                     tracing::warn!(%error, "zapret: failed to persist zapret/enable=true");
                 }
                 routing_changed = true;
-                self.apply_locked(&mut applied, true)?;
+                self.apply_locked(&mut applied, true)
             } else if self.manager.is_running() {
                 routing_changed = true;
-                self.apply_locked(&mut applied, self.is_enabled())?;
+                self.apply_locked(&mut applied, self.is_enabled())
+            } else {
+                Ok(())
+            };
+            if res.is_err() {
+                // Keep the last known-good selection persisted so a restart does not
+                // pick up a strategy that just failed to start.
+                for (key, val) in [
+                    (CFG_ZAPRET_FLAVOR, Value::String(prev_flavor)),
+                    (CFG_ZAPRET_ACTIVE_PROFILE, Value::String(prev_profile)),
+                    (CFG_ZAPRET_ENABLE, Value::Bool(prev_enabled)),
+                ] {
+                    if let Err(error) = self.config.set_config_option(key, val) {
+                        tracing::warn!(%error, key, "zapret: failed to roll back profile selection");
+                    }
+                }
             }
-        }
+            res
+        };
         if routing_changed {
             self.notify_routing_changed();
         }
-        Ok(())
+        res
     }
 
     /// Selects an existing profile, or persists a discovered ByeByeDPI auto-tune
@@ -1470,7 +1489,29 @@ impl Zapret {
     }
 
     pub fn probe_live_health(&self) -> autotune::LiveHealthReport {
-        autotune::probe_live_health(self.active_byedpi_proxy_port())
+        self.probe_active_strategy()
+            .unwrap_or_else(|| autotune::probe_live_health(None))
+    }
+
+    /// Probes YouTube and Discord through the active strategy. On Linux, Zapret v2
+    /// probes are routed into the global slot 0 queue; returns `None` when that is not
+    /// possible, so the caller does not mistake direct reachability for strategy health.
+    fn probe_active_strategy(&self) -> Option<autotune::LiveHealthReport> {
+        let port = self.active_byedpi_proxy_port();
+        #[cfg(target_os = "linux")]
+        if port.is_none() && self.manager.is_running() && !self.flavor().uses_local_proxy() {
+            static PROBE_RULES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            if !self.global_slot_active.load(Ordering::Acquire) {
+                return None;
+            }
+            let _lock = PROBE_RULES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let ips = autotune::resolve_probe_ips();
+            let routed = iptables_linux::set_watchdog_probe_rules(&ips, true);
+            let report = routed.then(|| autotune::probe_live_health(None));
+            iptables_linux::set_watchdog_probe_rules(&[], false);
+            return report;
+        }
+        Some(autotune::probe_live_health(port))
     }
 
     pub fn probe_external_ip(&self) -> Option<String> {
@@ -1483,15 +1524,14 @@ impl Zapret {
     ) -> Option<(String, String)> {
         let flavor = self.flavor();
         let active_id = self.active_profile_id();
-        let tuned = self
-            .autotune
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .results
-            .clone();
+        let (tuned, targets) = {
+            let st = self.autotune.status.lock().unwrap_or_else(|e| e.into_inner());
+            (st.results.clone(), st.targets.clone())
+        };
+        let want_yt = targets.iter().any(|t| t == "youtube");
+        let want_dc = targets.iter().any(|t| t == "discord");
         for cand in tuned {
-            if cand.score > 0
+            if cand.meets_targets(want_yt, want_dc)
                 && cand.flavor == flavor.as_str()
                 && cand.profile_id != active_id
                 && !tried.contains(&cand.profile_id)
@@ -1526,7 +1566,12 @@ impl Zapret {
             return None;
         }
 
-        let health = self.probe_live_health();
+        let Some(health) = self.probe_active_strategy() else {
+            let mut wd = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+            wd.last_check = now_unix();
+            wd.status = "unavailable".to_string();
+            return None;
+        };
         let now = now_unix();
         let healthy = health.youtube_ok && health.discord_ok;
 

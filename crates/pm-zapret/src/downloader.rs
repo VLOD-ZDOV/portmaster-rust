@@ -1,5 +1,6 @@
 //! Hash-verified GitHub downloader for `hufrea/byedpi`, `bol-van/zapret2`, and `Flowseal/zapret-discord-youtube`.
 
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -579,23 +580,9 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             .map_err(|e| Error::Process(format!("create {}: {e}", d.display())))?;
     }
 
-    // Remove stale Flowseal .bat profiles before extracting the new release.
-    // Executable cleanup happens after extraction succeeds so a corrupt archive
-    // never leaves an existing install without winws/winws2.
-    if let Ok(existing) = std::fs::read_dir(&data_dest) {
-        for entry in existing.flatten() {
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            let low = fname.to_ascii_lowercase();
-            if low.starts_with("general") && low.ends_with(".bat") && entry.path().is_file() {
-                if let Err(err) = std::fs::remove_file(entry.path()) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(%err, path = %entry.path().display(), "zapret: failed to remove stale bat profile");
-                    }
-                }
-            }
-        }
-    }
-
+    // Stale .bat profiles and executables are removed only after extraction succeeds,
+    // so a corrupt archive never leaves an existing install without strategies.
+    let mut extracted_bats: HashSet<String> = HashSet::new();
     let mut archive = zip::ZipArchive::new(Cursor::new(payload))
         .map_err(|e| Error::Process(format!("parse {asset_name}: {e}")))?;
 
@@ -652,6 +639,24 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         {
             let buf = read_zip_entry_limited(entry, 1024 * 1024, file_name)?;
             write_file_atomic(&data_dest.join(file_name), &buf, false)?;
+            extracted_bats.insert(file_name.to_ascii_lowercase());
+        }
+    }
+
+    if let Ok(existing) = std::fs::read_dir(&data_dest) {
+        for entry in existing.flatten() {
+            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if low.starts_with("general")
+                && low.ends_with(".bat")
+                && !extracted_bats.contains(&low)
+                && entry.path().is_file()
+            {
+                if let Err(err) = std::fs::remove_file(entry.path()) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(%err, path = %entry.path().display(), "zapret: failed to remove stale bat profile");
+                    }
+                }
+            }
         }
     }
 

@@ -238,11 +238,11 @@ pub fn ZapretPanel() -> impl IntoView {
                     let s_tune_tbl = state.clone();
                     move || {
                         let t = s_tune_tbl.zapret_autotune.get();
-                        let pct = if t.total > 0 { t.completed * 100 / t.total } else { 0 };
+                        let pct = if t.total > 0 { t.current_index * 100 / t.total } else { 0 };
                         view! {
                             <div class="space-y-2">
                                 <div class="flex justify-between text-[11px] text-[#9e9ea7]">
-                                    <span>{format!("{} / {} ({pct}%)", t.completed, t.total)}</span>
+                                    <span>{format!("{} / {} ({pct}%)", t.current_index, t.total)}</span>
                                     <span>{t.current_profile.clone()}</span>
                                 </div>
                                 <div class="pm-progress">

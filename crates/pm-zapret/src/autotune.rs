@@ -148,7 +148,7 @@ impl Default for AutoTuneController {
     }
 }
 
-fn resolve_probe_ips() -> Vec<String> {
+pub(crate) fn resolve_probe_ips() -> Vec<String> {
     let mut ips = Vec::new();
     for host_port in PROBE_HOSTS {
         if let Ok(addrs) = host_port.to_socket_addrs() {
@@ -436,7 +436,13 @@ pub fn start_autotune_with_mode(
     if effective_mode == "byebyedpi" {
         let mut seen_args: HashSet<Vec<String>> =
             candidates.iter().map(|p| p.args.clone()).collect();
+        // A saved auto-tune winner keeps its bank ID; skip the bank entry with the same
+        // ID so the result ID always maps to the args that were actually probed.
+        let seen_ids: HashSet<String> = candidates.iter().map(|p| p.id.clone()).collect();
         for bank_prof in byedpi_strategy_bank() {
+            if seen_ids.contains(&bank_prof.id) {
+                continue;
+            }
             if seen_args.insert(bank_prof.args.clone()) {
                 candidates.push(bank_prof);
             }
@@ -522,8 +528,13 @@ pub fn start_autotune_with_mode(
 
         let probe_ips = resolve_probe_ips();
         #[cfg(target_os = "linux")]
-        if !is_byedpi {
-            set_autotune_probe_rules(&probe_ips, true);
+        if !is_byedpi && !set_autotune_probe_rules(&probe_ips, true) {
+            let mut st = zapret.autotune.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.error = Some(
+                "failed to route probe traffic through the candidate (iptables or DNS error)"
+                    .to_string(),
+            );
+            return;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = probe_ips;
@@ -742,8 +753,8 @@ pub fn start_autotune_with_mode(
             st.results = sorted;
             st.best_profile_id = st
                 .results
-                .first()
-                .filter(|r| r.score > 0)
+                .iter()
+                .find(|r| r.meets_targets(test_youtube, test_discord))
                 .map(|r| r.profile_id.clone());
         }
 
@@ -754,8 +765,8 @@ pub fn start_autotune_with_mode(
             let mut sorted = results;
             sorted.sort_by(|a, b| b.score.cmp(&a.score));
             let winner = sorted
-                .first()
-                .filter(|r| r.score > 0)
+                .iter()
+                .find(|r| r.meets_targets(test_youtube, test_discord))
                 .map(|r| r.profile_id.clone());
             let mut st = zapret.autotune.status.lock().unwrap_or_else(|e| e.into_inner());
             st.results = sorted;

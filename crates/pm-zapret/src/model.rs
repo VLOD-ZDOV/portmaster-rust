@@ -168,6 +168,13 @@ pub struct AutoTuneCandidateResult {
     pub score: i64,
 }
 
+impl AutoTuneCandidateResult {
+    /// True when every requested target passed, so the strategy is safe to auto-apply.
+    pub fn meets_targets(&self, youtube: bool, discord: bool) -> bool {
+        self.score > 0 && (!youtube || self.youtube_ok) && (!discord || self.discord_ok)
+    }
+}
+
 /// Live progress and ranked results of strategy auto-tuning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
