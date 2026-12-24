@@ -6,7 +6,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/patch-portmaster.sh | sudo bash
-#   sudo ./scripts/patch-portmaster.sh [--core rs|go] [--tag latest|<version>] [--restore|--uninstall [--purge]]
+#   sudo ./scripts/patch-portmaster.sh [--core rs|go] [--tag latest|<version>] [--compact] [--keep-backups 2] [--restore|--uninstall [--purge]]
 #
 set -euo pipefail
 
@@ -15,9 +15,20 @@ TARGET_CORE="rs"
 TAG="latest"
 ACTION="patch"
 PURGE="0"
+COMPACT=0
+KEEP_BACKUPS=2
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --compact)
+      COMPACT=1
+      shift
+      ;;
+    --keep-backups)
+      [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "Expected --keep-backups 1..9999" >&2; exit 1; }
+      KEEP_BACKUPS="$2"
+      shift 2
+      ;;
     --core)
       [[ $# -ge 2 ]] || { echo "Missing value for --core" >&2; exit 1; }
       TARGET_CORE="$2"
@@ -49,6 +60,8 @@ while [[ $# -gt 0 ]]; do
       echo "Usage: $0 [options]"
       echo "  --core rs|go       Choose core implementation (default: rs)"
       echo "  --tag <tag>        GitHub release tag or 'latest' (default: latest)"
+      echo "  --compact          Skip optional Rust WASM and Pilot UI downloads"
+      echo "  --keep-backups N   Retain N managed rollback snapshots (default: 2)"
       echo "  --restore          Restore previous core from backup"
       echo "  --uninstall        Stop service, recover iptables, remove binaries & shortcuts"
       echo "  --purge            With --uninstall, also remove data directory"
@@ -72,6 +85,72 @@ if [[ "${ARCH}" != "x86_64" && "${ARCH}" != "amd64" ]]; then
   exit 1
 fi
 
+# Only rotate complete snapshots created by this patcher. Leave legacy and
+# manually created backups alone, even when their names look like timestamps.
+managed_snapshots() {
+  local dir
+  for dir in "${BACKUP_DIR}"/????????-??????; do
+    [[ "${dir##*/}" =~ ^[0-9]{8}-[0-9]{6}$ && -d "$dir" && ! -L "$dir" ]] || continue
+    [[ -s "$dir/portmaster-core" && -f "$dir/.pm-snapshot" ]] || continue
+    printf '%s\n' "$dir"
+  done
+}
+
+rotate_snapshots() {
+  local dir count=1
+  while IFS= read -r dir; do
+    [[ "$dir" != "$CURRENT_BACKUP" ]] || continue
+    if (( count >= KEEP_BACKUPS )); then
+      rm -rf --one-file-system -- "$dir" || echo "[!] Cannot rotate $dir" >&2
+    fi
+    (( count += 1 ))
+  done < <(managed_snapshots | LC_ALL=C sort -r)
+}
+
+install_binary() {
+  local staged
+  staged=$(mktemp "${2}.new.XXXXXX")
+  install -m 755 "$1" "$staged"
+  mv -Tf "$staged" "$2"
+}
+
+link_core() {
+  ln -s "$1" "$INSTALL_DIR/.core-link-$$"
+  mv -Tf "$INSTALL_DIR/.core-link-$$" "$INSTALL_DIR/portmaster-core"
+}
+
+restore_cores() {
+  local backup=$1 core alias=""
+  for core in portmaster-core-rs portmaster-core-go; do
+    [[ -s "$backup/$core" ]] || continue
+    install_binary "$backup/$core" "$INSTALL_DIR/$core"
+    if [[ "$backup/portmaster-core" -ef "$backup/$core" ]]; then
+      alias=$core
+    fi
+  done
+  if [[ -n "$alias" ]]; then
+    link_core "$alias"
+  else
+    install_binary "$backup/portmaster-core" "$INSTALL_DIR/portmaster-core"
+  fi
+}
+
+# On upgrades preserve absence too, including removals made before the API
+# wrote markers. Re-evaluate after service stop in case a download took a while.
+want_ui() {
+  local flavor=$1
+  [[ ! -e "$DATA_DIR/ui-disabled/$flavor" ]] || return 1
+  if [[ "$flavor" == rust-wasm && "$COMPACT" == 1 ]]; then return 1; fi
+  if [[ ! -e "$INSTALL_DIR/portmaster-core" && ! -e "$INSTALL_DIR/portmaster-core-rs" ]]; then
+    return 0
+  fi
+  case "$flavor" in
+    angular) [[ -f "$INSTALL_DIR/portmaster.zip" ]] ;;
+    rust-wasm) [[ -f "$INSTALL_DIR/rust-ui/index.html" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 # Detect install directory
 INSTALL_DIR="/usr/lib/portmaster"
 if [[ ! -d "${INSTALL_DIR}" && -d "/opt/safing/portmaster" ]]; then
@@ -81,6 +160,8 @@ DATA_DIR="/var/lib/portmaster"
 BACKUP_DIR="${DATA_DIR}/core-backups"
 
 mkdir -p "${INSTALL_DIR}" "${DATA_DIR}" "${BACKUP_DIR}"
+
+chmod 700 "${BACKUP_DIR}"
 
 if [[ "${ACTION}" == "uninstall" ]]; then
   echo "[*] Uninstalling Portmaster..."
@@ -119,7 +200,12 @@ fi
 
 if [[ "${ACTION}" == "restore" ]]; then
   echo "[*] Restoring from backup..."
-  LATEST_BACKUP=$(ls -1td "${BACKUP_DIR}"/*/ 2>/dev/null | head -n1 || true)
+  LATEST_BACKUP=""
+  for snapshot in "${BACKUP_DIR}"/????????-??????; do
+    if [[ -d "$snapshot" && ! -L "$snapshot" && -s "$snapshot/portmaster-core" ]]; then
+      LATEST_BACKUP="$snapshot"
+    fi
+  done
   if [[ -z "${LATEST_BACKUP}" || ! -d "${LATEST_BACKUP}" ]]; then
     echo "[!] No backup found in ${BACKUP_DIR}" >&2
     exit 1
@@ -128,9 +214,7 @@ if [[ "${ACTION}" == "restore" ]]; then
   if systemctl is-active --quiet portmaster 2>/dev/null; then
     systemctl stop portmaster || true
   fi
-  if [[ -f "${LATEST_BACKUP}/portmaster-core" ]]; then
-    cp -af "${LATEST_BACKUP}/portmaster-core" "${INSTALL_DIR}/portmaster-core"
-  fi
+  restore_cores "$LATEST_BACKUP"
   if [[ -f "${LATEST_BACKUP}/portmaster" ]]; then
     cp -af "${LATEST_BACKUP}/portmaster" "${INSTALL_DIR}/portmaster"
     chmod 755 "${INSTALL_DIR}/portmaster"
@@ -160,7 +244,12 @@ if [[ "${ACTION}" == "restore" ]]; then
     mkdir -p "${DATA_DIR}/ui/modules/portmaster"
     cp -af "${LATEST_BACKUP}/ui/." "${DATA_DIR}/ui/modules/portmaster/" 2>/dev/null || true
   fi
-  rm -f /etc/systemd/system/portmaster.service.d/50-rust-core.conf || true
+  if [[ -f "${LATEST_BACKUP}/50-rust-core.conf" ]]; then
+    mkdir -p /etc/systemd/system/portmaster.service.d
+    cp -af "${LATEST_BACKUP}/50-rust-core.conf" /etc/systemd/system/portmaster.service.d/
+  else
+    rm -f /etc/systemd/system/portmaster.service.d/50-rust-core.conf || true
+  fi
   systemctl daemon-reload || true
   if ! systemctl start portmaster; then
     echo "[!] Error: failed to start portmaster service after restore." >&2
@@ -269,26 +358,33 @@ if ! download_verified_file "${DOWNLOAD_APP_URL}" "${TMP_DIR}/${APP_NAME}"; then
 fi
 chmod +x "${TMP_DIR}/${APP_NAME}"
 
-echo "[*] Downloading modern UI bundle (portmaster.zip)..."
-if ! download_verified_file "${DOWNLOAD_UI_URL}" "${TMP_DIR}/portmaster.zip"; then
-  echo "[!] Failed to download UI bundle from: ${DOWNLOAD_UI_URL}" >&2
-  exit 1
+if want_ui angular; then
+  echo "[*] Downloading modern UI bundle (portmaster.zip)..."
+  if ! download_verified_file "${DOWNLOAD_UI_URL}" "${TMP_DIR}/portmaster.zip"; then
+    echo "[!] Failed to download UI bundle from: ${DOWNLOAD_UI_URL}" >&2
+    exit 1
+  fi
+
+  echo "[*] Downloading UI static assets (assets.zip)..."
+  download_verified_file "${DOWNLOAD_ASSETS_URL}" "${TMP_DIR}/assets.zip" || {
+    echo "[*] Notice: assets.zip not found in release ${TAG}, keeping existing if any."
+  }
+
 fi
 
-echo "[*] Downloading UI static assets (assets.zip)..."
-download_verified_file "${DOWNLOAD_ASSETS_URL}" "${TMP_DIR}/assets.zip" || {
-  echo "[*] Notice: assets.zip not found in release ${TAG}, keeping existing if any."
-}
+if want_ui rust-wasm; then
+  echo "[*] Downloading Rust WASM UI bundle (rust-ui.zip)..."
+  download_verified_file "${DOWNLOAD_RUST_UI_URL}" "${TMP_DIR}/rust-ui.zip" || {
+    echo "[*] Notice: rust-ui.zip not found in release ${TAG}, continuing."
+  }
 
-echo "[*] Downloading Rust WASM UI bundle (rust-ui.zip)..."
-download_verified_file "${DOWNLOAD_RUST_UI_URL}" "${TMP_DIR}/rust-ui.zip" || {
-  echo "[*] Notice: rust-ui.zip not found in release ${TAG}, continuing."
-}
-
-echo "[*] Downloading Rust Pilot UI bundle (pilot-web.zip)..."
-download_verified_file "${DOWNLOAD_PILOT_URL}" "${TMP_DIR}/pilot-web.zip" || {
-  echo "[*] Notice: pilot-web.zip download failed or not found, continuing."
-}
+  if [[ ! -f "$INSTALL_DIR/portmaster-core" || -f "$INSTALL_DIR/pilot-web/index.html" ]]; then
+    echo "[*] Downloading Rust Pilot UI bundle (pilot-web.zip)..."
+    download_verified_file "${DOWNLOAD_PILOT_URL}" "${TMP_DIR}/pilot-web.zip" || {
+      echo "[*] Notice: pilot-web.zip download failed or not found, continuing."
+    }
+  fi
+fi
 
 echo "[*] Downloading Qt 6 Native UI binary (portmaster-qt-linux-amd64)..."
 if download_verified_file "${DOWNLOAD_QT_URL}" "${TMP_DIR}/portmaster-qt-linux-amd64"; then
@@ -365,12 +461,20 @@ fi
 
 # Backup existing binaries, config and UI
 STAMP=$(date +%Y%m%d-%H%M%S)
-CURRENT_BACKUP="${BACKUP_DIR}/${STAMP}"
-mkdir -p "${CURRENT_BACKUP}"
+CURRENT_BACKUP="$BACKUP_DIR/.$STAMP.partial"
+mkdir -m 700 "${CURRENT_BACKUP}"
+if [[ -f /etc/systemd/system/portmaster.service.d/50-rust-core.conf ]]; then
+  cp -a /etc/systemd/system/portmaster.service.d/50-rust-core.conf "${CURRENT_BACKUP}/"
+fi
 
 for target_file in portmaster-core portmaster-core-rs portmaster-core-go portmaster portmaster-qt portmaster.zip assets.zip xray-rust xray; do
   if [[ -f "${INSTALL_DIR}/${target_file}" ]]; then
-    cp -af "${INSTALL_DIR}/${target_file}" "${CURRENT_BACKUP}/"
+    if [[ "$target_file" == portmaster-core-* ]] && cmp -s "$INSTALL_DIR/$target_file" "$CURRENT_BACKUP/portmaster-core"; then
+      ln "$CURRENT_BACKUP/portmaster-core" "$CURRENT_BACKUP/$target_file" ||
+        cp -aL "$INSTALL_DIR/$target_file" "$CURRENT_BACKUP/"
+    else
+      cp -aL "${INSTALL_DIR}/${target_file}" "${CURRENT_BACKUP}/"
+    fi
   fi
 done
 if [[ -f "${DATA_DIR}/portmaster.zip" ]]; then
@@ -381,14 +485,26 @@ if [[ -f "${DATA_DIR}/config.json" ]]; then
 fi
 if [[ -d "${DATA_DIR}/ui/modules/portmaster" ]]; then
   mkdir -p "${CURRENT_BACKUP}/ui"
-  cp -af "${DATA_DIR}/ui/modules/portmaster/." "${CURRENT_BACKUP}/ui/" 2>/dev/null || true
+  cp -af "${DATA_DIR}/ui/modules/portmaster/." "${CURRENT_BACKUP}/ui/"
 fi
+if [[ -s "$CURRENT_BACKUP/portmaster-core" ]]; then
+  touch "$CURRENT_BACKUP/.pm-snapshot"
+fi
+mv -T "$CURRENT_BACKUP" "$BACKUP_DIR/$STAMP"
+CURRENT_BACKUP="$BACKUP_DIR/$STAMP"
 echo "[*] Existing binaries, configuration and UI backed up to: ${CURRENT_BACKUP}"
+
+# Snapshot the decision before the first install creates portmaster-core.
+install_angular=0
+install_rust=0
+want_ui angular && install_angular=1
+want_ui rust-wasm && install_rust=1
 
 # Install new binary
 TARGET_BIN_PATH="${INSTALL_DIR}/${BIN_NAME}"
-cp -af "${TMP_DIR}/${BIN_NAME}" "${TARGET_BIN_PATH}"
-chmod 755 "${TARGET_BIN_PATH}"
+install_binary "${TMP_DIR}/${BIN_NAME}" "${TARGET_BIN_PATH}"
+# Keep both launch paths without storing the selected core twice.
+link_core "$BIN_NAME"
 
 # Install standalone systemd service & desktop integration if missing
 mkdir -p "${DATA_DIR}/log"
@@ -488,7 +604,6 @@ fi
 
 # Ensure default execution points to chosen core
 if [[ "${TARGET_CORE}" == "rs" ]]; then
-  cp -af "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/portmaster-core"
   # Also setup systemd drop-in override if service exists
   DROPIN_DIR="/etc/systemd/system/portmaster.service.d"
   if [[ -f "/usr/lib/systemd/system/portmaster.service" || -f "/lib/systemd/system/portmaster.service" || -f "/etc/systemd/system/portmaster.service" ]]; then
@@ -507,14 +622,12 @@ EOF
     systemctl daemon-reload || true
   fi
 else
-  cp -af "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/portmaster-core"
   rm -f /etc/systemd/system/portmaster.service.d/50-rust-core.conf || true
   systemctl daemon-reload || true
 fi
 
 echo "[*] Updating tray UI binary..."
-cp -af "${TMP_DIR}/${APP_NAME}" "${INSTALL_DIR}/portmaster"
-chmod 755 "${INSTALL_DIR}/portmaster"
+install_binary "${TMP_DIR}/${APP_NAME}" "${INSTALL_DIR}/portmaster"
 for extra_exe in "${TRAY_EXE_LIST[@]}"; do
   if [[ -n "${extra_exe}" && "${extra_exe}" != "${INSTALL_DIR}/portmaster" && "${extra_exe}" != "/usr/bin/portmaster" ]]; then
     if [[ -f "${extra_exe}" ]]; then
@@ -536,37 +649,39 @@ ln -sf "${INSTALL_DIR}/portmaster" "/usr/bin/portmaster" || true
 # Clear WebKit/Tauri HTTP cache so UI reloads fresh assets immediately
 rm -rf /home/*/.cache/io.safing.portmaster /home/*/.cache/portmaster /root/.cache/io.safing.portmaster 2>/dev/null || true
 
-# Update Web UI archive (read directly by pm-core UiArchives from INSTALL_DIR only)
-echo "[*] Updating Web UI archive (portmaster.zip) in ${INSTALL_DIR}..."
-cp -af "${TMP_DIR}/portmaster.zip" "${INSTALL_DIR}/portmaster.zip"
-chmod 644 "${INSTALL_DIR}/portmaster.zip"
+if (( install_angular )) && [[ -s "$TMP_DIR/portmaster.zip" ]]; then
+  # Update Web UI archive (read directly by pm-core UiArchives from INSTALL_DIR only)
+  echo "[*] Updating Web UI archive (portmaster.zip) in ${INSTALL_DIR}..."
+  cp -af "${TMP_DIR}/portmaster.zip" "${INSTALL_DIR}/portmaster.zip"
+  chmod 644 "${INSTALL_DIR}/portmaster.zip"
 
-if [[ -f "${TMP_DIR}/assets.zip" ]]; then
-  echo "[*] Installing UI assets archive (assets.zip)..."
-  cp -af "${TMP_DIR}/assets.zip" "${INSTALL_DIR}/assets.zip"
-  chmod 644 "${INSTALL_DIR}/assets.zip"
-fi
-
-if [[ "${TARGET_CORE}" == "go" ]] && command -v unzip >/dev/null 2>&1; then
-  UI_DEST="${DATA_DIR}/ui/modules/portmaster"
-  rm -rf "${UI_DEST}"
-  mkdir -p "${UI_DEST}"
-  unzip -q -o "${TMP_DIR}/portmaster.zip" -d "${UI_DEST}" || {
-    echo "[!] Warning: failed to unpack portmaster.zip to ${UI_DEST}" >&2
-  }
-
-  UPDATES_UI="${INSTALL_DIR}/updates/linux_amd64/ui/modules/portmaster"
-  if [[ -d "${UPDATES_UI}" ]]; then
-    cp -af "${TMP_DIR}/portmaster.zip" "${UPDATES_UI}/portmaster.zip"
-    unzip -q -o "${TMP_DIR}/portmaster.zip" -d "${UPDATES_UI}" || true
+  if [[ -f "${TMP_DIR}/assets.zip" ]]; then
+    echo "[*] Installing UI assets archive (assets.zip)..."
+    cp -af "${TMP_DIR}/assets.zip" "${INSTALL_DIR}/assets.zip"
+    chmod 644 "${INSTALL_DIR}/assets.zip"
   fi
+
+  if [[ "${TARGET_CORE}" == "go" ]] && command -v unzip >/dev/null 2>&1; then
+    UI_DEST="${DATA_DIR}/ui/modules/portmaster"
+    rm -rf "${UI_DEST}"
+    mkdir -p "${UI_DEST}"
+    unzip -q -o "${TMP_DIR}/portmaster.zip" -d "${UI_DEST}" || {
+      echo "[!] Warning: failed to unpack portmaster.zip to ${UI_DEST}" >&2
+    }
+
+    UPDATES_UI="${INSTALL_DIR}/updates/linux_amd64/ui/modules/portmaster"
+    if [[ -d "${UPDATES_UI}" ]]; then
+      cp -af "${TMP_DIR}/portmaster.zip" "${UPDATES_UI}/portmaster.zip"
+      unzip -q -o "${TMP_DIR}/portmaster.zip" -d "${UPDATES_UI}" || true
+    fi
+  fi
+
 fi
 
 # Install Qt 6 Native UI if present
 if [[ -f "${TMP_DIR}/portmaster-qt-linux-amd64" ]]; then
   echo "[*] Installing Qt 6 Native UI (portmaster-qt)..."
-  cp -af "${TMP_DIR}/portmaster-qt-linux-amd64" "${INSTALL_DIR}/portmaster-qt"
-  chmod 755 "${INSTALL_DIR}/portmaster-qt"
+  install_binary "${TMP_DIR}/portmaster-qt-linux-amd64" "${INSTALL_DIR}/portmaster-qt"
   ln -sf "${INSTALL_DIR}/portmaster-qt" "/usr/bin/portmaster-qt" || true
   if command -v ldd >/dev/null 2>&1 && ldd "${INSTALL_DIR}/portmaster-qt" 2>/dev/null | grep -q "not found"; then
     echo "[!] Notice: portmaster-qt needs Qt 6 runtime libraries (qt6-declarative, qt6-websockets / qml6-module-qtquick-controls)."
@@ -574,7 +689,7 @@ if [[ -f "${TMP_DIR}/portmaster-qt-linux-amd64" ]]; then
 fi
 
 # Unpack Rust WASM UI bundle into trusted INSTALL_DIR if present
-if [[ -f "${TMP_DIR}/rust-ui.zip" ]] && command -v unzip >/dev/null 2>&1; then
+if (( install_rust )) && [[ -f "${TMP_DIR}/rust-ui.zip" ]] && command -v unzip >/dev/null 2>&1; then
   echo "[*] Updating Rust WASM UI in ${INSTALL_DIR}/rust-ui..."
   RUST_UI_DEST="${INSTALL_DIR}/rust-ui"
   rm -rf "${RUST_UI_DEST}"
@@ -586,7 +701,7 @@ if [[ -f "${TMP_DIR}/rust-ui.zip" ]] && command -v unzip >/dev/null 2>&1; then
 fi
 
 # Unpack Rust Pilot UI bundle into trusted INSTALL_DIR if present
-if [[ -f "${TMP_DIR}/pilot-web.zip" ]] && command -v unzip >/dev/null 2>&1; then
+if (( install_rust )) && [[ -f "${TMP_DIR}/pilot-web.zip" ]] && command -v unzip >/dev/null 2>&1; then
   echo "[*] Updating Rust Pilot UI in ${INSTALL_DIR}/pilot-web..."
   PILOT_DEST="${INSTALL_DIR}/pilot-web"
   rm -rf "${PILOT_DEST}"
@@ -646,6 +761,10 @@ if [[ ${SERVICE_WAS_ACTIVE} -eq 1 ]] || systemctl is-enabled --quiet portmaster 
     echo "[!] Error: failed to start portmaster service. Check: journalctl -u portmaster -n 50" >&2
     exit 1
   fi
+fi
+
+if [[ -f "$CURRENT_BACKUP/.pm-snapshot" ]]; then
+  rotate_snapshots
 fi
 
 # Relaunch tray UI under original desktop user session if it was running

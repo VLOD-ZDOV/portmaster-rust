@@ -30,9 +30,6 @@ const AUTH_TRIES: usize = 5;
 const AUTH_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Parent levels that are checked in addition to the requesting process.
-#[cfg(windows)]
-const CHECK_LEVELS: usize = 3;
-#[cfg(not(windows))]
 const CHECK_LEVELS: usize = 2;
 
 #[cfg(windows)]

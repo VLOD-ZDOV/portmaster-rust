@@ -79,6 +79,47 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/pat
 
 ---
 
+## Changes in v2.2.63
+
+- Linux can import Flowseal v2 strategies. The adaptive search in Qt and Rust WASM supports optional QUIC and Discord Voice checks.
+- Switching strategies restores the previous route on failure. Stop pauses global and application-specific slots while keeping the saved rules.
+- Removing a web interface is remembered across patcher updates. The release patchers share the core executable between its two launch paths.
+
+## Installation size and rollback
+
+Run the local patcher with these options to skip the two optional Rust web dashboards and retain one rollback snapshot.
+
+- Linux — `sudo bash scripts/patch-portmaster.sh --compact --keep-backups 1`
+- Windows (Administrator) — `.\scripts\patch-portmaster.ps1 -Compact -KeepBackups 1`
+
+On a fresh installation compact mode downloads the standard Angular UI and requests the Qt client. It skips Rust WASM and Pilot without removing installed copies.
+
+In Qt Settings, select another installed interface before removing Angular or Rust WASM. Removing Rust WASM also removes its legacy Pilot fallback. The API refuses to remove the last available interface. Qt itself is managed by the installer. Use Download to reinstall a removed web interface explicitly.
+
+Both release patchers read `ui-disabled/angular` and `ui-disabled/rust-wasm` under the Portmaster data directory. They also skip missing web bundles on upgrades from earlier versions. The built-in GitHub release checker only notifies you about new versions. A manual backup restore can bring back files from that snapshot.
+
+The default is two completed snapshots. Rotation only covers timestamped backups marked by the new patcher. Older unmarked backups are retained. The active core shares storage with its named executable via a Linux symlink or a Windows hard link where supported.
+
+## DPI strategy selection
+
+In the Qt Zapret panel, choose ByeDPI, Zapret v2 or Flowseal and download the corresponding resources. On Linux, Portmaster imports Flowseal v2 profiles and uses native nfqws2 with NFQUEUE. It reads the batch files as data. The active Portmaster firewall and kernel connection accounting are required for Linux packet routing.
+
+Choose YouTube, Discord or both. Adaptive mode runs three HTTPS checks and a page transfer of up to 32 KiB per selected service and strategy. It ranks full passes by latency and variability. It can generate two rounds of up to six unique variants from the highest ranked profiles. The generator varies supported split positions and preserves filters, ports, resources and UDP sections. Disable auto-apply to inspect the results before switching.
+
+The tests contact the selected services. Selection applies globally within the chosen engine. Existing per-app settings remain separate. Only strategies passing every requested check qualify for automatic selection. The winner is checked again after switching.
+
+- **QUIC** requires YouTube. The test negotiates HTTP/3 (ALPN `h3`) over UDP 443 with certificate and hostname validation. It verifies the handshake, not video throughput.
+- **Voice** requires Discord. Start the search with the Portmaster firewall active, then join or rejoin a Discord voice channel within 45 seconds. Stay connected while it runs. The firewall looks for the outbound [Discord IP Discovery](https://docs.discord.com/developers/topics/voice-connections#ip-discovery) request during that window. The test uses its server address, port and SSRC in memory to check matching UDP replies. It does not record or send audio, use account tokens or measure call quality. If detection fails, no strategy is applied. Automatic watchdog switching is disabled for voice results once the session data is discarded.
+- Both UDP tests are opt-in. On Linux the native tests require traffic through the candidate queue. ByeDPI tests use SOCKS5 UDP ASSOCIATE. On Windows native WinDivert strategies can affect other applications during the test.
+
+To supply a seed, send an authenticated POST to `/api/v1/zapret/autotune/start` with this body.
+
+```json
+{"flavor":"flowseal","mode":"adaptive","youtube":true,"discord":true,"quic":true,"voice":false,"autoApply":false,"seed":1234}
+```
+
+The status endpoint at `/api/v1/zapret/autotune/status` reports the seed, generation and results. Replaying a seed also requires the same initial profiles and parent rankings. Changing network conditions can change the next generation.
+
 ## Architecture Overview
 
 ```
@@ -126,7 +167,7 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/pat
 
 ### Prerequisites
 
-- **Rust**: 1.80+ (`rustup default stable`)
+- **Rust**: 1.94+ (`rustup default stable`)
 - **Go**: 1.22+ (if building the legacy Go core)
 - **Node.js**: 18+ & `npm` (for the Angular desktop UI)
 

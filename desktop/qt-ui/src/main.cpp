@@ -144,6 +144,7 @@ int main(int argc, char* argv[]) {
             {QStringLiteral("appDetail"), QStringLiteral("core:profiles/local/browser-demo"), QString(), true, QStringLiteral("qt-app-detail.png")},
             {QStringLiteral("xray"),      QString(), QString(), false, QStringLiteral("qt-xray.png")},
             {QStringLiteral("xray"),      QString(), QStringLiteral("nl-01"), false, QStringLiteral("qt-node-editor.png")},
+            {QStringLiteral("zapret"),    QString(), QString(), false, QStringLiteral("qt-zapret.png")},
             {QStringLiteral("settings"),  QString(), QString(), false, QStringLiteral("qt-settings.png")},
         };
         auto runStep = std::make_shared<std::function<void(int)>>();

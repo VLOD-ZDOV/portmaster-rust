@@ -3047,7 +3047,20 @@ void PortmasterBackend::setAppZapretMode(const QString& scopedKey, const QString
 void PortmasterBackend::setAppZapretProfile(const QString& scopedKey, const QString& profileId) {
     const QString trimmed = profileId.trimmed();
     if (trimmed.isEmpty()) resetAppSetting(scopedKey, QStringLiteral("zapret/profileId"));
-    else setAppSetting(scopedKey, QStringLiteral("zapret/profileId"), trimmed);
+    else {
+        const auto flavor = m_zapretStatusMap.value(QStringLiteral("flavor")).toString();
+        for (const auto& item : std::as_const(m_zapretProfilesList)) {
+            const auto profile = item.toMap();
+            if (profile.value(QStringLiteral("id")).toString() == trimmed &&
+                profile.value(QStringLiteral("flavor")).toString() == flavor) {
+                setAppSetting(scopedKey, QStringLiteral("zapret/profileId"), trimmed);
+                return;
+            }
+        }
+        emit toastMessage(QStringLiteral("Zapret"), m_ru
+            ? QStringLiteral("Стратегия недоступна для выбранного движка.")
+            : QStringLiteral("Strategy unavailable for the selected engine."), true);
+    }
 }
 
 void PortmasterBackend::setAppZapretCustomArgs(const QString& scopedKey, const QString& customArgs) {
@@ -4431,7 +4444,7 @@ void PortmasterBackend::answerPromptWithRoute(const QString& promptId, const QSt
         });
 }
 
-void PortmasterBackend::startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply, const QString& mode) {
+void PortmasterBackend::startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply, const QString& mode, bool quic, bool voice) {
     const QString fl = normalizeZapretFlavor(flavor);
     const QString effMode = mode.trimmed().isEmpty()
         ? (fl == QLatin1String("byedpi") ? QStringLiteral("byebyedpi") : QStringLiteral("presets"))
@@ -4461,6 +4474,8 @@ void PortmasterBackend::startZapretAutotune(const QString& flavor, bool youtube,
         {QStringLiteral("youtube"), youtube},
         {QStringLiteral("discord"), discord},
         {QStringLiteral("autoApply"), autoApply},
+        {QStringLiteral("quic"), quic},
+        {QStringLiteral("voice"), voice},
     }).toJson(QJsonDocument::Compact);
     m_api->httpPost(QStringLiteral("/api/v1/zapret/autotune/start"), payload, QStringLiteral("application/json"),
         [this](int code, const QByteArray& resp, const QString& netErr) {
@@ -4480,7 +4495,7 @@ void PortmasterBackend::startZapretAutotune(const QString& flavor, bool youtube,
 }
 
 void PortmasterBackend::stopZapretAutotune() {
-    if (m_zapretTuneTimer) m_zapretTuneTimer->stop();
+    // Keep polling until the worker has restored routing and released its slot.
     if (m_demoMode) {
         m_zapretAutotuneMap.insert(QStringLiteral("running"), false);
         emit zapretAutotuneChanged();
@@ -4509,7 +4524,10 @@ void PortmasterBackend::pollZapretAutotune() {
                 if (m_zapretTuneTimer) m_zapretTuneTimer->stop();
                 if (wasRunning) {
                     const QString best = st.value(QStringLiteral("bestProfileId")).toString();
-                    if (!best.isEmpty()) {
+                    const QString error = st.value(QStringLiteral("error")).toString();
+                    if (!error.isEmpty()) {
+                        emit toastMessage(QStringLiteral("Zapret Auto-Tune"), error, true);
+                    } else if (!best.isEmpty()) {
                         emit toastMessage(QStringLiteral("Zapret Auto-Tune"),
                             m_ru ? QStringLiteral("Лучшая стратегия: %1").arg(resolveZapretProfileName(m_zapretProfilesList, best))
                                  : QStringLiteral("Best strategy: %1").arg(resolveZapretProfileName(m_zapretProfilesList, best)),
@@ -5181,9 +5199,9 @@ void PortmasterBackend::loadDemoData() {
         },
         QVariantMap{
             {QStringLiteral("id"), QStringLiteral("flowseal-general-alt")},
-            {QStringLiteral("name"), QStringLiteral("Flowseal ALT (Windows)")},
+            {QStringLiteral("name"), QStringLiteral("Flowseal ALT")},
             {QStringLiteral("flavor"), QStringLiteral("flowseal")},
-            {QStringLiteral("description"), QStringLiteral("Flowseal general (ALT).bat Windows preset")},
+            {QStringLiteral("description"), QStringLiteral("Flowseal general (ALT).bat preset")},
             {QStringLiteral("tcpPorts"), QStringLiteral("80,443")},
             {QStringLiteral("udpPorts"), QStringLiteral("443,19294-19344,50000-50100")},
             {QStringLiteral("args"), QStringList{QStringLiteral("--dpi-desync=fake,fakedsplit")}},
@@ -5232,7 +5250,7 @@ void PortmasterBackend::loadDemoData() {
             {QStringLiteral("installed"), false},
             {QStringLiteral("repo"), QStringLiteral("Flowseal/zapret-discord-youtube")},
             {QStringLiteral("installedTag"), QStringLiteral("")},
-            {QStringLiteral("latestTag"), QStringLiteral("v1.9.7")},
+            {QStringLiteral("latestTag"), QStringLiteral("2.0.0")},
             {QStringLiteral("updateAvailable"), false},
             {QStringLiteral("status"), QStringLiteral("not-installed")},
         }},
@@ -5246,8 +5264,8 @@ void PortmasterBackend::loadDemoData() {
         {QStringLiteral("currentProfile"), QStringLiteral("")},
         {QStringLiteral("bestProfileId"), QStringLiteral("zapret2-youtube-discord-multisplit")},
         {QStringLiteral("results"), QVariantList{
-            QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-youtube-discord-multisplit")}, {QStringLiteral("name"), QStringLiteral("YouTube + Discord (Multisplit + Fake)")}, {QStringLiteral("flavor"), QStringLiteral("zapret2")}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 138}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 94}, {QStringLiteral("score"), 1768}},
-            QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-fakedsplit-tls")}, {QStringLiteral("name"), QStringLiteral("TLS Fakedsplit Balanced")}, {QStringLiteral("flavor"), QStringLiteral("zapret2")}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 192}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 118}, {QStringLiteral("score"), 1690}},
+            QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-youtube-discord-multisplit")}, {QStringLiteral("name"), QStringLiteral("YouTube + Discord (Multisplit + Fake)")}, {QStringLiteral("flavor"), QStringLiteral("zapret2")}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 138}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 94}, {QStringLiteral("score"), 1768}, {QStringLiteral("passedChecks"), 8}, {QStringLiteral("totalChecks"), 8}, {QStringLiteral("successPercent"), 100}, {QStringLiteral("medianMs"), 116}, {QStringLiteral("p95Ms"), 175}},
+            QVariantMap{{QStringLiteral("profileId"), QStringLiteral("zapret2-fakedsplit-tls")}, {QStringLiteral("name"), QStringLiteral("TLS Fakedsplit Balanced")}, {QStringLiteral("flavor"), QStringLiteral("zapret2")}, {QStringLiteral("youtubeOk"), true}, {QStringLiteral("youtubeMs"), 192}, {QStringLiteral("discordOk"), true}, {QStringLiteral("discordMs"), 118}, {QStringLiteral("score"), 1690}, {QStringLiteral("passedChecks"), 8}, {QStringLiteral("totalChecks"), 8}, {QStringLiteral("successPercent"), 100}, {QStringLiteral("medianMs"), 155}, {QStringLiteral("p95Ms"), 218}},
         }},
     };
 

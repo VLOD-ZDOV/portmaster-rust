@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stop while ExecStopPost can still run portmaster-core --recover-iptables.
+# Debian passes "remove", RPM passes the remaining package count.
+case "$1" in
+  remove|0)
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet portmaster.service; then
+      systemctl stop portmaster.service || exit 1
+    fi
+    ;;
+esac
+exit 0

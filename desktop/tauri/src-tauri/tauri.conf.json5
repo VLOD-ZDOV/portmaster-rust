@@ -83,6 +83,7 @@
           "/etc/xdg/autostart/portmaster.desktop": "../../../packaging/linux/portmaster-autostart.desktop"
         },
         "postInstallScript": "../../../packaging/linux/postinst",
+        "preRemoveScript": "../../../packaging/linux/prerm",
         "postRemoveScript": "../../../packaging/linux/postrm"
       },
       "rpm": {
@@ -117,6 +118,7 @@
           "/etc/xdg/autostart/portmaster.desktop": "../../../packaging/linux/portmaster-autostart.desktop"
         },
         "postInstallScript": "../../../packaging/linux/postinst",
+        "preRemoveScript": "../../../packaging/linux/prerm",
         "postRemoveScript": "../../../packaging/linux/postrm"
       }
     },

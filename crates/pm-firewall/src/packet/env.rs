@@ -106,6 +106,9 @@ pub trait PacketEnv: FirewallEnv + Send + Sync {
         crate::inspection::run_inspectors(conn, pkt)
     }
 
+    /// Inspect only the initial UDP discovery message during an explicit voice test.
+    fn observe_voice_discovery(&self, _conn: &Connection, _pkt: &dyn QueuedPacket) {}
+
     /// Optional Zapret DPI bypass slot (0..=15) for permanent outbound accepts.
     fn zapret_slot(&self, _conn: &Connection) -> Option<u8> {
         None

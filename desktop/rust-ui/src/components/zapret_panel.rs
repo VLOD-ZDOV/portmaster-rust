@@ -15,7 +15,9 @@ pub fn ZapretPanel() -> impl IntoView {
     let state = expect_context::<AppState>();
     let lang = state.lang;
     let is_ru = move || lang.get() == Lang::Ru;
-    let (tune_mode, set_tune_mode) = signal("byebyedpi".to_string());
+    let (quic, set_quic) = signal(false);
+    let (voice, set_voice) = signal(false);
+    let (tune_mode, set_tune_mode) = signal("adaptive".to_string());
 
     let s_init = state.clone();
     Effect::new(move |_| {
@@ -46,7 +48,7 @@ pub fn ZapretPanel() -> impl IntoView {
                             }
                         }}
                     </div>
-                    <p class="text-xs text-[#9e9ea7]">
+                    <p class="text-xs text-[#9e9ea7]" hidden=move || !state.zapret_status.get().windows>
                         {move || if state.zapret_status.get().firewall_paused_by_zapret {
                             if is_ru() {
                                 "Включён режим Zapret (WinDivert): драйвер фаервола Windows временно на паузе."
@@ -61,7 +63,8 @@ pub fn ZapretPanel() -> impl IntoView {
                     </p>
                 </div>
 
-                <div class="flex flex-wrap items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2"
+                    style:display=move || if !state.zapret_status.get().windows { "none" } else { "flex" }>
                     <button
                         class=move || if !state.zapret_status.get().firewall_paused_by_zapret { "pm-btn pm-btn-primary" } else { "pm-btn" }
                         on:click={ let s = state.clone(); move |_| s.zapret_set_windows_mode("portmaster") }
@@ -124,6 +127,13 @@ pub fn ZapretPanel() -> impl IntoView {
                             {move || {
                                 let st = state.zapret_status.get();
                                 if st.zapret2_installed { format!("Zapret2 {}", st.zapret2_version) } else { "Install Zapret2".to_string() }
+                            }}
+                        </button>
+                        <button class="pm-btn" disabled=move || !state.zapret_status.get().supports_flowseal
+                            on:click={ let s = state.clone(); move |_| s.zapret_download("flowseal".to_string()) }>
+                            {move || {
+                                let st = state.zapret_status.get();
+                                if st.flowseal_installed { format!("Flowseal {}", st.flowseal_version) } else { "Install Flowseal".to_string() }
                             }}
                         </button>
                     </div>
@@ -191,22 +201,25 @@ pub fn ZapretPanel() -> impl IntoView {
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                         <h2 class="text-sm font-semibold text-white">
-                            {move || if is_ru() { "Автоподбор стратегий (ByeByeDPI)" } else { "Strategy Auto-Tuner (ByeByeDPI)" }}
+                            {move || if is_ru() { "Автоподбор стратегий" } else { "Strategy Auto-Tuner" }}
                         </h2>
                         <p class="text-[11px] text-[#888888]">
                             {move || if is_ru() {
-                                "Параллельно проверяет YouTube, GoogleVideo CDN и Discord и выбирает самую быструю рабочую стратегию"
+                                "Три проверки HTTPS для YouTube и Discord. Адаптивный режим проверяет загрузку и создаёт до 12 новых вариантов."
                             } else {
-                                "Probes YouTube, GoogleVideo CDN, and Discord in parallel and ranks by pass rate & latency"
+                                "Three HTTPS checks for YouTube and Discord. Adaptive mode tests downloads and generates up to 12 variants."
                             }}
                         </p>
                     </div>
                     <div class="flex items-center gap-2">
+                        <label><input type="checkbox" on:change=move |ev| set_quic.set(event_target_checked(&ev))/>" QUIC"</label>
+                        <label><input type="checkbox" on:change=move |ev| set_voice.set(event_target_checked(&ev))/>" Discord Voice"</label>
                         <select
                             class="pm-btn"
                             on:change=move |ev| set_tune_mode.set(event_target_value(&ev))
                         >
-                            <option value="byebyedpi" selected=true>"ByeByeDPI (32 strategies)"</option>
+                            <option value="adaptive" selected=true>{move || if is_ru() { "С генерацией" } else { "Adaptive" }}</option>
+                            <option value="byebyedpi">"ByeByeDPI (32 strategies)"</option>
                             <option value="presets">"Fast (Presets)"</option>
                         </select>
                         {
@@ -224,7 +237,7 @@ pub fn ZapretPanel() -> impl IntoView {
                                     <button class="pm-btn pm-btn-primary" on:click=move |_| {
                                         let flavor = s.zapret_status.get_untracked().flavor;
                                         let f = if flavor.is_empty() { "byedpi".to_string() } else { flavor };
-                                        s.zapret_start_autotune(tune_mode.get_untracked(), f);
+                                        s.zapret_start_autotune(tune_mode.get_untracked(), f, quic.get_untracked(), voice.get_untracked());
                                     }>
                                         {if is_ru() { "Запустить подбор" } else { "Start Auto-Tune" }}
                                     </button>
@@ -234,6 +247,7 @@ pub fn ZapretPanel() -> impl IntoView {
                     </div>
                 </div>
 
+                <p hidden=move || !voice.get()>{move || if is_ru() { "После старта войдите в голосовой канал Discord за 45 с. Проверяется UDP без передачи звука." } else { "Join Discord voice within 45 seconds of starting. Tests UDP without sending audio." }}</p>
                 {
                     let s_tune_tbl = state.clone();
                     move || {
@@ -248,6 +262,7 @@ pub fn ZapretPanel() -> impl IntoView {
                                 <div class="pm-progress">
                                     <div class="pm-progress-bar" style=format!("width:{pct}%;")></div>
                                 </div>
+                                <div class="text-[#fbbf24]">{t.error.clone().unwrap_or_default()}</div>
                                 {if !t.results.is_empty() {
                                     let s_rows = s_tune_tbl.clone();
                                     view! {
@@ -267,7 +282,7 @@ pub fn ZapretPanel() -> impl IntoView {
                                                         let s_apply = s_rows.clone();
                                                         let pid = r.profile_id.clone();
                                                         let flv = r.flavor.clone();
-                                                        let med = r.median_ms.map(|m| format!("{m} ms")).unwrap_or_else(|| "—".to_string());
+                                                        let med = r.median_ms.zip(r.p95_ms).map(|(m,p)| format!("p50 {m} / p95 {p} ms")).unwrap_or_else(|| "—".to_string());
                                                         let badge_cls = if r.success_percent >= 80 { "pm-badge pm-badge-ok" } else if r.success_percent >= 40 { "pm-badge pm-badge-warn" } else { "pm-badge pm-badge-err" };
                                                         view! {
                                                             <tr>
@@ -277,9 +292,11 @@ pub fn ZapretPanel() -> impl IntoView {
                                                                 <td class="font-mono text-[11px]">
                                                                     <span class=if r.youtube_ok { "text-[#3df57f]" } else { "text-[#ff6b6b]" }>"YT "</span>
                                                                     <span class=if r.discord_ok { "text-[#3df57f]" } else { "text-[#ff6b6b]" }>"DC"</span>
+                                                                    {r.quic_ms.map(|v| format!(" QUIC {v}ms")).or_else(|| r.quic_error.map(|e| format!(" QUIC {e}")))}
+                                                                    {r.voice_ms.map(|v| format!(" Voice {v}ms")).or_else(|| r.voice_error.map(|e| format!(" Voice {e}")))}
                                                                 </td>
                                                                 <td style="text-align:right;">
-                                                                    <button class="pm-btn" on:click=move |_| s_apply.zapret_select_profile(pid.clone(), flv.clone())>
+                                                                    <button class="pm-btn" disabled={t.running || r.success_percent != 100} on:click=move |_| s_apply.zapret_select_profile(pid.clone(), flv.clone())>
                                                                         "Apply"
                                                                     </button>
                                                                 </td>

@@ -102,6 +102,8 @@ pub struct AppNotification {
 #[serde(rename_all = "camelCase")]
 pub struct ZapretStatus {
     #[serde(default)]
+    pub windows: bool,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub running: bool,
@@ -180,6 +182,11 @@ pub struct AutoTuneCandidate {
     #[serde(default)]
     pub discord_ok: bool,
     #[serde(default)]
+    pub quic_ms: Option<u64>,
+    pub voice_ms: Option<u64>,
+    pub quic_error: Option<String>,
+    pub voice_error: Option<String>,
+    #[serde(default)]
     pub passed_checks: usize,
     #[serde(default)]
     pub total_checks: usize,
@@ -187,6 +194,8 @@ pub struct AutoTuneCandidate {
     pub success_percent: u8,
     #[serde(default)]
     pub median_ms: Option<u64>,
+    #[serde(default)]
+    pub p95_ms: Option<u64>,
     #[serde(default)]
     pub score: i32,
 }
@@ -208,6 +217,8 @@ pub struct AutoTuneStatus {
     pub best_profile_id: Option<String>,
     #[serde(default)]
     pub results: Vec<AutoTuneCandidate>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2334,7 +2345,7 @@ impl AppState {
         });
     }
 
-    pub fn zapret_start_autotune(&self, mode: String, flavor: String) {
+    pub fn zapret_start_autotune(&self, mode: String, flavor: String, quic: bool, voice: bool) {
         let url = format!("{}/api/v1/zapret/autotune/start", api_base_url());
         let state = self.clone();
         let body = serde_json::json!({
@@ -2343,6 +2354,7 @@ impl AppState {
             "youtube": true,
             "discord": true,
             "autoApply": true,
+            "quic": quic, "voice": voice,
         })
         .to_string();
         spawn_local(async move {

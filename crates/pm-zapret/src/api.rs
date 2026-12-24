@@ -12,9 +12,13 @@ use crate::Zapret;
 pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
     let st = Arc::clone(zapret);
     api.register_endpoint(
-        Endpoint::new("zapret/status", "Zapret Status", "Returns current Zapret DPI bypass status.")
-            .with_read(PERMIT_USER)
-            .with_struct(move |_| serde_json::to_value(st.status()).map_err(pm_api::ApiError::Json)),
+        Endpoint::new(
+            "zapret/status",
+            "Zapret Status",
+            "Returns current Zapret DPI bypass status.",
+        )
+        .with_read(PERMIT_USER)
+        .with_struct(move |_| serde_json::to_value(st.status()).map_err(pm_api::ApiError::Json)),
     )?;
 
     let start = Arc::clone(zapret);
@@ -41,13 +45,17 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
 
     let restart = Arc::clone(zapret);
     api.register_endpoint(
-        Endpoint::new("zapret/restart", "Restart Zapret", "Restarts Zapret DPI bypass.")
-            .with_write(PERMIT_ADMIN)
-            .with_write_method("POST")
-            .with_struct(move |_| {
-                restart.restart().map_err(crate::Error::api)?;
-                serde_json::to_value(restart.status()).map_err(pm_api::ApiError::Json)
-            }),
+        Endpoint::new(
+            "zapret/restart",
+            "Restart Zapret",
+            "Restarts Zapret DPI bypass.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |_| {
+            restart.restart().map_err(crate::Error::api)?;
+            serde_json::to_value(restart.status()).map_err(pm_api::ApiError::Json)
+        }),
     )?;
 
     let dl = Arc::clone(zapret);
@@ -55,7 +63,7 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
         Endpoint::new(
             "zapret/download",
             "Download Zapret",
-            "Downloads/updates Zapret v2 (bol-van/zapret2) or Flowseal (Windows).",
+            "Downloads/updates Zapret v2 (bol-van/zapret2) or Flowseal.",
         )
         .with_write(PERMIT_ADMIN)
         .with_write_method("POST")
@@ -92,7 +100,10 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
         )
         .with_read(PERMIT_USER)
         .with_struct(move |req| {
-            let force = req.query.get("force").is_some_and(|v| v == "1" || v == "true");
+            let force = req
+                .query
+                .get("force")
+                .is_some_and(|v| v == "1" || v == "true");
             Ok(upd.check_updates(force))
         }),
     )?;
@@ -119,7 +130,9 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                         .map_or(0, |d| d.as_millis());
                     profile.id = format!("custom-{ms}-{seq}");
                 }
-                let saved = profs.save_custom_profile(profile).map_err(crate::Error::api)?;
+                let saved = profs
+                    .save_custom_profile(profile)
+                    .map_err(crate::Error::api)?;
                 return serde_json::to_value(saved).map_err(pm_api::ApiError::Json);
             }
             serde_json::to_value(profs.list_profiles()).map_err(pm_api::ApiError::Json)
@@ -138,7 +151,9 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
             let id = req.param("id").unwrap_or_default().to_string();
             match req.effective_method.as_str() {
                 "DELETE" => {
-                    prof_item.delete_custom_profile(&id).map_err(crate::Error::api)?;
+                    prof_item
+                        .delete_custom_profile(&id)
+                        .map_err(crate::Error::api)?;
                     Ok(json!({ "deleted": id }))
                 }
                 "PUT" => {
@@ -246,14 +261,35 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 });
             let youtube = body.get("youtube").and_then(Value::as_bool).unwrap_or(true);
             let discord = body.get("discord").and_then(Value::as_bool).unwrap_or(true);
-            let auto_apply = body.get("autoApply").and_then(Value::as_bool).unwrap_or(true);
-            let status = crate::autotune::start_autotune_with_mode(
+            let auto_apply = body
+                .get("autoApply")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let seed = body
+                .get("seed")
+                .map(|s| {
+                    s.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            crate::Error::InvalidRequest(
+                                "seed must be an unsigned 32-bit integer".into(),
+                            )
+                            .api()
+                        })
+                })
+                .transpose()?;
+            let status = crate::autotune::start_seeded(
                 Arc::clone(&tune_start),
                 flavor,
                 &mode,
                 youtube,
                 discord,
                 auto_apply,
+                crate::autotune::Options {
+                    seed,
+                    quic: body.get("quic").and_then(Value::as_bool).unwrap_or(false),
+                    voice: body.get("voice").and_then(Value::as_bool).unwrap_or(false),
+                },
             )
             .map_err(crate::Error::api)?;
             serde_json::to_value(status).map_err(pm_api::ApiError::Json)
@@ -319,9 +355,14 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 req.body_json()?
             };
             if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
-                wd.set_watchdog_enabled(enabled).map_err(crate::Error::api)?;
+                wd.set_watchdog_enabled(enabled)
+                    .map_err(crate::Error::api)?;
             }
-            let switched_msg = if body.get("checkNow").and_then(Value::as_bool).unwrap_or(false) {
+            let switched_msg = if body
+                .get("checkNow")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 wd.run_watchdog_tick(true)
             } else {
                 None

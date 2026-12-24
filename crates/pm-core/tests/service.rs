@@ -507,6 +507,8 @@ async fn config_file_controls_api_keys_and_address() {
         r#"{
   "core": {
     "listenAddress": "127.0.0.1:0",
+    "updates": {"githubRepo": "sample/test"},
+    "automaticUpdates": false,
     "apiKeys": ["test-key?read=admin&write=admin"]
   }
 }"#,
@@ -518,6 +520,7 @@ async fn config_file_controls_api_keys_and_address() {
     options.dev_mode = false;
     let service = Arc::new(Service::start(&options).await.unwrap());
     let address = service.local_addr();
+    assert_eq!(service.binary_updater.config().github_repo.as_deref(), Some("sample/test"));
     // The configuration file wins over the flag.
     assert!(address.port() != 1, "{address}");
     let server = tokio::spawn(Arc::clone(&service).run());
@@ -1017,6 +1020,9 @@ async fn ui_flavors_dynamic_port_and_unix_socket() {
     let data_dir = temp_dir("ui-flavors-port");
     let options = test_options(&data_dir);
     // Provision minimal rust-ui dist bundle and Angular zip inside trusted bin_dir.
+    let pilot = options.bin_dir.join("pilot-web");
+    std::fs::create_dir_all(&pilot).unwrap();
+    std::fs::write(pilot.join("index.html"), "old UI").unwrap();
     let rust_dir = options.bin_dir.join("rust-ui");
     std::fs::create_dir_all(&rust_dir).unwrap();
     std::fs::write(rust_dir.join("index.html"), "<html>rust-wasm-ui</html>").unwrap();
@@ -1092,6 +1098,18 @@ async fn ui_flavors_dynamic_port_and_unix_socket() {
     let after_json: serde_json::Value =
         serde_json::from_str(flavors_after.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert!(after_json["activeFlavor"] != "angular", "{after_json}");
+
+    assert!(data_dir.join("ui-disabled/angular").exists());
+    let missing = http_post(address, "/api/v1/ui/flavor", r#"{"flavor":"angular"}"#).await;
+    assert!(missing.starts_with("HTTP/1.1 409"), "{missing}");
+    // Make the native fallback explicit regardless of the developer machine.
+    std::fs::write(options.bin_dir.join(if cfg!(windows) { "portmaster-qt.exe" } else { "portmaster-qt" }), "qt").unwrap();
+    for _ in 0..2 {
+        let removed = http_post(address, "/api/v1/ui/uninstall", r#"{"flavor":"rust-wasm"}"#).await;
+        assert!(removed.starts_with("HTTP/1.1 200"), "{removed}");
+    }
+    assert!(!rust_dir.exists() && !pilot.exists());
+    assert!(data_dir.join("ui-disabled/rust-wasm").exists());
 
     // 3. Disabling keepOpen closes TCP listener while Unix socket continues answering requests.
     #[cfg(unix)]
@@ -1438,6 +1456,20 @@ while True:
     assert!(service.zapret.needs_local_proxy());
     let slots = service.zapret.manager.active_slots();
     assert_eq!(slots.len(), 1);
+    // Save-only must survive the config watcher without replacing the live child.
+    service.zapret.select_profile("byedpi-discord-only", None, false).unwrap();
+    service.zapret.reconcile_from_config().unwrap();
+    assert_eq!(service.zapret.manager.active_slots()[0].pid, slots[0].pid);
+    assert_eq!(service.zapret.status().active_profile_id, "byedpi-youtube-discord-auto");
+    service.zapret.select_profile("byedpi-youtube-discord-auto", None, true).unwrap();
+
+    // The test install has no nfqws2. A failed switch must restore both
+    // configuration and the real running proxy, including routing.
+    assert!(service.zapret.select_profile("zapret2-discord-only", None, true).is_err());
+    assert_eq!(service.zapret.active_profile_id(), "byedpi-youtube-discord-auto");
+    assert!(service.zapret.needs_local_proxy());
+    let slots = service.zapret.manager.active_slots();
+    assert_eq!(slots.len(), 1);
     let byedpi_port = slots[0].port;
     let byedpi_pid = slots[0].pid.expect("ciadpi pid") as i32;
     assert!(byedpi_port > 0);
@@ -1559,7 +1591,20 @@ while True:
     assert_eq!(allowed.verdict, Verdict::Accept);
     assert!(allowed.skip_tunnel);
 
+    // Explicit Stop must also pause dedicated application slots. The config
+    // watcher may observe the change, but must not immediately start them.
+    service.zapret.sync_app_overrides(vec![pm_zapret::AppZapretOverride {
+        app_id: "local/browser".into(),
+        mode: "enabled".into(),
+        profile_id: "byedpi-discord-only".into(),
+        custom_args: String::new(),
+        process_names: vec!["browser".into()],
+    }]);
+    assert_eq!(service.zapret.manager.active_slots().len(), 2);
     service.zapret.stop();
+    service.zapret.reconcile_from_config().unwrap();
+    assert!(service.zapret.manager.active_slots().is_empty());
+    assert!(service.zapret.has_enabled_app_overrides());
     assert!(!service.zapret.needs_local_proxy());
     service.split_proxies.stop();
     let _ = std::fs::remove_dir_all(&data_dir);

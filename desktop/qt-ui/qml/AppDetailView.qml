@@ -637,7 +637,9 @@ Item {
                                 implicitHeight: Math.min(220, contentHeight)
                                 clip: true
                                 spacing: 2
-                                model: pm.zapretProfiles
+                                model: (pm.zapretProfiles || []).filter(function(p) {
+                                    return p.flavor === pm.zapretStatus.flavor
+                                })
                                 ScrollBar.vertical: PmScrollBar {}
                                 delegate: Rectangle {
                                     width: ListView.view.width; height: 28; radius: 4

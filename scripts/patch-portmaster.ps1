@@ -7,7 +7,7 @@
 .DESCRIPTION
     Usage in PowerShell (Run as Administrator):
         irm https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/patch-portmaster.ps1 | iex
-        .\scripts\patch-portmaster.ps1 [-Core rs|go] [-Tag latest|<tag>] [-Restore] [-Uninstall] [-Purge]
+        .\scripts\patch-portmaster.ps1 [-Core rs|go] [-Tag latest|<tag>] [-Compact] [-KeepBackups 2] [-Restore] [-Uninstall] [-Purge]
 #>
 
 function Invoke-PortmasterPatch {
@@ -17,6 +17,11 @@ function Invoke-PortmasterPatch {
         [string]$Core = "rs",
 
         [string]$Tag = "latest",
+
+        [ValidateRange(1, 9999)]
+        [int]$KeepBackups = 2,
+
+        [switch]$Compact,
 
         [switch]$Restore,
 
@@ -40,6 +45,21 @@ function Invoke-PortmasterPatch {
     }
 
     $ErrorActionPreference = "Stop"
+
+    # Replace a single directory entry without writing through a hard link.
+    function Install-CoreFile([string]$Source, [string]$Target) {
+        $staged = "$Target.$([guid]::NewGuid()).tmp"
+        try {
+            [IO.File]::Copy($Source, $staged)
+            if ([IO.File]::Exists($Target)) {
+                [IO.File]::Replace($staged, $Target, [System.Management.Automation.Language.NullString]::Value)
+            } else {
+                [IO.File]::Move($staged, $Target)
+            }
+        } finally {
+            if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) }
+        }
+    }
 
     # Configure TLS protocol safely on Windows PowerShell 5.1 and PS Core
     try {
@@ -276,7 +296,11 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
 
     if ($Restore) {
         Write-Host "[*] Restoring Portmaster from backup..." -ForegroundColor Cyan
-        $backups = Get-ChildItem -Path $BackupDir -Directory | Sort-Object CreationTime -Descending
+        $backups = @(Get-ChildItem -LiteralPath $BackupDir -Directory | Where-Object {
+            $_.Name -match '^\d{8}-\d{6}$' -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName "portmaster-core.exe") -PathType Leaf)
+        } | Sort-Object Name -Descending)
         if ($backups.Count -eq 0) {
             Write-Error "No backups found in $BackupDir"
             return
@@ -291,7 +315,7 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
         Get-Process -Name "portmaster-core-rs", "portmaster-core", "portmaster-qt" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
         if (Test-Path (Join-Path $latestBackup "portmaster-core.exe")) {
-            Copy-Item -Path (Join-Path $latestBackup "portmaster-core.exe") -Destination (Join-Path $InstallDir "portmaster-core.exe") -Force
+            Install-CoreFile (Join-Path $latestBackup "portmaster-core.exe") (Join-Path $InstallDir "portmaster-core.exe")
         }
         if (Test-Path (Join-Path $latestBackup "portmaster.exe")) {
             Get-Process -Name "*portmaster*" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notlike "*core*" } | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -438,17 +462,38 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
         $tempApp = Join-Path $tempDir "portmaster.exe"
         $hasApp = Invoke-VerifiedDownload -Uri $appUrl -OutFile $tempApp -Label "portmaster-app-windows-amd64.exe" -Required $true
 
-        $tempZip = Join-Path $tempDir "portmaster.zip"
-        $hasUi = Invoke-VerifiedDownload -Uri $uiUrl -OutFile $tempZip -Label "portmaster.zip" -Required $true
+        function Test-UiWanted([string]$Flavor) {
+            if (Test-Path -LiteralPath (Join-Path $DataDir "ui-disabled\$Flavor")) { return $false }
+            if ($Flavor -eq "rust-wasm" -and $Compact) { return $false }
+            if (-not (Test-Path (Join-Path $InstallDir "portmaster-core.exe"))) { return $true }
+            if ($Flavor -eq "angular") { return (Test-Path (Join-Path $InstallDir "portmaster.zip")) }
+            return (Test-Path (Join-Path $InstallDir "rust-ui\index.html"))
+        }
 
-        $tempAssetsZip = Join-Path $tempDir "assets.zip"
-        $hasAssets = Invoke-VerifiedDownload -Uri $assetsUrl -OutFile $tempAssetsZip -Label "assets.zip" -Required $false
+        $tempZip = Join-Path $tempDir "portmaster.zip"
+        $hasUi = $false
+        $hasAssets = $false
+        if (Test-UiWanted "angular") {
+            $hasUi = Invoke-VerifiedDownload -Uri $uiUrl -OutFile $tempZip -Label "portmaster.zip" -Required $true
+
+            $tempAssetsZip = Join-Path $tempDir "assets.zip"
+            $hasAssets = Invoke-VerifiedDownload -Uri $assetsUrl -OutFile $tempAssetsZip -Label "assets.zip" -Required $false
+
+        }
 
         $tempRustUiZip = Join-Path $tempDir "rust-ui.zip"
-        $hasRustUi = Invoke-VerifiedDownload -Uri $rustUiUrl -OutFile $tempRustUiZip -Label "rust-ui.zip" -Required $false
+        $hasRustUi = $false
+        if (Test-UiWanted "rust-wasm") {
+            $hasRustUi = Invoke-VerifiedDownload -Uri $rustUiUrl -OutFile $tempRustUiZip -Label "rust-ui.zip" -Required $false
+        }
 
         $tempPilotZip = Join-Path $tempDir "pilot-web.zip"
-        $hasPilot = Invoke-VerifiedDownload -Uri $pilotUrl -OutFile $tempPilotZip -Label "pilot-web.zip" -Required $false
+        $hasPilot = $false
+        if ((Test-UiWanted "rust-wasm") -and
+            ((-not (Test-Path (Join-Path $InstallDir "portmaster-core.exe"))) -or
+              (Test-Path (Join-Path $InstallDir "pilot-web\index.html")))) {
+            $hasPilot = Invoke-VerifiedDownload -Uri $pilotUrl -OutFile $tempPilotZip -Label "pilot-web.zip" -Required $false
+        }
 
         $tempQtZip = Join-Path $tempDir "portmaster-qt-windows-amd64.zip"
         $hasQtZip = Invoke-VerifiedDownload -Uri $qtZipUrl -OutFile $tempQtZip -Label "portmaster-qt-windows-amd64.zip" -Required $false
@@ -491,8 +536,8 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
 
         # Backup existing binaries
         $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-        $currentBackup = Join-Path $BackupDir $stamp
-        New-Item -ItemType Directory -Path $currentBackup -Force | Out-Null
+        $currentBackup = Join-Path $BackupDir "$stamp.partial"
+        New-Item -ItemType Directory -Path $currentBackup | Out-Null
 
         $existingBin = Join-Path $InstallDir "portmaster-core.exe"
         if (Test-Path $existingBin) {
@@ -529,9 +574,30 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
             Write-Host "[*] Backed up config.json to: $currentBackup" -ForegroundColor Gray
         }
 
+        if (Test-Path -LiteralPath (Join-Path $currentBackup "portmaster-core.exe") -PathType Leaf) {
+            New-Item -ItemType File -Path (Join-Path $currentBackup ".pm-snapshot") | Out-Null
+        }
+
+        Rename-Item -LiteralPath $currentBackup -NewName $stamp
+        $currentBackup = Join-Path $BackupDir $stamp
+
+        if (-not (Test-UiWanted "angular")) { $hasUi = $false }
+        if (-not (Test-UiWanted "rust-wasm")) { $hasRustUi = $false; $hasPilot = $false }
+
         # Install new core binaries
-        Copy-Item -Path $tempBin -Destination (Join-Path $InstallDir $binName) -Force
-        Copy-Item -Path $tempBin -Destination (Join-Path $InstallDir "portmaster-core.exe") -Force
+        # Replace both directory entries so switching engines cannot overwrite
+        # the previous engine through an existing hard link.
+        $corePath = Join-Path $InstallDir "portmaster-core.exe"
+        $namedCore = Join-Path $InstallDir $binName
+        Install-CoreFile $tempBin $corePath
+        if (Test-Path -LiteralPath $namedCore) {
+            Remove-Item -LiteralPath $namedCore -Force
+        }
+        try {
+            New-Item -ItemType HardLink -Path $namedCore -Target $corePath -ErrorAction Stop | Out-Null
+        } catch {
+            Copy-Item -LiteralPath $tempBin -Destination $namedCore
+        }
 
         # Install new tray binary in InstallDir, all captured running paths, and standard candidate paths
         $trayDestinations = @((Join-Path $InstallDir "portmaster.exe"))
@@ -583,58 +649,59 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
                 Copy-Item -Path $tempAssetsZip -Destination (Join-Path $InstallDir "assets.zip") -Force
             }
 
-            # 1a. Rust WASM UI directory for Rust core: <InstallDir>\rust-ui
-            if ($hasRustUi -and (Test-Path $tempRustUiZip)) {
-                $rustUiDest = Join-Path $InstallDir "rust-ui"
-                if (Test-Path $rustUiDest) {
-                    Remove-Item -Path $rustUiDest -Recurse -Force -ErrorAction SilentlyContinue
-                }
-                New-Item -ItemType Directory -Path $rustUiDest -Force | Out-Null
-                Expand-Archive -Path $tempRustUiZip -DestinationPath $rustUiDest -Force
-                Write-Host "[*] Extracted Rust WASM UI bundle to: $rustUiDest" -ForegroundColor Gray
-            }
+        }
 
-            # 1b. Pilot UI directory for Rust core: <InstallDir>\pilot-web
-            if ($hasPilot -and (Test-Path $tempPilotZip)) {
-                $pilotWebDest = Join-Path $InstallDir "pilot-web"
-                if (Test-Path $pilotWebDest) {
-                    Remove-Item -Path $pilotWebDest -Recurse -Force -ErrorAction SilentlyContinue
-                }
-                New-Item -ItemType Directory -Path $pilotWebDest -Force | Out-Null
-                Expand-Archive -Path $tempPilotZip -DestinationPath $pilotWebDest -Force
-                Write-Host "[*] Extracted pilot UI bundle to: $pilotWebDest" -ForegroundColor Gray
+        # 1a. Rust WASM UI directory for Rust core: <InstallDir>\rust-ui
+        if ($hasRustUi -and (Test-Path $tempRustUiZip)) {
+            $rustUiDest = Join-Path $InstallDir "rust-ui"
+            if (Test-Path $rustUiDest) {
+                Remove-Item -Path $rustUiDest -Recurse -Force -ErrorAction SilentlyContinue
             }
+            New-Item -ItemType Directory -Path $rustUiDest -Force | Out-Null
+            Expand-Archive -Path $tempRustUiZip -DestinationPath $rustUiDest -Force
+            Write-Host "[*] Extracted Rust WASM UI bundle to: $rustUiDest" -ForegroundColor Gray
+        }
 
-            # 1c. Native Qt 6 UI bundle: <InstallDir>\qt\portmaster-qt.exe
-            if ($hasQtZip -and (Test-Path $tempQtZip)) {
-                $qtDest = Join-Path $InstallDir "qt"
-                if (Test-Path $qtDest) {
-                    Remove-Item -Path $qtDest -Recurse -Force -ErrorAction SilentlyContinue
-                }
-                New-Item -ItemType Directory -Path $qtDest -Force | Out-Null
-                Expand-Archive -Path $tempQtZip -DestinationPath $qtDest -Force
-                Write-Host "[+] Extracted Qt 6 Native UI bundle to: $qtDest" -ForegroundColor Green
+        # 1b. Pilot UI directory for Rust core: <InstallDir>\pilot-web
+        if ($hasPilot -and (Test-Path $tempPilotZip)) {
+            $pilotWebDest = Join-Path $InstallDir "pilot-web"
+            if (Test-Path $pilotWebDest) {
+                Remove-Item -Path $pilotWebDest -Recurse -Force -ErrorAction SilentlyContinue
             }
+            New-Item -ItemType Directory -Path $pilotWebDest -Force | Out-Null
+            Expand-Archive -Path $tempPilotZip -DestinationPath $pilotWebDest -Force
+            Write-Host "[*] Extracted pilot UI bundle to: $pilotWebDest" -ForegroundColor Gray
+        }
 
-            # Clean legacy UI bundles from mutable $DataDir so upgrades migrate cleanly.
-            foreach ($legacyUi in @("portmaster.zip", "assets.zip", "rust-ui", "pilot-web")) {
-                $legacyPath = Join-Path $DataDir $legacyUi
-                if (Test-Path $legacyPath) {
-                    Remove-Item -Path $legacyPath -Recurse -Force -ErrorAction SilentlyContinue
-                }
+        # 1c. Native Qt 6 UI bundle: <InstallDir>\qt\portmaster-qt.exe
+        if ($hasQtZip -and (Test-Path $tempQtZip)) {
+            $qtDest = Join-Path $InstallDir "qt"
+            if (Test-Path $qtDest) {
+                Remove-Item -Path $qtDest -Recurse -Force -ErrorAction SilentlyContinue
             }
+            New-Item -ItemType Directory -Path $qtDest -Force | Out-Null
+            Expand-Archive -Path $tempQtZip -DestinationPath $qtDest -Force
+            Write-Host "[+] Extracted Qt 6 Native UI bundle to: $qtDest" -ForegroundColor Green
+        }
 
-            # 2. Legacy Go core updates module directory (only when -Core go)
-            if ($Core -eq "go") {
-                $uiDest = Join-Path $DataDir "ui\modules\portmaster"
-                New-Item -ItemType Directory -Path $uiDest -Force | Out-Null
-                Expand-Archive -Path $tempZip -DestinationPath $uiDest -Force
-                $updatesUi = Join-Path $DataDir "updates\windows_amd64\ui\modules\portmaster"
-                if (Test-Path (Split-Path $updatesUi)) {
-                    New-Item -ItemType Directory -Path $updatesUi -Force | Out-Null
-                    Copy-Item -Path $tempZip -Destination (Join-Path $updatesUi "portmaster.zip") -Force
-                    Expand-Archive -Path $tempZip -DestinationPath $updatesUi -Force
-                }
+        # Clean legacy UI bundles from mutable $DataDir so upgrades migrate cleanly.
+        foreach ($legacyUi in @("portmaster.zip", "assets.zip", "rust-ui", "pilot-web")) {
+            $legacyPath = Join-Path $DataDir $legacyUi
+            if (Test-Path $legacyPath) {
+                Remove-Item -Path $legacyPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        # 2. Legacy Go core updates module directory (only when -Core go)
+        if ($Core -eq "go" -and $hasUi) {
+            $uiDest = Join-Path $DataDir "ui\modules\portmaster"
+            New-Item -ItemType Directory -Path $uiDest -Force | Out-Null
+            Expand-Archive -Path $tempZip -DestinationPath $uiDest -Force
+            $updatesUi = Join-Path $DataDir "updates\windows_amd64\ui\modules\portmaster"
+            if (Test-Path (Split-Path $updatesUi)) {
+                New-Item -ItemType Directory -Path $updatesUi -Force | Out-Null
+                Copy-Item -Path $tempZip -Destination (Join-Path $updatesUi "portmaster.zip") -Force
+                Expand-Archive -Path $tempZip -DestinationPath $updatesUi -Force
             }
         }
 
@@ -841,6 +908,16 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
             }
         }
 
+        if ($apiOk -and (Test-Path -LiteralPath (Join-Path $currentBackup ".pm-snapshot"))) {
+            Get-ChildItem -LiteralPath $BackupDir -Directory | Where-Object {
+                $_.Name -match '^\d{8}-\d{6}$' -and $_.FullName -ne $currentBackup -and
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName ".pm-snapshot") -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName "portmaster-core.exe") -PathType Leaf)
+            } | Sort-Object Name -Descending | Select-Object -Skip ($KeepBackups - 1) | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Continue
+            }
+        }
         if ($apiOk) {
             Write-Host "[+] API is responsive and ready on http://127.0.0.1:817" -ForegroundColor Green
         } else {
@@ -895,7 +972,7 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
         if (Test-Path (Join-Path $InstallDir "qt\portmaster-qt.exe")) {
             Write-Host "     QtUI: $InstallDir\qt\portmaster-qt.exe" -ForegroundColor Green
         }
-        Write-Host "     UI:   $InstallDir\portmaster.zip" -ForegroundColor Green
+        if ($hasUi) { Write-Host "     UI:   $InstallDir\portmaster.zip" -ForegroundColor Green }
         Write-Host "     Backup saved in: $currentBackup" -ForegroundColor Green
         Write-Host "==========================================================" -ForegroundColor Green
     } finally {

@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::service::{CFG_GITHUB_RELEASE_REPO, CFG_KEEP_API_PORT_OPEN, CFG_UI_FLAVOR};
-use crate::ui::{find_qt_binary, find_rust_ui_dir, ApiPortController, RUST_UI_ASSET_DIR};
+use crate::ui::{find_qt_binary, find_rust_ui_dir, ApiPortController, PILOT_ASSET_DIR, RUST_UI_ASSET_DIR};
 
 /// Known benchmark baselines measured cleanly on a Linux workstation.
 const ANGULAR_BENCHMARK_TAB_MB: f64 = 142.2;
@@ -387,6 +387,10 @@ pub fn register_ui_control_api(
 
     let cfg_flavor = Arc::clone(&config);
     let data_flavor = data_dir.clone();
+    // Serialize flavor changes with installs and removals, including fallback selection.
+    let ui_lock = Arc::new(std::sync::Mutex::new(()));
+    let flavor_lock = Arc::clone(&ui_lock);
+    let install_lock = Arc::clone(&ui_lock);
     let bin_flavor = bin_dir.clone();
     let ctrl_flavor = Arc::clone(&port_ctrl);
     let sock_flavor = unix_socket_path.clone();
@@ -412,6 +416,10 @@ pub fn register_ui_control_api(
                     status: 400,
                     message: "flavor must be one of: angular, rust-wasm, qt".to_string(),
                 });
+            }
+            let _guard = flavor_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !ui_installed(&flavor, &data_flavor, &bin_flavor) {
+                return Err(pm_api::ApiError::Message("UI is not installed".into()).with_status(409));
             }
             cfg_flavor
                 .set_config_option(CFG_UI_FLAVOR, serde_json::Value::String(flavor))
@@ -495,6 +503,7 @@ pub fn register_ui_control_api(
                     message: "installable flavor must be 'angular' or 'rust-wasm'".to_string(),
                 });
             }
+            let _guard = install_lock.lock().unwrap_or_else(|e| e.into_inner());
             let repo = cfg_inst.get_as_string(CFG_GITHUB_RELEASE_REPO, "VLOD-ZDOV/portmaster-rust")();
             if let Some(arch) = &archives_inst {
                 arch.close_archives();
@@ -504,6 +513,8 @@ pub fn register_ui_control_api(
             if let Some(arch) = &archives_inst {
                 arch.close_archives();
             }
+            // Only explicit, successful reinstall opts this interface back into updates.
+            set_ui_removed(&data_inst, flavor, false)?;
             let report = build_flavors_report(&cfg_inst, &data_inst, &bin_inst, &ctrl_inst, sock_inst.as_ref());
             serde_json::to_value(report).map_err(pm_api::ApiError::Json)
         }),
@@ -526,62 +537,92 @@ pub fn register_ui_control_api(
         .with_struct(move |request| {
             let payload: serde_json::Value = request.body_json()?;
             let flavor = payload.get("flavor").and_then(|v| v.as_str()).unwrap_or("").trim();
-            match flavor {
-                "angular" => {
-                    if let Some(arch) = &archives_uninst {
-                        arch.close_archives();
-                    }
-                    for p in [bin_uninst.join("portmaster.zip"), data_uninst.join("portmaster.zip")] {
-                        if p.is_file() {
-                            std::fs::remove_file(&p)
-                                .map_err(|e| pm_api::ApiError::Message(format!("failed to remove {}: {e}", p.display())).with_status(500))?;
-                        }
-                    }
-                    let extracted = data_uninst.join("ui/modules/portmaster");
-                    if extracted.is_dir() {
-                        if let Err(error) = std::fs::remove_dir_all(&extracted) {
-                            tracing::warn!(%error, path = %extracted.display(), "ui: failed to remove extracted angular UI");
-                        }
-                    }
-                    if let Some(arch) = &archives_uninst {
-                        arch.close_archives();
-                    }
-                }
-                "rust-wasm" => {
-                    for dir in [bin_uninst.join(RUST_UI_ASSET_DIR), data_uninst.join(RUST_UI_ASSET_DIR)] {
-                        if dir.is_dir() {
-                            std::fs::remove_dir_all(&dir)
-                                .map_err(|e| pm_api::ApiError::Message(format!("failed to remove {}: {e}", dir.display())).with_status(500))?;
-                        }
-                    }
-                }
-                _ => {
-                    return Err(pm_api::ApiError::WithStatus {
-                        status: 400,
-                        message: "uninstallable flavor must be 'angular' or 'rust-wasm'".to_string(),
-                    });
-                }
+            if !matches!(flavor, "angular" | "rust-wasm") {
+                return Err(pm_api::ApiError::Message("expected angular or rust-wasm".into()).with_status(400));
             }
-            let default_flavor = if cfg!(windows) { "angular" } else { "qt" };
-            if cfg_uninst.get_as_string(CFG_UI_FLAVOR, default_flavor)() == flavor {
-                let fallback = if find_qt_binary(&bin_uninst, &data_uninst).is_some() {
-                    "qt"
-                } else if bin_uninst.join("portmaster.zip").is_file() {
-                    "angular"
-                } else if find_rust_ui_dir(&data_uninst, &bin_uninst).join("index.html").is_file() {
-                    "rust-wasm"
-                } else {
-                    default_flavor
-                };
-                if let Err(error) = cfg_uninst.set_config_option(CFG_UI_FLAVOR, json!(fallback)) {
-                    tracing::warn!(%error, fallback, "ui: failed to persist fallback uiFlavor after uninstall");
-                }
+            let _guard = ui_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let active = cfg_uninst.get_as_string(CFG_UI_FLAVOR, if cfg!(windows) { "angular" } else { "qt" })();
+            let fallback = ["qt", "angular", "rust-wasm"].into_iter()
+                .find(|f| *f != flavor && ui_installed(f, &data_uninst, &bin_uninst));
+            if fallback.is_none() && ui_installed(flavor, &data_uninst, &bin_uninst) {
+                return Err(pm_api::ApiError::Message("cannot remove the last installed UI".into()).with_status(409));
             }
+            if let Some(next) = fallback.filter(|_| active == flavor || !ui_installed(&active, &data_uninst, &bin_uninst)) {
+                cfg_uninst.set_config_option(CFG_UI_FLAVOR, json!(next))
+                    .map_err(|e| pm_api::ApiError::Message(e.to_string()).with_status(500))?;
+            }
+            set_ui_removed(&data_uninst, flavor, true)?;
+            if let Some(arch) = &archives_uninst { arch.close_archives(); }
+            let removed = remove_optional_ui(flavor, &data_uninst, &bin_uninst);
+            if let Some(arch) = &archives_uninst { arch.close_archives(); }
+            removed?;
             let report = build_flavors_report(&cfg_uninst, &data_uninst, &bin_uninst, &ctrl_uninst, sock_uninst.as_ref());
             serde_json::to_value(report).map_err(pm_api::ApiError::Json)
         }),
     )?;
 
+    Ok(())
+}
+
+fn ui_installed(flavor: &str, data: &Path, bin: &Path) -> bool {
+    match flavor {
+        "angular" => bin.join("portmaster.zip").is_file(),
+        "rust-wasm" => find_rust_ui_dir(data, bin).join("index.html").is_file(),
+        "qt" => find_qt_binary(bin, data).is_some(),
+        _ => false,
+    }
+}
+
+fn ui_io_error(e: std::io::Error) -> pm_api::ApiError {
+    pm_api::ApiError::Message(format!("UI files: {e}")).with_status(500)
+}
+
+// Both release patchers read these markers even when the service is stopped.
+fn set_ui_removed(data: &Path, flavor: &str, removed: bool) -> Result<(), pm_api::ApiError> {
+    let dir = data.join("ui-disabled");
+    let marker = dir.join(flavor);
+    if removed {
+        std::fs::create_dir_all(&dir).map_err(ui_io_error)?;
+        std::fs::OpenOptions::new().create_new(true).write(true).open(&marker)
+            .map(|_| ()).or_else(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists && marker.is_file() { Ok(()) }
+                else { Err(ui_io_error(e)) }
+            })
+    } else {
+        remove_ui_path(&marker, false)
+    }
+}
+
+fn remove_ui_path(path: &Path, directory: bool) -> Result<(), pm_api::ApiError> {
+    let result = if directory && !path.is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ui_io_error(e)),
+    }
+}
+
+fn remove_optional_ui(flavor: &str, data: &Path, bin: &Path) -> Result<(), pm_api::ApiError> {
+    for root in [bin, data] {
+        let names = match flavor {
+            "angular" => ["portmaster.zip", "assets.zip"],
+            "rust-wasm" => [RUST_UI_ASSET_DIR, PILOT_ASSET_DIR],
+            _ => return Err(pm_api::ApiError::Message("invalid flavor".into()).with_status(400)),
+        };
+        for name in names {
+            remove_ui_path(&root.join(name), flavor == "rust-wasm")?;
+        }
+    }
+    if flavor == "angular" {
+        let ui = data.join("ui");
+        if !ui.is_symlink() && !ui.join("modules").is_symlink() {
+            remove_ui_path(&ui.join("modules/portmaster"), true)?;
+        }
+    }
     Ok(())
 }
 
@@ -733,7 +774,7 @@ fn install_ui_bundle_from_github(
 
         // Clean up any legacy copies in data_dir so bin_dir stays the single source of truth.
         let legacy_zip = data_dir.join("portmaster.zip");
-        if legacy_zip.is_file() {
+        if legacy_zip != final_path && legacy_zip.is_file() {
             if let Err(error) = std::fs::remove_file(&legacy_zip) {
                 tracing::warn!(%error, path = %legacy_zip.display(), "ui: failed to remove legacy portmaster.zip");
             }
@@ -830,7 +871,7 @@ fn install_ui_bundle_from_github(
         let _ = std::fs::remove_dir_all(&backup_dest);
     }
     let legacy_rust = data_dir.join(RUST_UI_ASSET_DIR);
-    if legacy_rust.is_dir() {
+    if legacy_rust != dest && legacy_rust.is_dir() {
         if let Err(error) = std::fs::remove_dir_all(&legacy_rust) {
             tracing::warn!(%error, path = %legacy_rust.display(), "ui: failed to remove legacy rust-ui copy");
         }

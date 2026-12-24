@@ -255,6 +255,17 @@ impl Updater {
         }
     }
 
+    /// Update only the GitHub release source. Never switch an invalid or empty
+    /// repository to the unrelated signed index updater.
+    pub fn set_github_repo(&self, repo: String) -> bool {
+        let mut config = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        if config.github_repo.as_ref() == Some(&repo) {
+            return false;
+        }
+        config.github_repo = Some(repo);
+        true
+    }
+
     fn apply_config(&self, auto_check: bool, index_urls: Vec<String>) -> bool {
         let mut config = self
             .config

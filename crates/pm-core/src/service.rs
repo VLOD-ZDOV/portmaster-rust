@@ -16,7 +16,7 @@ use crate::api_auth::{ApiAuthenticator, SystemLookup};
 use crate::cli::Options;
 
 /// Current Portmaster release version.
-pub const PORTMASTER_VERSION: &str = "2.2.62";
+pub const PORTMASTER_VERSION: &str = "2.2.63";
 /// GitHub repository for update checks.
 pub const CFG_GITHUB_RELEASE_REPO: &str = "core/updates/githubRepo";
 
@@ -420,6 +420,7 @@ impl Service {
         let release_channel = config.get_as_string(CFG_RELEASE_CHANNEL, "stable")();
         let auto_software = config.get_as_bool(CFG_AUTOMATIC_UPDATES, true)();
         let auto_intel = config.get_as_bool(CFG_AUTOMATIC_INTEL_UPDATES, true)();
+        binary_updater.set_github_repo(config.get_as_string(CFG_GITHUB_RELEASE_REPO, "VLOD-ZDOV/portmaster-rust")());
         binary_updater.configure(
             auto_software,
             pm_updates::binary_update_url_list(&release_channel),
@@ -1419,11 +1420,14 @@ impl Service {
                 let release_channel = config.get_as_string(CFG_RELEASE_CHANNEL, "stable")();
                 let auto_software = config.get_as_bool(CFG_AUTOMATIC_UPDATES, true)();
                 let auto_intel = config.get_as_bool(CFG_AUTOMATIC_INTEL_UPDATES, true)();
+                let repo_changed = binary_updater.set_github_repo(
+                    config.get_as_string(CFG_GITHUB_RELEASE_REPO, "VLOD-ZDOV/portmaster-rust")(),
+                );
                 let binary_result = binary_updater.configure_with_check(
                     auto_software,
                     pm_updates::binary_update_url_list(&release_channel),
                 );
-                if binary_result.should_check {
+                if binary_result.should_check || (repo_changed && auto_software) {
                     let updater = Arc::clone(&binary_updater);
                     tokio::task::spawn_blocking(move || {
                         if let Err(error) = updater.update_check() {

@@ -483,7 +483,7 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
 
             let grade = if !fw_running && !zapret_st.firewall_paused_by_zapret {
                 "degraded"
-            } else if !encrypted_dns || (!dpi_health.youtube_ok || !dpi_health.discord_ok) {
+            } else if !encrypted_dns || (zapret_st.enabled && (!dpi_health.youtube_ok || !dpi_health.discord_ok)) {
                 "warning"
             } else {
                 "protected"

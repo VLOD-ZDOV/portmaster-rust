@@ -16,15 +16,34 @@ Item {
     property string editTcpPorts: "80,443"
     property string editUdpPorts: "443,19294-19344,50000-50100"
     property string editArgs: ""
+    property var editHosts: []
 
     property bool tuneYoutube: true
     property bool tuneDiscord: true
+    property bool tuneQuic: false
+    property bool tuneVoice: false
     property bool tuneAutoApply: true
-    property string tuneMode: "byebyedpi"
+    property string tuneMode: "adaptive"
     property bool showFirewallWarning: false
+    property string selectedFlavor: ""
+
+    function startSelected() {
+        if (currentFlavor() === pm.zapretStatus.flavor && pm.zapretStatus.activeProfileId) {
+            pm.startZapret()
+            return
+        }
+        var profiles = pm.zapretProfiles || []
+        for (var i = 0; i < profiles.length; ++i) {
+            if (profiles[i].flavor === currentFlavor()) {
+                pm.selectZapretProfile(profiles[i].id, currentFlavor(), true)
+                return
+            }
+        }
+        pm.downloadZapret(currentFlavor())
+    }
 
     function currentFlavor() {
-        var f = (pm.zapretStatus.flavor || "zapret2").toString().toLowerCase()
+        var f = (root.selectedFlavor || pm.zapretStatus.flavor || "zapret2").toString().toLowerCase()
         if (f === "byedpi" || f === "ciadpi") return "byedpi"
         return f === "flowseal" ? "flowseal" : "zapret2"
     }
@@ -36,6 +55,7 @@ Item {
 
     function openNewProfileDrawer() {
         root.editId = ""
+        root.editHosts = []
         root.editName = ""
         root.editFlavor = root.currentFlavor()
         root.editDesc = ""
@@ -48,13 +68,14 @@ Item {
     }
 
     function openEditProfileDrawer(prof) {
+        root.editHosts = prof.hostlist || []
         var isBuiltin = !!prof.builtin
         root.editId = isBuiltin ? "" : (prof.id || "")
         root.editName = isBuiltin ? ((prof.name || prof.id) + " (Custom)") : (prof.name || "")
         root.editFlavor = (prof.flavor || "zapret2").toString().toLowerCase()
         root.editDesc = prof.description || ""
         root.editTcpPorts = prof.tcpPorts || "80,443"
-        root.editUdpPorts = prof.udpPorts || "443"
+        root.editUdpPorts = prof.udpPorts || ""
         var arr = prof.args || []
         var formatted = []
         for (var i = 0; i < arr.length; i++) {
@@ -119,8 +140,9 @@ Item {
             flavor: root.editFlavor,
             description: root.editDesc.trim(),
             tcpPorts: root.editTcpPorts.trim() || "80,443",
-            udpPorts: root.editUdpPorts.trim() || "443",
+            udpPorts: root.editUdpPorts.trim(),
             args: argsArr,
+            hostlist: root.editHosts,
             builtin: false
         }
         pm.saveZapretProfile(payload)
@@ -231,18 +253,18 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
-                // Flavor switcher: ByeDPI (Userspace) vs Zapret v2 vs Flowseal (Windows)
+                // Flavor switcher: ByeDPI (Userspace) vs Zapret v2 vs Flowseal
                 Row {
                     spacing: 4
                     Repeater {
                         model: [
-                            { id: "byedpi", label: "ByeDPI (Userspace)", winOnly: false },
-                            { id: "zapret2", label: "Zapret v2", winOnly: false },
-                            { id: "flowseal", label: "Flowseal (Win)", winOnly: true }
+                            { id: "byedpi", label: "ByeDPI (Userspace)" },
+                            { id: "zapret2", label: "Zapret v2" },
+                            { id: "flowseal", label: "Flowseal" }
                         ]
                         delegate: Rectangle {
                             property bool active: root.currentFlavor() === modelData.id
-                            property bool unsupported: modelData.winOnly && !pm.zapretStatus.supportsFlowseal
+                            property bool unsupported: modelData.id === "flowseal" && !pm.zapretStatus.supportsFlowseal
                             height: 28; radius: 4
                             width: flLbl.implicitWidth + 14
                             opacity: unsupported ? 0.55 : 1.0
@@ -250,7 +272,7 @@ Item {
                             border.color: active ? "#4e97fa" : "#34343c"
                             ToolTip.visible: flMa.containsMouse
                             ToolTip.text: unsupported
-                                ? (pm.isRu ? "Flowseal работает только на Windows; пресеты доступны для просмотра" : "Flowseal binaries run on Windows only")
+                                ? (pm.isRu ? "Обновите ядро для поддержки Flowseal" : "Update the core for Flowseal support")
                                 : (modelData.id === "byedpi"
                                     ? (pm.isRu ? "Работает в user-space без WinDivert и не конфликтует с фильтром Portmaster" : "Runs in userspace without WinDivert; works alongside the Portmaster firewall")
                                     : modelData.label)
@@ -261,9 +283,10 @@ Item {
                                 font.pixelSize: 11; font.bold: active
                             }
                             MouseArea {
-                                id: flMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                id: flMa; enabled: !unsupported && !pm.zapretAutotune.running; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    pm.updateSetting("zapret/flavor", modelData.id)
+                                    if (root.tuneMode === "byebyedpi" && modelData.id !== "byedpi") root.tuneMode = "adaptive"
+                                    root.selectedFlavor = modelData.id
                                     root.flavorFilter = modelData.id
                                 }
                             }
@@ -289,10 +312,10 @@ Item {
                         onClicked: {
                             if (pm.zapretStatus.running) {
                                 pm.stopZapret()
-                            } else if (!!pm.zapretStatus.windowsFirewallActive) {
+                            } else if (Qt.platform.os === "windows" && root.currentFlavor() !== "byedpi" && !pm.zapretStatus.firewallPausedByZapret) {
                                 root.showFirewallWarning = true
                             } else {
-                                pm.startZapret()
+                                root.startSelected()
                             }
                         }
                     }
@@ -369,7 +392,7 @@ Item {
 
         // 1.5 Windows Mode Switcher (Portmaster Firewall vs WinDivert Zapret)
         Rectangle {
-            visible: !!pm.zapretStatus.supportsFlowseal
+            visible: Qt.platform.os === "windows"
             Layout.fillWidth: true
             height: 46
             radius: 6
@@ -522,12 +545,10 @@ Item {
                 Item { Layout.fillWidth: true }
 
                 Label {
-                    property var bd: root.updateInfo("byedpi")
-                    property var z2: root.updateInfo("zapret2")
-                    property var fs: root.updateInfo("flowseal")
-                    text: "ByeDPI: " + (bd.latestTag || bd.installedTag || bd.status || "—")
-                          + "  |  zapret2: " + (z2.latestTag || z2.installedTag || z2.status || "—")
-                          + "  |  Flowseal: " + (fs.latestTag || fs.installedTag || fs.status || "—")
+                    property var info: root.updateInfo(root.currentFlavor())
+                    text: root.currentFlavor() + "  " + (info.latestTag || info.installedTag || info.status || "—")
+                    Layout.maximumWidth: 185
+                    elide: Text.ElideRight
                     color: "#7e7e8a"
                     font.pixelSize: 11
                     font.family: "monospace"
@@ -540,7 +561,11 @@ Item {
             Layout.fillWidth: true
             property var tuneResults: pm.zapretAutotune.results || []
             property bool isRunning: !!pm.zapretAutotune.running
-            height: Math.min(240, 56 + (isRunning ? 28 : 0) + (tuneResults.length > 0 ? Math.min(138, tuneResults.length * 32 + 12) : 0))
+            property string tuneError: pm.zapretAutotune.error || pm.zapretStatus.error ||
+                (root.tuneVoice && root.tuneDiscord && !isRunning
+                 ? (pm.isRu ? "После старта войдите в голосовой канал Discord за 45 с. Проверяется UDP-соединение без передачи звука."
+                            : "Join Discord voice within 45 s of starting. Tests UDP connectivity without sending audio.") : "")
+            height: Math.min(280, 56 + (tuneError ? 26 : 0) + (isRunning ? 28 : 0) + (tuneResults.length > 0 ? Math.min(138, tuneResults.length * 32 + 12) : 0))
             radius: 6
             color: "#18181c"
             border.color: isRunning ? "#4e97fa" : "#2a2a30"
@@ -556,7 +581,10 @@ Item {
                     spacing: 12
 
                     Label {
-                        text: pm.isRu ? "Автоподбор параметров (YouTube & Discord)" : "Auto-Tune Strategies (YouTube & Discord)"
+                        text: (pm.isRu ? "Автоподбор" : "Auto-Tune")
+                        ToolTip.visible: seedHover.hovered && pm.zapretAutotune.seed != null
+                        ToolTip.text: "Seed " + pm.zapretAutotune.seed
+                        HoverHandler { id: seedHover }
                         color: "#ffffff"; font.pixelSize: 13; font.bold: true
                     }
 
@@ -573,22 +601,38 @@ Item {
                         onToggled: root.tuneDiscord = checked
                     }
                     PmCheckBox {
-                        text: pm.isRu ? "Авто-применить лучшую" : "Auto-Apply Best"
+                        text: "QUIC"
+                        checked: root.tuneQuic && root.tuneYoutube
+                        enabled: root.tuneYoutube && !pm.zapretAutotune.running
+                        onToggled: root.tuneQuic = checked
+                    }
+                    PmCheckBox {
+                        text: pm.isRu ? "Голос" : "Voice"
+                        checked: root.tuneVoice && root.tuneDiscord
+                        enabled: root.tuneDiscord && !pm.zapretAutotune.running
+                        onToggled: root.tuneVoice = checked
+                    }
+                    PmCheckBox {
+                        text: pm.isRu ? "Автоприменение" : "Auto-Apply Best"
                         checked: root.tuneAutoApply
                         enabled: !pm.zapretAutotune.running
                         onToggled: root.tuneAutoApply = checked
                     }
 
                     Row {
-                        visible: root.currentFlavor() === "byedpi"
                         spacing: 4
                         Repeater {
                             model: [
-                                { id: "byebyedpi", label: pm.isRu ? "ByeByeDPI (полный)" : "ByeByeDPI (full)" },
-                                { id: "presets", label: pm.isRu ? "Быстрый (пресеты)" : "Fast (presets)" }
+                                { id: "adaptive", label: pm.isRu ? "С генерацией" : "Adaptive" },
+                                { id: "byebyedpi", label: "ByeByeDPI" },
+                                { id: "presets", label: pm.isRu ? "Пресеты" : "Presets" }
                             ]
                             delegate: Rectangle {
+                                visible: modelData.id !== "byebyedpi" || root.currentFlavor() === "byedpi"
                                 property bool active: root.tuneMode === modelData.id
+                                ToolTip.visible: tuneHover.hovered && modelData.id === "adaptive"
+                                ToolTip.text: pm.isRu ? "До 12 новых вариантов и проверка загрузки до 32 КиБ." : "Up to 12 new variants and a transfer check up to 32 KiB."
+                                HoverHandler { id: tuneHover }
                                 height: 24; radius: 4
                                 width: tmLbl.implicitWidth + 12
                                 color: active ? "#153629" : "#222228"
@@ -624,16 +668,26 @@ Item {
                         }
                         MouseArea {
                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            enabled: !!pm.zapretAutotune.running || root.tuneYoutube || root.tuneDiscord
                             onClicked: {
                                 if (pm.zapretAutotune.running) {
                                     pm.stopZapretAutotune()
                                 } else {
-                                    var m = root.currentFlavor() === "byedpi" ? root.tuneMode : "presets"
-                                    pm.startZapretAutotune(root.currentFlavor(), root.tuneYoutube, root.tuneDiscord, root.tuneAutoApply, m)
+                                    var m = root.tuneMode
+                                    pm.startZapretAutotune(root.currentFlavor(), root.tuneYoutube, root.tuneDiscord, root.tuneAutoApply, m, root.tuneQuic && root.tuneYoutube, root.tuneVoice && root.tuneDiscord)
                                 }
                             }
                         }
                     }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: text.length > 0
+                    text: parent.parent.tuneError
+                    elide: Text.ElideRight
+                    color: "#fbbf24"
+                    font.pixelSize: 11
                 }
 
                 // Live progress row
@@ -648,7 +702,12 @@ Item {
                         value: pm.zapretAutotune.currentIndex || 0
                     }
                     Label {
-                        text: (pm.zapretAutotune.currentIndex || 0) + "/" + (pm.zapretAutotune.total || 0)
+                        Layout.maximumWidth: parent.width * 0.65
+                        elide: Text.ElideRight
+                        text: pm.zapretAutotune.currentProfile === "Waiting for Discord voice"
+                              ? (pm.isRu ? "Войдите в голосовой канал Discord в течение 45 с" : "Join Discord voice within 45 s")
+                              : (pm.zapretAutotune.currentIndex || 0) + "/" + (pm.zapretAutotune.total || 0)
+                              + (pm.zapretAutotune.generation ? " • G" + pm.zapretAutotune.generation : "")
                               + (pm.zapretAutotune.currentProfile ? (" — " + pm.zapretAutotune.currentProfile) : "")
                         color: "#8ab8f8"; font.pixelSize: 11
                     }
@@ -668,8 +727,12 @@ Item {
                         model: pm.zapretAutotune.results || []
                         ScrollBar.vertical: PmScrollBar {}
                         delegate: Rectangle {
+                            property var candidate: modelData
                             width: tuneList.width - 10
                             height: 28; radius: 4
+                            ToolTip.visible: resultHover.hovered && ToolTip.text.length > 0
+                            ToolTip.text: modelData.youtubeError || modelData.discordError || (modelData.args || []).join(" ")
+                            HoverHandler { id: resultHover }
                             property bool isBest: modelData.profileId === pm.zapretAutotune.bestProfileId
                             color: isBest ? "#132920" : "#202026"
                             border.color: isBest ? "#1de966" : "#2d2d35"
@@ -688,30 +751,46 @@ Item {
                                     visible: (modelData.totalChecks || 0) > 0
                                     text: (modelData.passedChecks || 0) + "/" + (modelData.totalChecks || 0)
                                           + " (" + (modelData.successPercent || 0) + "%)"
-                                          + (modelData.medianMs ? (" • " + modelData.medianMs + " ms") : "")
+                                          + (modelData.medianMs ? (" • p50 " + modelData.medianMs + " / p95 " + (modelData.p95Ms || "—") + " ms") : "")
                                     color: (modelData.successPercent || 0) >= 80 ? "#1de966" : ((modelData.successPercent || 0) >= 40 ? "#fbbf24" : "#ef5350")
                                     font.pixelSize: 10; font.family: "monospace"
                                 }
                                 Label {
-                                    visible: root.tuneYoutube
+                                    visible: (pm.zapretAutotune.targets || []).indexOf("youtube") >= 0
                                     text: "YT: " + (modelData.youtubeOk ? ((modelData.youtubeMs || 0) + " ms") : "FAIL")
                                     color: modelData.youtubeOk ? "#1de966" : "#ef5350"
                                     font.pixelSize: 11; font.family: "monospace"
                                 }
                                 Label {
-                                    visible: root.tuneDiscord
+                                    visible: (pm.zapretAutotune.targets || []).indexOf("discord") >= 0
                                     text: "DC: " + (modelData.discordOk ? ((modelData.discordMs || 0) + " ms") : "FAIL")
                                     color: modelData.discordOk ? "#1de966" : "#ef5350"
                                     font.pixelSize: 11; font.family: "monospace"
                                 }
+                                Repeater {
+                                    model: ["quic", "voice"]
+                                    delegate: Label {
+                                        property var candidate: parent.parent.candidate
+                                        visible: (pm.zapretAutotune.targets || []).indexOf(modelData) >= 0
+                                        property var ms: candidate ? candidate[modelData + "Ms"] : null
+                                        text: (modelData === "quic" ? "QUIC " : (pm.isRu ? "Голос " : "Voice ")) + (ms ? ms + " ms" : "FAIL")
+                                        color: ms ? "#1de966" : "#ef5350"
+                                        font.pixelSize: 11
+                                        HoverHandler { id: udpHover }
+                                        ToolTip.visible: udpHover.hovered && !ms
+                                        ToolTip.text: candidate ? candidate[modelData + "Error"] || candidate.youtubeError || "—" : ""
+                                    }
+                                }
                                 Rectangle {
                                     height: 20; radius: 3
+                                    enabled: !pm.zapretAutotune.running && modelData.successPercent === 100
+                                    opacity: enabled ? 1 : 0.4
                                     width: applyTuneLbl.implicitWidth + 12
-                                    color: pm.zapretStatus.activeProfileId === modelData.profileId ? "#173b66" : "#2b2b34"
+                                    color: pm.zapretStatus.running && pm.zapretStatus.activeProfileId === modelData.profileId ? "#173b66" : "#2b2b34"
                                     border.color: "#4e97fa"
                                     Label {
                                         id: applyTuneLbl; anchors.centerIn: parent
-                                        text: pm.zapretStatus.activeProfileId === modelData.profileId
+                                        text: pm.zapretStatus.running && pm.zapretStatus.activeProfileId === modelData.profileId
                                             ? (pm.isRu ? "Активна" : "Active")
                                             : (pm.isRu ? "Выбрать" : "Apply")
                                         color: "#ffffff"; font.pixelSize: 10
@@ -926,7 +1005,7 @@ Item {
                                 width: profilesList.width - 10
                                 height: 64
                                 radius: 5
-                                property bool isActive: pm.zapretStatus.activeProfileId === modelData.id
+                                property bool isActive: pm.zapretStatus.running && pm.zapretStatus.activeProfileId === modelData.id
                                 color: isActive ? "#132338" : "#202026"
                                 border.color: isActive ? "#4e97fa" : "#2e2e36"
 
@@ -1209,7 +1288,7 @@ Item {
                             anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 root.showFirewallWarning = false
-                                pm.startZapret()
+                                root.startSelected()
                             }
                         }
                     }

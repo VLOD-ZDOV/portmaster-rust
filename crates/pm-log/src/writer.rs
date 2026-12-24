@@ -159,8 +159,9 @@ impl Sink for LogWriter {
         let mirror_cap = self.rotation.max_size.unwrap_or(10 * 1024 * 1024);
         if let Some(mirror) = self.mirror.as_mut() {
             if self.mirror_size.saturating_add(text.len() as u64) > mirror_cap {
-                let _ = mirror.set_len(0);
-                self.mirror_size = 0;
+                if mirror.set_len(0).is_ok() {
+                    self.mirror_size = 0;
+                }
             }
             if mirror.write_all(text.as_bytes()).is_ok() {
                 self.mirror_size = self.mirror_size.saturating_add(text.len() as u64);
@@ -172,7 +173,7 @@ impl Sink for LogWriter {
             let _ = self.file.flush();
             return;
         }
-        if self.should_rotate(text.len() + 1) {
+        if self.should_rotate(text.len()) {
             let _ = self.rotate();
         }
         if self.file.write_all(text.as_bytes()).is_ok() {
@@ -235,7 +236,7 @@ fn open_tmp_mirror_at(path: &Path) -> Option<(fs::File, u64)> {
             // If opening failed (e.g. symlink collision race), unlink and create anew.
             let _ = fs::remove_file(path);
             OpenOptions::new()
-                .write(true)
+                .append(true)
                 .create_new(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .mode(0o644)
@@ -256,7 +257,7 @@ fn open_tmp_mirror_at(path: &Path) -> Option<(fs::File, u64)> {
         drop(file);
         let _ = fs::remove_file(path);
         let fresh = OpenOptions::new()
-            .write(true)
+            .append(true)
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
             .mode(0o644)

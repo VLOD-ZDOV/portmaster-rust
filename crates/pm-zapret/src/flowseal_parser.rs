@@ -207,12 +207,18 @@ pub fn parse_flowseal_bat(
         .filter(|t| !t.is_empty())
         .collect();
 
-    if args.is_empty() {
+    if args.is_empty()
+        || args.iter().any(|a| {
+            !a.starts_with("--")
+                || (a.contains('%')
+                    && (!a.starts_with("--lua-init=") || a.starts_with("--lua-init=@")))
+        })
+    {
         return None;
     }
 
-    let mut tcp_ports = "80,443".to_string();
-    let mut udp_ports = "443".to_string();
+    let mut tcp_ports = String::new();
+    let mut udp_ports = String::new();
     for arg in &args {
         if let Some(v) = arg
             .strip_prefix("--wf-tcp-out=")
@@ -231,6 +237,9 @@ pub fn parse_flowseal_bat(
         }
     }
 
+    if tcp_ports.is_empty() && udp_ports.is_empty() {
+        return None;
+    }
     Some(ZapretProfile {
         id: profile_id_from_filename(filename),
         name: display_name_from_filename(filename),
@@ -247,10 +256,7 @@ pub fn parse_flowseal_bat(
 }
 
 /// Scans `<data_dir>/zapret/flowseal/` for `general*.bat` scripts and parses them.
-pub fn load_flowseal_profiles(
-    flowseal_data_dir: &Path,
-    game_filter: bool,
-) -> Vec<ZapretProfile> {
+pub fn load_flowseal_profiles(flowseal_data_dir: &Path, game_filter: bool) -> Vec<ZapretProfile> {
     let Ok(entries) = std::fs::read_dir(flowseal_data_dir) else {
         return Vec::new();
     };
@@ -280,8 +286,33 @@ pub fn load_flowseal_profiles(
     files
         .into_iter()
         .filter_map(|fname| {
-            let content = std::fs::read_to_string(flowseal_data_dir.join(&fname)).ok()?;
-            parse_flowseal_bat(&fname, &content, &bin_dir, &lists_dir, &lua_dir, game_filter)
+            let parsed = std::fs::read_to_string(flowseal_data_dir.join(&fname))
+                .ok()
+                .and_then(|content| {
+                    parse_flowseal_bat(
+                        &fname,
+                        &content,
+                        &bin_dir,
+                        &lists_dir,
+                        &lua_dir,
+                        game_filter,
+                    )
+                });
+            let Some(mut profile) = parsed else {
+                tracing::warn!(%fname, "Flowseal: unreadable or unsupported strategy");
+                return None;
+            };
+            if cfg!(target_os = "linux") {
+                // Capture ports are already in tcp_ports/udp_ports for NFQUEUE.
+                profile.args.retain(|a| !a.starts_with("--wf-"));
+                if profile.args.iter().any(|a| a.starts_with("--dpi-desync"))
+                    || !profile.args.iter().any(|a| a.starts_with("--lua-desync="))
+                {
+                    tracing::warn!(%fname, "Flowseal: expected a zapret2 strategy");
+                    return None;
+                }
+            }
+            Some(profile)
         })
         .collect()
 }
@@ -290,7 +321,10 @@ fn collect_bat_vars(lines: &[String]) -> HashMap<String, String> {
     let mut vars = HashMap::new();
     for line in lines {
         let trimmed = line.trim();
-        let rest = if let Some(r) = trimmed.strip_prefix("set ").or_else(|| trimmed.strip_prefix("SET ")) {
+        let rest = if let Some(r) = trimmed
+            .strip_prefix("set ")
+            .or_else(|| trimmed.strip_prefix("SET "))
+        {
             r.trim_start()
         } else {
             let low = trimmed.to_ascii_lowercase();
@@ -307,11 +341,12 @@ fn collect_bat_vars(lines: &[String]) -> HashMap<String, String> {
             .or_else(|| rest.strip_prefix("/A "))
             .unwrap_or(rest)
             .trim();
-        let assignment = if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            inner
-        } else {
-            rest
-        };
+        let assignment =
+            if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                inner
+            } else {
+                rest
+            };
         let Some((key, val)) = assignment.split_once('=') else {
             continue;
         };
@@ -409,6 +444,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_unresolved_variables_in_resources() {
+        let dir = Path::new("/tmp/fs");
+        let bat = "winws2.exe --wf-tcp-out=443 --filter-tcp=443 --hostlist=%MISSING%names.txt --lua-desync=multisplit:pos=1";
+        assert!(parse_flowseal_bat("general.bat", bat, dir, dir, dir, false).is_none());
+    }
+
+    #[test]
     fn parses_flowseal_general_bat() {
         let bat = r#"@echo off
 chcp 65001 > nul
@@ -443,11 +485,10 @@ start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTC
         assert!(profile
             .args
             .iter()
-            .any(|a| a.contains("/tmp/fs/lua/zapret-antidpi.lua") || a.contains(r"\tmp\fs\lua\zapret-antidpi.lua")));
-        assert!(profile
-            .args
-            .iter()
-            .any(|a| a == "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero"));
+            .any(|a| a.contains("/tmp/fs/lua/zapret-antidpi.lua")
+                || a.contains(r"\tmp\fs\lua\zapret-antidpi.lua")));
+        assert!(profile.args.iter().any(|a| a
+            == "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero"));
     }
 
     #[test]
@@ -469,7 +510,9 @@ start "zapret: alt" /min "%bin%winws2.exe" --wf-tcp=80,443,%gamefilter% --filter
         )
         .expect("should parse ALT bat");
         assert_eq!(profile.tcp_ports, "80,443,1024-65535");
-        assert!(profile.args.contains(&"--dpi-desync-fake-tls=!".to_string()));
+        assert!(profile
+            .args
+            .contains(&"--dpi-desync-fake-tls=!".to_string()));
         assert!(profile.args.contains(&"--dpi-desync-repeats=6".to_string()));
         assert!(profile
             .args
@@ -505,7 +548,9 @@ start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTC
             false,
         )
         .expect("should parse bat with blank lines");
-        assert!(profile.args.contains(&"--filter-tcp=2053,2083,2087,2096,8443".to_string()));
+        assert!(profile
+            .args
+            .contains(&"--filter-tcp=2053,2083,2087,2096,8443".to_string()));
         assert!(profile.args.contains(&"--name=Discord Media".to_string()));
         assert!(profile
             .args
@@ -513,7 +558,10 @@ start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTC
             .any(|a| a == "--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"));
         assert!(profile.args.contains(&"--wf-tcp-empty=1".to_string()));
         assert!(profile.args.contains(&"--ipcache-hostname=1".to_string()));
-        assert!(profile.args.iter().any(|a| a.starts_with("--name=GooglevideoWS")));
+        assert!(profile
+            .args
+            .iter()
+            .any(|a| a.starts_with("--name=GooglevideoWS")));
         assert!(profile
             .args
             .iter()
@@ -526,7 +574,11 @@ start "zapret: general" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTC
         let lua_dir = root.join("lua");
         std::fs::create_dir_all(root.join("utils")).unwrap();
         std::fs::create_dir_all(&lua_dir).unwrap();
-        std::fs::write(root.join("utils").join("youtube_ws.enabled"), "mode=disabled\n").unwrap();
+        std::fs::write(
+            root.join("utils").join("youtube_ws.enabled"),
+            "mode=disabled\n",
+        )
+        .unwrap();
         let bat = r#"start "zapret" "%BIN%winws2.exe" --wf-tcp-out=443 %YoutubeWSOptions% --name="X" --filter-tcp=443 %YoutubeWSProfile% --lua-desync=fake"#;
         let profile = parse_flowseal_bat(
             "general.bat",
@@ -560,6 +612,8 @@ start "zapret" "%BIN%winws2.exe" --wf-tcp-out=443 --filter-tcp=443 --lua-init="p
         )
         .expect("should parse real launch line");
         assert!(profile.args.contains(&"--filter-tcp=443".to_string()));
-        assert!(profile.args.contains(&"--lua-init=print('%FOO%')".to_string()));
+        assert!(profile
+            .args
+            .contains(&"--lua-init=print('%FOO%')".to_string()));
     }
 }

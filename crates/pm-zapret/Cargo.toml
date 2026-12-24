@@ -11,7 +11,12 @@ hex.workspace = true
 pm-api = { path = "../pm-api" }
 pm-config = { path = "../pm-config" }
 pm-database = { path = "../pm-database" }
+pm-proxy = { path = "../pm-proxy" }
+quinn.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 pm-record = { path = "../pm-record" }
+rand = "0.9.5"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,6 +26,9 @@ tokio.workspace = true
 tracing.workspace = true
 ureq = { version = "3.5.2", features = ["socks-proxy"] }
 zip.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [lints]
 workspace = true

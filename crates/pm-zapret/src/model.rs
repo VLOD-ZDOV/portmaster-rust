@@ -95,6 +95,8 @@ pub struct ActiveSlotInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZapretStatus {
+    #[serde(default)]
+    pub windows: bool,
     pub enabled: bool,
     pub running: bool,
     pub flavor: String,
@@ -156,6 +158,14 @@ pub struct AutoTuneCandidateResult {
     #[serde(default)]
     pub discord_error: Option<String>,
     #[serde(default)]
+    pub quic_ms: Option<u64>,
+    #[serde(default)]
+    pub quic_error: Option<String>,
+    #[serde(default)]
+    pub voice_ms: Option<u64>,
+    #[serde(default)]
+    pub voice_error: Option<String>,
+    #[serde(default)]
     pub passed_checks: usize,
     #[serde(default)]
     pub total_checks: usize,
@@ -164,6 +174,13 @@ pub struct AutoTuneCandidateResult {
     #[serde(default)]
     pub median_ms: Option<u64>,
     #[serde(default)]
+    pub p95_ms: Option<u64>,
+    #[serde(default)]
+    pub generation: usize,
+    /// Private immutable snapshot for selection and watchdog revalidation.
+    #[serde(skip)]
+    pub(crate) profile: Option<ZapretProfile>,
+    #[serde(default)]
     pub args: Vec<String>,
     pub score: i64,
 }
@@ -171,7 +188,12 @@ pub struct AutoTuneCandidateResult {
 impl AutoTuneCandidateResult {
     /// True when every requested target passed, so the strategy is safe to auto-apply.
     pub fn meets_targets(&self, youtube: bool, discord: bool) -> bool {
-        self.score > 0 && (!youtube || self.youtube_ok) && (!discord || self.discord_ok)
+        self.score > 0
+            && self.total_checks > 0
+            && self.passed_checks == self.total_checks
+            && (youtube || discord)
+            && (!youtube || self.youtube_ok)
+            && (!discord || self.discord_ok)
     }
 }
 
@@ -183,6 +205,10 @@ pub struct AutoTuneStatus {
     pub flavor: String,
     #[serde(default)]
     pub mode: String,
+    #[serde(default)]
+    pub seed: Option<u32>,
+    #[serde(default)]
+    pub generation: usize,
     pub targets: Vec<String>,
     pub current_index: usize,
     pub total: usize,
@@ -201,6 +227,8 @@ impl Default for AutoTuneStatus {
             running: false,
             flavor: "zapret2".to_string(),
             mode: "presets".to_string(),
+            seed: None,
+            generation: 0,
             targets: vec!["youtube".to_string(), "discord".to_string()],
             current_index: 0,
             total: 0,

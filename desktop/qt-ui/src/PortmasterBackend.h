@@ -483,7 +483,7 @@ public:
     Q_INVOKABLE void exportFullBackup();
     Q_INVOKABLE void importFullBackup(const QString& json);
     Q_INVOKABLE void answerPromptWithRoute(const QString& promptId, const QString& appId, const QString& route);
-    Q_INVOKABLE void startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply, const QString& mode = QString());
+    Q_INVOKABLE void startZapretAutotune(const QString& flavor, bool youtube, bool discord, bool autoApply, const QString& mode, bool quic, bool voice);
     Q_INVOKABLE void stopZapretAutotune();
     Q_INVOKABLE void pollZapretAutotune();
 

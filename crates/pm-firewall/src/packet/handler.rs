@@ -727,6 +727,11 @@ impl HandlerCore {
         // dropped or blocked connection. Block and Drop always take absolute precedence.
         let verdict = pm_network::merge_verdicts(verdict, conn.verdict);
 
+        if !conn.inbound && conn.ip_protocol == pm_network::protocol::UDP
+            && matches!(verdict, Verdict::Accept | Verdict::RerouteToSplitTun)
+        {
+            self.env.observe_voice_discovery(conn, pkt);
+        }
         let permanent = conn.verdict_permanent;
         let pkt_verdict = match verdict {
             Verdict::Accept => {

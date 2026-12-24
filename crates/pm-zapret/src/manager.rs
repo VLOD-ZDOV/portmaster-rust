@@ -21,6 +21,14 @@ struct RunningChild {
     stderr_tail: Arc<Mutex<Vec<String>>>,
 }
 
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            self.kill_and_wait();
+        }
+    }
+}
+
 impl RunningChild {
     fn kill_and_wait(&mut self) {
         if let Err(error) = self.child.kill() {
@@ -101,6 +109,8 @@ struct ManagerInner {
     error: Option<String>,
 }
 
+type ApplistCache = HashMap<PathBuf, (u64, Option<std::time::SystemTime>, bool)>;
+
 /// Manages `nfqws2` / `winws2.exe` processes and tracks active PIDs for firewall exemption.
 pub struct ZapretManager {
     bin_dir: PathBuf,
@@ -109,7 +119,7 @@ pub struct ZapretManager {
     running: AtomicBool,
     inner: Mutex<ManagerInner>,
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    applist_probe_cache: Mutex<HashMap<PathBuf, (u64, Option<std::time::SystemTime>, bool)>>,
+    applist_probe_cache: Mutex<ApplistCache>,
 }
 
 impl ZapretManager {
@@ -195,9 +205,13 @@ impl ZapretManager {
     pub fn reapply_iptables(&self) {
         #[cfg(target_os = "linux")]
         {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.running && !guard.ipt_slots.is_empty() {
-                apply_slot_rules(&guard.ipt_slots);
+                if let Err(err) = apply_slot_rules(&guard.ipt_slots) {
+                    self.stop_locked(&mut guard);
+                    guard.error = Some(err.to_string());
+                    tracing::error!(%err, "failed to restore Zapret rules");
+                }
             }
         }
     }
@@ -234,10 +248,11 @@ impl ZapretManager {
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.error.clone())
+        self.inner.lock().ok().and_then(|g| g.error.clone())
+    }
+
+    pub(crate) fn record_error(&self, error: String) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
     }
 
     fn stop_locked(&self, guard: &mut ManagerInner) {
@@ -247,11 +262,14 @@ impl ZapretManager {
         guard.running = false;
         self.running.store(false, Ordering::Release);
         guard.slots.clear();
+        let had_rules = !guard.ipt_slots.is_empty();
         guard.ipt_slots.clear();
         if let Ok(mut pids) = self.active_pids.write() {
             pids.clear();
         }
-        cleanup_iptables();
+        if had_rules {
+            cleanup_iptables();
+        }
     }
 
     /// Stops all managed Zapret processes and removes Linux iptables rules.
@@ -260,14 +278,13 @@ impl ZapretManager {
         self.stop_locked(&mut guard);
     }
 
-    /// Expands `{LUA}` / `{FAKE}` placeholders in strategy arguments, drops `--blob=` args
-    /// whose target `.bin` file is missing, and writes hostlist / exclude files when needed.
+    /// Resolve engine resources before launch. Missing files invalidate the strategy.
     pub fn prepare_profile_args(
         &self,
         profile: &ZapretProfile,
         custom_hostlist: &[String],
         exclude_hostlist: &[String],
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let zapret2_data = self.data_dir.join("zapret").join("zapret2");
         let lua_dir = zapret2_data.join("lua");
         let fake_dir = zapret2_data.join("fake");
@@ -281,85 +298,28 @@ impl ZapretManager {
         let lua_prefix = ensure_sep(&lua_dir);
         let fake_prefix = ensure_sep(&fake_dir);
 
-        let mut missing_blobs: HashSet<String> = HashSet::new();
-        let mut expanded: Vec<String> = Vec::with_capacity(profile.args.len());
-
-        for arg in &profile.args {
-            let mut arg = arg
+        let mut expanded = Vec::with_capacity(profile.args.len());
+        for raw in &profile.args {
+            let mut arg = raw
                 .replace("{LUA}", &lua_prefix)
                 .replace("{FAKE}", &fake_prefix);
-
-            // Drop `--blob=name:@/path/file.bin` if the `.bin` file was not extracted,
-            // and normalize `--blob=name:@"path"` to `--blob=name:@path` for child argv.
-            if let Some(rest) = arg.strip_prefix("--blob=") {
-                if let Some((blob_name, target)) = rest.split_once(":@") {
-                    let clean_target = target.trim_matches('"');
-                    if !Path::new(clean_target).is_file() {
-                        tracing::warn!(
-                            profile = %profile.id,
-                            blob = blob_name,
-                            path = clean_target,
-                            "zapret: blob file missing; falling back to built-in fake blob"
-                        );
-                        missing_blobs.insert(blob_name.to_string());
-                        continue;
-                    }
-                    arg = format!("--blob={blob_name}:@{clean_target}");
-                }
+            if let Some((name, path)) = arg.strip_prefix("--blob=").and_then(|v| v.split_once(":@"))
+            {
+                let path = path.trim_matches('"');
+                crate::downloader::require_file(Path::new(path))?;
+                arg = format!("--blob={name}:@{path}");
             }
-            // Also drop `--lua-init=@/path/file.lua` if missing, and strip stray quotes.
-            if let Some(target) = arg.strip_prefix("--lua-init=@") {
-                let clean_target = target.trim_matches('"');
-                if !Path::new(clean_target).is_file() {
-                    tracing::warn!(
-                        profile = %profile.id,
-                        path = clean_target,
-                        "zapret: lua init script missing; omitting --lua-init"
-                    );
-                    continue;
-                }
-                arg = format!("--lua-init=@{clean_target}");
+            if let Some(path) = arg.strip_prefix("--lua-init=@") {
+                let path = path.trim_matches('"');
+                crate::downloader::require_file(Path::new(path))?;
+                arg = format!("--lua-init=@{path}");
             }
             expanded.push(arg);
         }
 
-        // Replace missing blob references with zapret2 built-in fake_default_* blobs.
-        if !missing_blobs.is_empty() {
-            for arg in &mut expanded {
-                for blob in &missing_blobs {
-                    let needle = format!("blob={blob}");
-                    if arg.contains(&needle) {
-                        let replacement = if blob.contains("quic") {
-                            "blob=fake_default_quic"
-                        } else {
-                            "blob=fake_default_tls"
-                        };
-                        tracing::warn!(
-                            profile = %profile.id,
-                            blob = %blob,
-                            replacement,
-                            "zapret: substituting missing blob in strategy argument"
-                        );
-                        *arg = arg.replace(&needle, replacement);
-                    }
-                    let pat_needle = format!("seqovl_pattern={blob}");
-                    if arg.contains(&pat_needle) {
-                        *arg = arg.replace(&pat_needle, "seqovl_pattern=fake_default_tls");
-                    }
-                }
-            }
-        }
-
         // Persist per-profile hostlist + global include/exclude hostlists to disk.
         let runtime_dir = self.data_dir.join("zapret").join("runtime");
-        let runtime_dir_ready = match std::fs::create_dir_all(&runtime_dir) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%error, path = %runtime_dir.display(), "zapret: failed to create runtime dir for hostlists");
-                false
-            }
-        };
-
+        std::fs::create_dir_all(&runtime_dir).map_err(|e| Error::Process(e.to_string()))?;
         let mut merged_hosts: Vec<String> = profile.hostlist.clone();
         for h in custom_hostlist {
             let t = h.trim();
@@ -367,20 +327,16 @@ impl ZapretManager {
                 merged_hosts.push(t.to_string());
             }
         }
-        let hostlist_file = if runtime_dir_ready && !merged_hosts.is_empty() {
+        let hostlist_file = if !merged_hosts.is_empty() {
             let p = runtime_dir.join(format!("hostlist-{}.txt", sanitize_id(&profile.id)));
-            match std::fs::write(&p, format!("{}\n", merged_hosts.join("\n"))) {
-                Ok(()) => Some(p),
-                Err(error) => {
-                    tracing::warn!(%error, path = %p.display(), "zapret: failed to write hostlist file");
-                    None
-                }
-            }
+            std::fs::write(&p, format!("{}\n", merged_hosts.join("\n")))
+                .map_err(|e| Error::Process(e.to_string()))?;
+            Some(p)
         } else {
             None
         };
 
-        let exclude_file = if runtime_dir_ready && !exclude_hostlist.is_empty() {
+        let exclude_file = if !exclude_hostlist.is_empty() {
             let clean: Vec<&str> = exclude_hostlist
                 .iter()
                 .map(|s| s.trim())
@@ -388,13 +344,9 @@ impl ZapretManager {
                 .collect();
             if !clean.is_empty() {
                 let p = runtime_dir.join("hostlist-exclude-custom.txt");
-                match std::fs::write(&p, format!("{}\n", clean.join("\n"))) {
-                    Ok(()) => Some(p),
-                    Err(error) => {
-                        tracing::warn!(%error, path = %p.display(), "zapret: failed to write exclude hostlist file");
-                        None
-                    }
-                }
+                std::fs::write(&p, format!("{}\n", clean.join("\n")))
+                    .map_err(|e| Error::Process(e.to_string()))?;
+                Some(p)
             } else {
                 None
             }
@@ -403,7 +355,6 @@ impl ZapretManager {
         };
 
         if hostlist_file.is_some() || exclude_file.is_some() {
-            let profile_has_hostlist = !profile.hostlist.is_empty();
             let mut with_lists: Vec<String> = Vec::with_capacity(expanded.len() + 8);
             for section in expanded.split(|a| a == "--new") {
                 if !with_lists.is_empty() {
@@ -413,25 +364,17 @@ impl ZapretManager {
                 if !section_supports_hostlist(section) {
                     continue;
                 }
-                let section_has_hostlist = section.iter().any(|a| {
-                    a.starts_with("--hostlist=")
-                        || a.starts_with("--hostlist-domains=")
-                        || a == "--hostlist"
-                        || a == "--hostlist-domains"
-                });
                 if let Some(ref hf) = hostlist_file {
-                    if profile_has_hostlist || section_has_hostlist {
-                        with_lists.push(format!("--hostlist={}", hf.display()));
-                    }
+                    with_lists.push(format!("--hostlist={}", hf.display()));
                 }
                 if let Some(ref ef) = exclude_file {
                     with_lists.push(format!("--hostlist-exclude={}", ef.display()));
                 }
             }
-            return with_lists;
+            return Ok(with_lists);
         }
 
-        expanded
+        Ok(expanded)
     }
 
     /// Builds `ciadpi` arguments enforcing loopback bind address/port, concurrency,
@@ -444,7 +387,7 @@ impl ZapretManager {
         allow_domain: bool,
         custom_hostlist: &[String],
         exclude_hostlist: &[String],
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let mut out = vec![
             "-i".to_string(),
             "127.0.0.1".to_string(),
@@ -464,8 +407,7 @@ impl ZapretManager {
             if arg.starts_with("--ip=") || arg.starts_with("--port=") {
                 continue;
             }
-            if (arg.starts_with("-i") && arg.len() > 2)
-                || (arg.starts_with("-p") && arg.len() > 2)
+            if (arg.starts_with("-i") && arg.len() > 2) || (arg.starts_with("-p") && arg.len() > 2)
             {
                 continue;
             }
@@ -530,16 +472,12 @@ impl ZapretManager {
         out.extend(global_flags);
 
         let runtime_dir = self.data_dir.join("zapret").join("runtime");
-        let runtime_dir_ready = match std::fs::create_dir_all(&runtime_dir) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%error, path = %runtime_dir.display(), "byedpi: failed to create runtime dir for hostlists");
-                false
-            }
-        };
-
+        std::fs::create_dir_all(&runtime_dir).map_err(|e| Error::Process(e.to_string()))?;
         // Expand `{DISCORD_UDP_FAKE}` to a generated 74-byte Discord IP Discovery packet file.
-        if group_tokens.iter().any(|t| t.contains("{DISCORD_UDP_FAKE}")) && runtime_dir_ready {
+        if group_tokens
+            .iter()
+            .any(|t| t.contains("{DISCORD_UDP_FAKE}"))
+        {
             let fake_path = runtime_dir.join("byedpi-discord-udp.bin");
             if !fake_path.is_file() {
                 let mut payload = [0u8; 74];
@@ -548,9 +486,7 @@ impl ZapretManager {
                 payload[2] = 0x00;
                 payload[3] = 0x46; // length = 70
                 payload[7] = 0x01; // synthetic SSRC
-                if let Err(error) = std::fs::write(&fake_path, payload) {
-                    tracing::warn!(%error, path = %fake_path.display(), "byedpi: failed to write Discord UDP fake payload");
-                }
+                std::fs::write(&fake_path, payload).map_err(|e| Error::Process(e.to_string()))?;
             }
             if fake_path.is_file() {
                 let path_str = fake_path.to_string_lossy();
@@ -567,22 +503,19 @@ impl ZapretManager {
             .map(|s| s.trim().trim_end_matches('.'))
             .filter(|s| !s.is_empty())
             .collect();
-        if runtime_dir_ready && !clean_excludes.is_empty() {
+        if !clean_excludes.is_empty() {
             let exclude_path = runtime_dir.join("byedpi-exclude.txt");
-            match std::fs::write(&exclude_path, format!("{}\n", clean_excludes.join("\n"))) {
-                Ok(()) => {
-                    out.push("-H".to_string());
-                    out.push(exclude_path.to_string_lossy().into_owned());
-                    out.push("-A".to_string());
-                    out.push("none".to_string());
-                }
-                Err(error) => {
-                    tracing::warn!(%error, path = %exclude_path.display(), "byedpi: failed to write exclude hostlist file");
-                }
-            }
+            std::fs::write(&exclude_path, format!("{}\n", clean_excludes.join("\n")))
+                .map_err(|e| Error::Process(e.to_string()))?;
+            out.extend([
+                "-H".into(),
+                exclude_path.to_string_lossy().into_owned(),
+                "-A".into(),
+                "none".into(),
+            ]);
         }
 
-        let hostlist_path = if runtime_dir_ready && !profile.hostlist.is_empty() {
+        let hostlist_path = if !profile.hostlist.is_empty() || !custom_hostlist.is_empty() {
             let mut merged: Vec<String> = Vec::new();
             for h in profile.hostlist.iter().chain(custom_hostlist.iter()) {
                 let t = h.trim().trim_end_matches('.');
@@ -591,14 +524,11 @@ impl ZapretManager {
                 }
             }
             if !merged.is_empty() {
-                let p = runtime_dir.join(format!("byedpi-hostlist-{}.txt", sanitize_id(&profile.id)));
-                match std::fs::write(&p, format!("{}\n", merged.join("\n"))) {
-                    Ok(()) => Some(p.to_string_lossy().into_owned()),
-                    Err(error) => {
-                        tracing::warn!(%error, path = %p.display(), "byedpi: failed to write hostlist file");
-                        None
-                    }
-                }
+                let p =
+                    runtime_dir.join(format!("byedpi-hostlist-{}.txt", sanitize_id(&profile.id)));
+                std::fs::write(&p, format!("{}\n", merged.join("\n")))
+                    .map_err(|e| Error::Process(e.to_string()))?;
+                Some(p.to_string_lossy().into_owned())
             } else {
                 None
             }
@@ -633,7 +563,7 @@ impl ZapretManager {
             out.extend(group_tokens);
         }
 
-        out
+        Ok(out)
     }
 
     /// Flowseal's `blobs.lua` resolves `*.bin` relative to the working directory,
@@ -659,9 +589,7 @@ impl ZapretManager {
         tag: &str,
     ) -> Result<RunningChild> {
         let mut cmd = Command::new(binary);
-        cmd.args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -671,9 +599,9 @@ impl ZapretManager {
         if let Some(wd) = work_dir {
             cmd.current_dir(wd);
         }
-        let mut child = cmd.spawn().map_err(|e| {
-            Error::Process(format!("failed to start {}: {e}", binary.display()))
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::Process(format!("failed to start {}: {e}", binary.display())))?;
         let pid = child.id();
         let label = tag.to_string();
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
@@ -681,7 +609,10 @@ impl ZapretManager {
             let lbl = label.clone();
             let tail_buf = Arc::clone(&stderr_tail);
             thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+                for line in BufReader::new(stdout)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                {
                     tracing::debug!(target: "zapret", %lbl, pid, "{line}");
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
@@ -698,7 +629,10 @@ impl ZapretManager {
         if let Some(stderr) = child.stderr.take() {
             let tail_buf = Arc::clone(&stderr_tail);
             thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                for line in BufReader::new(stderr)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                {
                     tracing::warn!(target: "zapret", %label, pid, "{line}");
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
@@ -725,7 +659,7 @@ impl ZapretManager {
         slot: &SlotSpec,
         custom_hostlist: &[String],
         exclude_hostlist: &[String],
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let mut args = Vec::new();
         let has_wf = slot
             .profile
@@ -743,12 +677,8 @@ impl ZapretManager {
                 args.push(format!("--wf-udp-out={}", slot.profile.udp_ports));
             }
         }
-        args.extend(self.prepare_profile_args(
-            &slot.profile,
-            custom_hostlist,
-            exclude_hostlist,
-        ));
-        args
+        args.extend(self.prepare_profile_args(&slot.profile, custom_hostlist, exclude_hostlist)?);
+        Ok(args)
     }
 
     /// Combines disabled-app exclusions, per-app strategy slots, and the optional global
@@ -760,7 +690,7 @@ impl ZapretManager {
         disabled_processes: &[String],
         custom_hostlist: &[String],
         exclude_hostlist: &[String],
-    ) -> (Vec<String>, Vec<SlotSpec>) {
+    ) -> Result<(Vec<String>, Vec<SlotSpec>)> {
         let global_slot = slots.iter().find(|s| s.is_global).cloned();
         let mut per_app_slots: Vec<SlotSpec> = Vec::new();
         for s in slots {
@@ -779,7 +709,7 @@ impl ZapretManager {
         }
 
         if global_slot.is_none() && per_app_slots.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let normalized_disabled: Vec<String> = {
@@ -793,13 +723,12 @@ impl ZapretManager {
             v
         };
 
-        if per_app_slots.is_empty()
-            && global_slot.is_some()
-            && normalized_disabled.is_empty()
+        if let Some(gs) = global_slot
+            .as_ref()
+            .filter(|_| per_app_slots.is_empty() && normalized_disabled.is_empty())
         {
-            let gs = global_slot.unwrap();
-            let args = self.build_windows_single_args(&gs, custom_hostlist, exclude_hostlist);
-            return (args, vec![gs]);
+            let args = self.build_windows_single_args(gs, custom_hostlist, exclude_hostlist)?;
+            return Ok((args, vec![gs.clone()]));
         }
 
         // Prepare each slot independently so per-profile hostlists and placeholders resolve cleanly.
@@ -826,7 +755,7 @@ impl ZapretManager {
 
         for slot in &ordered_slots {
             let prepared =
-                self.prepare_profile_args(&slot.profile, custom_hostlist, exclude_hostlist);
+                self.prepare_profile_args(&slot.profile, custom_hostlist, exclude_hostlist)?;
             let has_wf = prepared
                 .iter()
                 .any(|a| a.starts_with("--wf-tcp") || a.starts_with("--wf-udp"));
@@ -860,8 +789,7 @@ impl ZapretManager {
                     }
                     if let Some(val) = take_opt_val(&arg, "--blob", &mut iter) {
                         if let Some((bname, bspec)) = val.split_once(':') {
-                            let chosen =
-                                register_blob(&mut blobs, bname, bspec, slot.slot);
+                            let chosen = register_blob(&mut blobs, bname, bspec, slot.slot);
                             if chosen != bname {
                                 blob_renames.push((bname.to_string(), chosen));
                             }
@@ -930,8 +858,10 @@ impl ZapretManager {
 
             // winws2 rejects duplicate template names, and multiple slots often
             // share the same strategy profile/templates. Rename collisions per slot.
-            let declared: Vec<Option<String>> =
-                kept_sections.iter().map(|s| section_template_name(s)).collect();
+            let declared: Vec<Option<String>> = kept_sections
+                .iter()
+                .map(|s| section_template_name(s))
+                .collect();
             let slot_names: HashSet<String> = declared.iter().flatten().cloned().collect();
             let mut seen_declared: HashSet<String> = HashSet::new();
             let mut template_renames: Vec<(String, String)> = Vec::new();
@@ -1015,7 +945,9 @@ impl ZapretManager {
 
         if global_slot.is_some() && !normalized_disabled.is_empty() {
             let path = runtime_dir.join("applist-disabled.txt");
-            if let Err(error) = std::fs::write(&path, format!("{}\n", normalized_disabled.join("\n"))) {
+            if let Err(error) =
+                std::fs::write(&path, format!("{}\n", normalized_disabled.join("\n")))
+            {
                 tracing::warn!(%error, path = %path.display(), "zapret: failed to write disabled applist file");
             } else {
                 args.push(format!("--applist=pm_disabled:@{}", path.to_string_lossy()));
@@ -1108,7 +1040,7 @@ impl ZapretManager {
             args.extend(sec);
         }
 
-        (args, effective_slots)
+        Ok((args, effective_slots))
     }
 
     /// Starts Zapret for the given active slots.
@@ -1171,7 +1103,7 @@ impl ZapretManager {
                     false,
                     custom_hostlist,
                     exclude_hostlist,
-                );
+                )?;
                 let work_dir = binary.parent();
                 match self.spawn_binary(&binary, work_dir, &args, &spec.profile.id) {
                     Ok(rc) => {
@@ -1243,11 +1175,6 @@ impl ZapretManager {
         #[cfg(target_os = "linux")]
         {
             let _ = disabled_processes;
-            if flavor == ZapretFlavor::Flowseal {
-                return Err(Error::InvalidRequest(
-                    "Flowseal zapret only supports Windows".into(),
-                ));
-            }
             let mut ipt_slots = Vec::with_capacity(slots.len());
             let mut spawned_children = Vec::new();
             let mut slot_infos = Vec::new();
@@ -1261,8 +1188,13 @@ impl ZapretManager {
                     &spec.profile,
                     custom_hostlist,
                     exclude_hostlist,
-                ));
-                match self.spawn_binary(&binary, None, &args, &spec.profile.id) {
+                )?);
+                match self.spawn_binary(
+                    &binary,
+                    Some(&self.work_dir_for(flavor, &binary)),
+                    &args,
+                    &spec.profile.id,
+                ) {
                     Ok(rc) => {
                         let pid = rc.pid;
                         pids_set.insert(pid);
@@ -1296,7 +1228,6 @@ impl ZapretManager {
             if let Ok(mut pids) = self.active_pids.write() {
                 *pids = pids_set;
             }
-            apply_slot_rules(&ipt_slots);
 
             // Verify children stay alive past initial startup (catches SIGSEGV / bad args / missing files).
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -1310,6 +1241,9 @@ impl ZapretManager {
                     startup_err = Some(format_exit_error(lbl, status, &ch.stderr_tail));
                     break;
                 }
+            }
+            if startup_err.is_none() {
+                startup_err = apply_slot_rules(&ipt_slots).err().map(|e| e.to_string());
             }
             if let Some(err_msg) = startup_err {
                 for mut ch in spawned_children {
@@ -1348,7 +1282,7 @@ impl ZapretManager {
                     disabled_processes,
                     custom_hostlist,
                     exclude_hostlist,
-                );
+                )?;
                 if built_args.is_empty() || active.is_empty() {
                     return Ok(());
                 }
@@ -1363,7 +1297,7 @@ impl ZapretManager {
                     return Ok(());
                 };
                 let built_args =
-                    self.build_windows_single_args(global_slot, custom_hostlist, exclude_hostlist);
+                    self.build_windows_single_args(global_slot, custom_hostlist, exclude_hostlist)?;
                 (
                     built_args,
                     vec![global_slot.clone()],
@@ -1423,13 +1357,15 @@ impl ZapretManager {
         &self,
         profile: &ZapretProfile,
         allow_domain: bool,
+        includes: &[String],
+        excludes: &[String],
     ) -> Result<(RunningChildHandle, u16)> {
-        let binary = byedpi_binary_path(&self.bin_dir).ok_or_else(|| {
-            Error::Process("ByeDPI binary (ciadpi) is not installed".into())
-        })?;
+        let binary = byedpi_binary_path(&self.bin_dir)
+            .ok_or_else(|| Error::Process("ByeDPI binary (ciadpi) is not installed".into()))?;
         let used = HashSet::new();
         let port = allocate_loopback_port(0, &used)?;
-        let args = self.prepare_byedpi_args(profile, port, 128, allow_domain, &[], &[]);
+        let args =
+            self.prepare_byedpi_args(profile, port, 2048, allow_domain, includes, excludes)?;
         let mut rc = self.spawn_binary(&binary, binary.parent(), &args, "byedpi-autotune")?;
         let pid = rc.pid;
         if let Ok(mut pids) = self.active_pids.write() {
@@ -1461,6 +1397,8 @@ impl ZapretManager {
         &self,
         flavor: ZapretFlavor,
         profile: &ZapretProfile,
+        includes: &[String],
+        excludes: &[String],
     ) -> Result<RunningChildHandle> {
         let binary = match flavor {
             ZapretFlavor::ByeDpi => {
@@ -1468,12 +1406,10 @@ impl ZapretManager {
                     "use spawn_byedpi_autotune_candidate for ByeDPI".into(),
                 ));
             }
-            ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir).ok_or_else(|| {
-                Error::Process("zapret2 binary is not installed".into())
-            })?,
-            ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir).ok_or_else(|| {
-                Error::Process("Flowseal zapret binary is not installed".into())
-            })?,
+            ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir)
+                .ok_or_else(|| Error::Process("zapret2 binary is not installed".into()))?,
+            ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir)
+                .ok_or_else(|| Error::Process("Flowseal zapret binary is not installed".into()))?,
         };
 
         let mut args = Vec::new();
@@ -1499,7 +1435,7 @@ impl ZapretManager {
                 }
             }
         }
-        args.extend(self.prepare_profile_args(profile, &[], &[]));
+        args.extend(self.prepare_profile_args(profile, includes, excludes)?);
 
         let work_dir = self.work_dir_for(flavor, &binary);
         let rc = self.spawn_binary(&binary, Some(&work_dir), &args, "autotune")?;
@@ -1565,7 +1501,12 @@ impl ZapretManager {
             cleanup_iptables();
         } else if !exited.is_empty() {
             #[cfg(target_os = "linux")]
-            apply_slot_rules(&guard.ipt_slots);
+            if !guard.ipt_slots.is_empty() {
+                if let Err(err) = apply_slot_rules(&guard.ipt_slots) {
+                    self.stop_locked(&mut guard);
+                    guard.error = Some(err.to_string());
+                }
+            }
         }
         drop(guard);
         (exited, dead_slots)
@@ -1610,7 +1551,13 @@ impl Drop for RunningChildHandle {
 
 fn sanitize_id(raw: &str) -> String {
     raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -1667,9 +1614,14 @@ fn wait_for_tcp_ready(
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Ok(Some(status)) = rc.child.try_wait() {
-            return Err(Error::Process(format_exit_error(label, status, &rc.stderr_tail)));
+            return Err(Error::Process(format_exit_error(
+                label,
+                status,
+                &rc.stderr_tail,
+            )));
         }
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80)).is_ok() {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80)).is_ok()
+        {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
@@ -1686,14 +1638,22 @@ pub(crate) fn byedpi_is_global_value_flag(tok: &str) -> bool {
     matches!(
         tok,
         "-T" | "--timeout"
-            | "-L" | "--auto-mode"
-            | "-u" | "--cache-ttl"
-            | "-b" | "--buf-size"
-            | "-g" | "--def-ttl"
-            | "-x" | "--debug"
-            | "-w" | "--pidfile"
-            | "-y" | "--cache-dump"
-            | "-I" | "--conn-ip"
+            | "-L"
+            | "--auto-mode"
+            | "-u"
+            | "--cache-ttl"
+            | "-b"
+            | "--buf-size"
+            | "-g"
+            | "--def-ttl"
+            | "-x"
+            | "--debug"
+            | "-w"
+            | "--pidfile"
+            | "-y"
+            | "--cache-dump"
+            | "-I"
+            | "--conn-ip"
     )
 }
 
@@ -1725,7 +1685,8 @@ fn split_byedpi_groups(tokens: &[String]) -> Vec<(Vec<String>, Vec<String>)> {
     while i < tokens.len() {
         let tok = &tokens[i];
         let is_auto_separate = tok == "-A" || tok == "--auto";
-        let is_auto_attached = tok.starts_with("--auto=") || (tok.starts_with("-A") && tok.len() > 2);
+        let is_auto_attached =
+            tok.starts_with("--auto=") || (tok.starts_with("-A") && tok.len() > 2);
         if is_auto_separate || is_auto_attached {
             if !cur_sep.is_empty() || !cur_body.is_empty() {
                 groups.push((cur_sep, cur_body));
@@ -1809,7 +1770,12 @@ fn section_supports_hostlist(section: &[String]) -> bool {
                 .split(',')
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
-                .all(|p| matches!(p.as_str(), "discord" | "stun" | "wireguard" | "dht" | "bittorrent"));
+                .all(|p| {
+                    matches!(
+                        p.as_str(),
+                        "discord" | "stun" | "wireguard" | "dht" | "bittorrent"
+                    )
+                });
             if all_non_sni && !l7.trim().is_empty() {
                 return false;
             }
@@ -1996,12 +1962,7 @@ fn rename_template_refs(sections: &mut [Vec<String>], renames: &[(String, String
 }
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
-fn register_blob(
-    blobs: &mut Vec<(String, String)>,
-    name: &str,
-    spec: &str,
-    slot: u8,
-) -> String {
+fn register_blob(blobs: &mut Vec<(String, String)>, name: &str, spec: &str, slot: u8) -> String {
     if let Some((_, existing_spec)) = blobs.iter().find(|(n, _)| n == name) {
         if existing_spec == spec {
             return name.to_string();
@@ -2047,11 +2008,8 @@ fn rewrite_blob_ref_in_arg(arg: &str, old_name: &str, new_name: &str) -> String 
         let mut out = String::with_capacity(current.len());
         let mut rest = current.as_str();
         while let Some(idx) = rest.find(&needle) {
-            let prefix_ok = idx == 0
-                || matches!(
-                    rest.as_bytes()[idx - 1],
-                    b':' | b',' | b'=' | b' ' | b'\t'
-                );
+            let prefix_ok =
+                idx == 0 || matches!(rest.as_bytes()[idx - 1], b':' | b',' | b'=' | b' ' | b'\t');
             let after_idx = idx + needle.len();
             let suffix_ok = after_idx == rest.len()
                 || matches!(rest.as_bytes()[after_idx], b':' | b',' | b' ' | b'\t');
@@ -2073,6 +2031,76 @@ fn rewrite_blob_ref_in_arg(arg: &str, old_name: &str, new_name: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_resources_fail_instead_of_substituting_another_blob() {
+        let temp = std::env::temp_dir().join(format!("pm-resources-{}", std::process::id()));
+        let mgr = ZapretManager::new(
+            temp.join("bin"),
+            temp.join("data"),
+            Arc::new(RwLock::new(HashSet::new())),
+        );
+        let mut profile = crate::presets::builtin_zapret2_profiles().remove(0);
+        for arg in [
+            "--lua-init=@{LUA}missing.lua",
+            "--blob=test:@{FAKE}missing.bin",
+        ] {
+            profile.args = vec![arg.into()];
+            assert!(mgr.prepare_profile_args(&profile, &[], &[]).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires NFQWS2 and PM_DATA_DIR with zapret2 Lua and blob resources"]
+    fn native_presets_dry_run() {
+        let root = std::env::temp_dir().join(format!("pm-native-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("zapret")).unwrap();
+        let src = PathBuf::from(std::env::var("PM_DATA_DIR").unwrap()).join("zapret/zapret2");
+        std::os::unix::fs::symlink(src, root.join("zapret/zapret2")).unwrap();
+        let mgr = ZapretManager::new(
+            root.join("bin"),
+            root.clone(),
+            Arc::new(RwLock::new(HashSet::new())),
+        );
+        let mut profiles = crate::presets::builtin_zapret2_profiles();
+        let mut search = crate::search::Search::new(1234, &profiles);
+        let ranked = profiles
+            .iter()
+            .map(|p| crate::autotune::failed_candidate(p, p.flavor, String::new(), 8))
+            .collect::<Vec<_>>();
+        for generation in 1..=crate::search::GENERATIONS {
+            profiles.extend(search.generate(&ranked, generation));
+        }
+        for profile in &profiles {
+            let args = mgr
+                .prepare_profile_args(profile, &["example.com".into()], &["skip.example".into()])
+                .unwrap();
+            let out = std::process::Command::new(std::env::var("NFQWS2").unwrap())
+                .args(["--dry-run", "--qnum=17299"])
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {} {}",
+                profile.id,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        println!("{} zapret2 profiles passed", profiles.len());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builtin_port_metadata_matches_runtime_filters() {
+        for profile in crate::presets::builtin_zapret2_profiles() {
+            let (tcp, udp) = crate::extract_ports_from_args(&profile.args);
+            assert_eq!(profile.tcp_ports, tcp, "{}", profile.id);
+            assert_eq!(profile.udp_ports, udp, "{}", profile.id);
+        }
+    }
 
     #[test]
     fn hostlist_not_injected_into_discord_voice_or_ipset_sections() {
@@ -2107,7 +2135,9 @@ mod tests {
             builtin: true,
             source_file: None,
         };
-        let args = mgr.prepare_profile_args(&discord_prof, &["example.com".into()], &[]);
+        let args = mgr
+            .prepare_profile_args(&discord_prof, &["example.com".into()], &[])
+            .unwrap();
         let sections: Vec<&[String]> = args.split(|a| a == "--new").collect();
         assert_eq!(sections.len(), 3);
         assert!(sections[0].iter().any(|a| a.starts_with("--hostlist=")));
@@ -2131,10 +2161,12 @@ mod tests {
             builtin: true,
             source_file: None,
         };
-        let args2 = mgr.prepare_profile_args(&ipset_prof, &["example.com".into()], &[]);
+        let args2 = mgr
+            .prepare_profile_args(&ipset_prof, &["example.com".into()], &[])
+            .unwrap();
         assert!(!args2.iter().any(|a| a.starts_with("--hostlist=")));
 
-        // Catch-all global strategy must NOT be narrowed by custom_hostlist,
+        // Custom include lists also apply to otherwise unscoped TCP sections,
         // while exclude_hostlist still applies.
         let global_prof = ZapretProfile {
             id: "zapret2-global".into(),
@@ -2153,12 +2185,14 @@ mod tests {
             builtin: true,
             source_file: None,
         };
-        let args3 = mgr.prepare_profile_args(
-            &global_prof,
-            &["custom.example".into()],
-            &["excluded.example".into()],
-        );
-        assert!(!args3.iter().any(|a| a.starts_with("--hostlist=")));
+        let args3 = mgr
+            .prepare_profile_args(
+                &global_prof,
+                &["custom.example".into()],
+                &["excluded.example".into()],
+            )
+            .unwrap();
+        assert!(args3.iter().any(|a| a.starts_with("--hostlist=")));
         assert!(args3.iter().any(|a| a.starts_with("--hostlist-exclude=")));
         // Two-token `--filter-tcp 443` must remain adjacent (not split by injection).
         let pos = args3.iter().position(|a| a == "--filter-tcp").unwrap();
@@ -2192,15 +2226,28 @@ mod tests {
             builtin: true,
             source_file: None,
         };
-        let args4 = mgr.prepare_profile_args(&flowseal_hl_prof, &["extra.example".into()], &[]);
-        assert!(args4.iter().any(|a| a.starts_with("--hostlist=") && a.contains("hostlist-flowseal-hl.txt")));
-        assert!(args4.iter().any(|a| a.starts_with("--lua-init=@") && !a.contains('"')));
-        assert!(args4.iter().any(|a| a.starts_with("--blob=b1:@") && !a.contains('"')));
+        let args4 = mgr
+            .prepare_profile_args(&flowseal_hl_prof, &["extra.example".into()], &[])
+            .unwrap();
+        assert!(args4
+            .iter()
+            .any(|a| a.starts_with("--hostlist=") && a.contains("hostlist-flowseal-hl.txt")));
+        assert!(args4
+            .iter()
+            .any(|a| a.starts_with("--lua-init=@") && !a.contains('"')));
+        assert!(args4
+            .iter()
+            .any(|a| a.starts_with("--blob=b1:@") && !a.contains('"')));
 
         let _ = std::fs::remove_dir_all(&temp);
     }
 
-    fn make_test_profile(id: &str, args: Vec<&str>, tcp_ports: &str, udp_ports: &str) -> ZapretProfile {
+    fn make_test_profile(
+        id: &str,
+        args: Vec<&str>,
+        tcp_ports: &str,
+        udp_ports: &str,
+    ) -> ZapretProfile {
         ZapretProfile {
             id: id.into(),
             name: id.into(),
@@ -2218,7 +2265,8 @@ mod tests {
 
     #[test]
     fn windows_applist_builds_combined_command_with_disabled_per_app_stopper_and_global() {
-        let temp = std::env::temp_dir().join(format!("pm-zapret-win-applist-{}", std::process::id()));
+        let temp =
+            std::env::temp_dir().join(format!("pm-zapret-win-applist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let mgr = ZapretManager::new(
             temp.join("bin"),
@@ -2291,29 +2339,65 @@ mod tests {
             process_names: vec!["firefox.exe".into()],
         };
 
-        let (args, active) = mgr.build_windows_applist_args(
-            &[global_slot, slot1, slot2],
-            &["curl.exe".into(), "Steam.exe".into()],
-            &[],
-            &[],
-        );
+        let (args, active) = mgr
+            .build_windows_applist_args(
+                &[global_slot, slot1, slot2],
+                &["curl.exe".into(), "Steam.exe".into()],
+                &[],
+                &[],
+            )
+            .unwrap();
 
         assert_eq!(active.len(), 3);
-        assert_eq!(args.iter().filter(|a| a.as_str() == "--wf-tcp-out=443,8443,80").count(), 1);
-        assert_eq!(args.iter().filter(|a| a.as_str() == "--wf-udp-out=50000-50100,443").count(), 1);
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == "--wf-tcp-out=443,8443,80")
+                .count(),
+            1
+        );
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == "--wf-udp-out=50000-50100,443")
+                .count(),
+            1
+        );
 
         // Preamble order: `@file` lua-init before inline, applists before first --new.
         let first_new = args.iter().position(|a| a == "--new").unwrap();
-        let file_lua = args.iter().position(|a| a.starts_with("--lua-init=@")).unwrap();
-        let inline_lua = args.iter().position(|a| a == "--lua-init=inline_g = 1").unwrap();
+        let file_lua = args
+            .iter()
+            .position(|a| a.starts_with("--lua-init=@"))
+            .unwrap();
+        let inline_lua = args
+            .iter()
+            .position(|a| a == "--lua-init=inline_g = 1")
+            .unwrap();
         assert!(file_lua < inline_lua && inline_lua < first_new);
-        assert_eq!(args.iter().filter(|a| a.starts_with("--applist=")).count(), 3);
-        assert!(args.iter().take(first_new).filter(|a| a.starts_with("--applist=")).count() == 3);
+        assert_eq!(
+            args.iter().filter(|a| a.starts_with("--applist=")).count(),
+            3
+        );
+        assert!(
+            args.iter()
+                .take(first_new)
+                .filter(|a| a.starts_with("--applist="))
+                .count()
+                == 3
+        );
 
         // Blob collision renamed in slot 2 while same-spec duplicate in slot 1 stayed deduplicated.
-        assert!(args.iter().any(|a| a.starts_with("--blob=shared:@") && a.contains("tls.bin")));
-        assert!(args.iter().any(|a| a.starts_with("--blob=shared_s2:@") && a.contains("quic.bin")));
-        assert_eq!(args.iter().filter(|a| a.starts_with("--blob=shared:")).count(), 1);
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--blob=shared:@") && a.contains("tls.bin")));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--blob=shared_s2:@") && a.contains("quic.bin")));
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("--blob=shared:"))
+                .count(),
+            1
+        );
 
         let runtime_dir = temp.join("data/zapret/runtime");
         assert_eq!(
@@ -2337,10 +2421,15 @@ mod tests {
         assert!(sections[2].contains(&"--name=voice".to_string()));
         assert!(sections[2].contains(&"--filter-applist=pm_slot_1".to_string()));
         assert!(sections[3].contains(&"--filter-applist=pm_slot_2".to_string()));
-        assert!(sections[3].contains(&"--lua-desync=fake:blob=shared_s2:seqovl_pattern=shared_s2".to_string()));
+        assert!(sections[3]
+            .contains(&"--lua-desync=fake:blob=shared_s2:seqovl_pattern=shared_s2".to_string()));
         assert_eq!(sections[4], &["--filter-applist=pm_slot_1,pm_slot_2"]);
-        assert!(!sections[5].iter().any(|a| a.starts_with("--filter-applist")));
-        assert!(!sections[6].iter().any(|a| a.starts_with("--filter-applist")));
+        assert!(!sections[5]
+            .iter()
+            .any(|a| a.starts_with("--filter-applist")));
+        assert!(!sections[6]
+            .iter()
+            .any(|a| a.starts_with("--filter-applist")));
 
         let _ = std::fs::remove_dir_all(&temp);
     }
@@ -2374,16 +2463,18 @@ mod tests {
             is_global: global,
             process_names: procs,
         };
-        let (args, _) = mgr.build_windows_applist_args(
-            &[
-                make_slot(1, "discord", false, vec!["discord.exe".into()]),
-                make_slot(2, "firefox", false, vec!["firefox.exe".into()]),
-                make_slot(0, "global", true, Vec::new()),
-            ],
-            &[],
-            &[],
-            &[],
-        );
+        let (args, _) = mgr
+            .build_windows_applist_args(
+                &[
+                    make_slot(1, "discord", false, vec!["discord.exe".into()]),
+                    make_slot(2, "firefox", false, vec!["firefox.exe".into()]),
+                    make_slot(0, "global", true, Vec::new()),
+                ],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
         let templates: Vec<&str> = args
             .iter()
             .filter_map(|a| a.strip_prefix("--template="))
@@ -2391,7 +2482,11 @@ mod tests {
         let mut unique = templates.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(templates.len(), unique.len(), "duplicate template names: {templates:?}");
+        assert_eq!(
+            templates.len(),
+            unique.len(),
+            "duplicate template names: {templates:?}"
+        );
         assert_eq!(templates, vec!["i", "h", "i_s2", "h_s2", "i_s0", "h_s0"]);
         assert!(args.contains(&"--import=i".to_string()));
         assert!(args.contains(&"--import=h".to_string()));
@@ -2409,7 +2504,8 @@ mod tests {
 
     #[test]
     fn windows_applist_global_only_without_overrides_emits_no_applist_flags() {
-        let temp = std::env::temp_dir().join(format!("pm-zapret-win-globalonly-{}", std::process::id()));
+        let temp =
+            std::env::temp_dir().join(format!("pm-zapret-win-globalonly-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let mgr = ZapretManager::new(
             temp.join("bin"),
@@ -2428,7 +2524,9 @@ mod tests {
             is_global: true,
             process_names: Vec::new(),
         };
-        let (args, active) = mgr.build_windows_applist_args(&[global_slot], &[], &[], &[]);
+        let (args, active) = mgr
+            .build_windows_applist_args(&[global_slot], &[], &[], &[])
+            .unwrap();
         assert_eq!(active.len(), 1);
         assert!(!args.iter().any(|a| a.contains("applist")));
         assert!(args.contains(&"--wf-tcp-out=443".to_string()));
@@ -2439,7 +2537,8 @@ mod tests {
 
     #[test]
     fn windows_applist_per_app_only_without_global_has_no_stopper_and_strips_ctrack_disable() {
-        let temp = std::env::temp_dir().join(format!("pm-zapret-win-perapponly-{}", std::process::id()));
+        let temp =
+            std::env::temp_dir().join(format!("pm-zapret-win-perapponly-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let mgr = ZapretManager::new(
             temp.join("bin"),
@@ -2450,7 +2549,11 @@ mod tests {
             slot: 1,
             profile: make_test_profile(
                 "app-prof",
-                vec!["--ctrack-disable", "--filter-tcp=443", "--lua-desync=multisplit"],
+                vec![
+                    "--ctrack-disable",
+                    "--filter-tcp=443",
+                    "--lua-desync=multisplit",
+                ],
                 "443",
                 "",
             ),
@@ -2465,12 +2568,9 @@ mod tests {
             is_global: false,
             process_names: Vec::new(),
         };
-        let (args, active) = mgr.build_windows_applist_args(
-            &[slot1, empty_proc_slot],
-            &["curl.exe".into()],
-            &[],
-            &[],
-        );
+        let (args, active) = mgr
+            .build_windows_applist_args(&[slot1, empty_proc_slot], &["curl.exe".into()], &[], &[])
+            .unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].slot, 1);
         assert!(!args.iter().any(|a| a.contains("--ctrack-disable")));
@@ -2484,11 +2584,19 @@ mod tests {
     #[test]
     fn rewrite_blob_ref_respects_identifier_boundaries() {
         assert_eq!(
-            rewrite_blob_ref_in_arg("--lua-desync=fake:blob=fake_tls:blob=fake_tls_extra", "fake_tls", "fake_tls_s1"),
+            rewrite_blob_ref_in_arg(
+                "--lua-desync=fake:blob=fake_tls:blob=fake_tls_extra",
+                "fake_tls",
+                "fake_tls_s1"
+            ),
             "--lua-desync=fake:blob=fake_tls_s1:blob=fake_tls_extra"
         );
         assert_eq!(
-            rewrite_blob_ref_in_arg("--lua-desync=multisplit:seqovl_pattern=b1,foo", "b1", "b1_s2"),
+            rewrite_blob_ref_in_arg(
+                "--lua-desync=multisplit:seqovl_pattern=b1,foo",
+                "b1",
+                "b1_s2"
+            ),
             "--lua-desync=multisplit:seqovl_pattern=b1_s2,foo"
         );
     }
@@ -2507,10 +2615,8 @@ mod tests {
 
     #[test]
     fn prepare_byedpi_args_enforces_bind_excludes_and_hostlist() {
-        let temp = std::env::temp_dir().join(format!(
-            "pm-zapret-byedpi-args-{}",
-            std::process::id()
-        ));
+        let temp =
+            std::env::temp_dir().join(format!("pm-zapret-byedpi-args-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let mgr = ZapretManager::new(
             temp.join("bin"),
@@ -2523,15 +2629,29 @@ mod tests {
             flavor: ZapretFlavor::ByeDpi,
             description: String::new(),
             args: vec![
-                "-i".into(), "0.0.0.0".into(),
+                "-i".into(),
+                "0.0.0.0".into(),
                 "--port=9999".into(),
-                "-T".into(), "2".into(),
-                "-L".into(), "3".into(),
-                "-K".into(), "u".into(), "-a".into(), "3".into(),
-                "-A".into(), "none".into(),
-                "-K".into(), "t,h".into(), "-s".into(), "1+s".into(),
-                "-A".into(), "torst,ssl_err".into(),
-                "-K".into(), "t,h".into(), "-o".into(), "1+s".into(),
+                "-T".into(),
+                "2".into(),
+                "-L".into(),
+                "3".into(),
+                "-K".into(),
+                "u".into(),
+                "-a".into(),
+                "3".into(),
+                "-A".into(),
+                "none".into(),
+                "-K".into(),
+                "t,h".into(),
+                "-s".into(),
+                "1+s".into(),
+                "-A".into(),
+                "torst,ssl_err".into(),
+                "-K".into(),
+                "t,h".into(),
+                "-o".into(),
+                "1+s".into(),
             ],
             tcp_ports: "443".into(),
             udp_ports: "19294-19344".into(),
@@ -2540,15 +2660,20 @@ mod tests {
             builtin: true,
             source_file: None,
         };
-        let args = mgr.prepare_byedpi_args(
-            &profile,
-            10815,
-            512,
-            false,
-            &["discordapp.net".into()],
-            &["local.bank".into()],
+        let args = mgr
+            .prepare_byedpi_args(
+                &profile,
+                10815,
+                512,
+                false,
+                &["discordapp.net".into()],
+                &["local.bank".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            &args[..7],
+            &["-i", "127.0.0.1", "-p", "10815", "-c", "512", "-N"]
         );
-        assert_eq!(&args[..7], &["-i", "127.0.0.1", "-p", "10815", "-c", "512", "-N"]);
         assert!(!args.iter().any(|a| a == "0.0.0.0" || a == "--port=9999"));
         // Global flags precede the injected exclude rule.
         assert_eq!(&args[7..11], &["-T", "2", "-L", "3"]);
@@ -2578,10 +2703,8 @@ mod tests {
 
     #[test]
     fn prepare_byedpi_args_expands_discord_udp_fake_token() {
-        let temp = std::env::temp_dir().join(format!(
-            "pm-zapret-discord-udp-fake-{}",
-            std::process::id()
-        ));
+        let temp =
+            std::env::temp_dir().join(format!("pm-zapret-discord-udp-fake-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let mgr = ZapretManager::new(
             temp.join("bin"),
@@ -2594,12 +2717,18 @@ mod tests {
             flavor: ZapretFlavor::ByeDpi,
             description: String::new(),
             args: vec![
-                "-K".into(), "u".into(),
-                "-a".into(), "6".into(),
-                "-t".into(), "8".into(),
-                "-l".into(), "{DISCORD_UDP_FAKE}".into(),
-                "-A".into(), "none".into(),
-                "-s".into(), "1+s".into(),
+                "-K".into(),
+                "u".into(),
+                "-a".into(),
+                "6".into(),
+                "-t".into(),
+                "8".into(),
+                "-l".into(),
+                "{DISCORD_UDP_FAKE}".into(),
+                "-A".into(),
+                "none".into(),
+                "-s".into(),
+                "1+s".into(),
             ],
             tcp_ports: "443".into(),
             udp_ports: "19294-19344,50000-65535".into(),
@@ -2608,7 +2737,9 @@ mod tests {
             builtin: true,
             source_file: None,
         };
-        let args = mgr.prepare_byedpi_args(&profile, 10810, 512, false, &[], &[]);
+        let args = mgr
+            .prepare_byedpi_args(&profile, 10810, 512, false, &[], &[])
+            .unwrap();
         assert!(!args.iter().any(|a| a.contains("{DISCORD_UDP_FAKE}")));
         let fake_file = temp.join("data/zapret/runtime/byedpi-discord-udp.bin");
         assert!(fake_file.is_file());

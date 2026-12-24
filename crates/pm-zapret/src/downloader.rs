@@ -109,18 +109,27 @@ fn download_verified_asset(
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}");
     let mut last_err = None;
     for attempt in 0..3 {
-        match agent.get(&url).header("User-Agent", "Portmaster-Rust").call() {
+        match agent
+            .get(&url)
+            .header("User-Agent", "Portmaster-Rust")
+            .call()
+        {
             Ok(mut resp) => {
                 let mut payload = Vec::new();
-                match resp.body_mut().as_reader().take(max_size + 1).read_to_end(&mut payload) {
+                match resp
+                    .body_mut()
+                    .as_reader()
+                    .take(max_size + 1)
+                    .read_to_end(&mut payload)
+                {
                     Ok(_) => {
                         if payload.is_empty() || payload.len() as u64 > max_size {
-                            return Err(Error::Process(format!(
-                                "{asset_name} size out of bounds"
-                            )));
+                            return Err(Error::Process(format!("{asset_name} size out of bounds")));
                         }
                         let actual = hex::encode(Sha256::digest(&payload));
-                        if !expected_digest.is_empty() && !actual.eq_ignore_ascii_case(expected_digest) {
+                        if !expected_digest.is_empty()
+                            && !actual.eq_ignore_ascii_case(expected_digest)
+                        {
                             return Err(Error::Process(format!(
                                 "{asset_name} SHA-256 mismatch: expected {expected_digest}, got {actual}"
                             )));
@@ -151,7 +160,8 @@ fn write_file_atomic(dest: &Path, data: &[u8], executable: bool) -> Result<()> {
         std::process::id(),
         seq
     ));
-    std::fs::write(&tmp, data).map_err(|e| Error::Process(format!("write {}: {e}", tmp.display())))?;
+    std::fs::write(&tmp, data)
+        .map_err(|e| Error::Process(format!("write {}: {e}", tmp.display())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -289,7 +299,7 @@ pub(crate) fn extract_byedpi_from_tar_gz(payload: &[u8]) -> Result<Vec<u8>> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let is_safe = !norm.contains("..") && !file_name.is_empty();
+        let is_safe = !norm.contains("..") || norm.contains(':') && !file_name.is_empty();
         if is_regular && is_safe && file_name.starts_with("ciadpi") {
             if size > MAX_ENTRY_SIZE {
                 return Err(Error::Process(format!(
@@ -328,8 +338,14 @@ pub fn download_byedpi(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     }
 
     tracing::info!(%tag, %asset_name, "downloading hufrea/byedpi");
-    let (payload, digest) =
-        download_verified_asset(&agent, BYEDPI_REPO, &tag, &asset_name, &expected_digest, 16 * 1024 * 1024)?;
+    let (payload, digest) = download_verified_asset(
+        &agent,
+        BYEDPI_REPO,
+        &tag,
+        &asset_name,
+        &expected_digest,
+        16 * 1024 * 1024,
+    )?;
 
     let binary_bytes = if asset_name.ends_with(".zip") {
         let mut archive = zip::ZipArchive::new(Cursor::new(payload))
@@ -346,7 +362,7 @@ pub fn download_byedpi(bin_dir: &Path, data_dir: &Path) -> Result<String> {
                 continue;
             };
             let norm = raw_name.replace('\\', "/");
-            if norm.contains("..") {
+            if norm.contains("..") || norm.contains(':') {
                 continue;
             }
             let fname = Path::new(&norm)
@@ -358,15 +374,17 @@ pub fn download_byedpi(bin_dir: &Path, data_dir: &Path) -> Result<String> {
                 break;
             }
         }
-        found.ok_or_else(|| {
-            Error::Process(format!("ciadpi.exe missing inside {asset_name}"))
-        })?
+        found.ok_or_else(|| Error::Process(format!("ciadpi.exe missing inside {asset_name}")))?
     } else {
         extract_byedpi_from_tar_gz(&payload)?
     };
 
     let bin_dest = bin_dir.join("byedpi");
-    let target_name = if cfg!(windows) { "ciadpi.exe" } else { "ciadpi" };
+    let target_name = if cfg!(windows) {
+        "ciadpi.exe"
+    } else {
+        "ciadpi"
+    };
     write_file_atomic(&bin_dest.join(target_name), &binary_bytes, true)?;
 
     let meta = json!({
@@ -387,14 +405,33 @@ pub fn download_byedpi(bin_dir: &Path, data_dir: &Path) -> Result<String> {
 }
 
 fn select_zapret2_zip(assets: &[(String, String)]) -> Option<(String, String)> {
+    let arch = zapret2_arch_dir().ok()?;
+    let (os, cpu) = arch.split_once('-')?;
     assets
         .iter()
-        .find(|(name, _)| {
-            name.starts_with("zapret2-")
-                && name.ends_with(".zip")
-                && !name.contains("openwrt")
+        .filter_map(|asset| {
+            let name = asset
+                .0
+                .to_ascii_lowercase()
+                .replace("amd64", "x86_64")
+                .replace("aarch64", "arm64");
+            let stem = name.strip_prefix("zapret2-")?.strip_suffix(".zip")?;
+            let parts = stem.split('-').collect::<Vec<_>>();
+            if parts.iter().any(|part| match *part {
+                "openwrt" | "macos" | "darwin" | "freebsd" | "android" | "source" => true,
+                "windows" | "linux" => *part != os,
+                "x86" | "x86_64" | "arm64" | "arm" => *part != cpu,
+                _ => false,
+            }) {
+                return None;
+            }
+            Some((
+                usize::from(parts.contains(&os)) + usize::from(parts.contains(&cpu)),
+                asset,
+            ))
         })
-        .cloned()
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, asset)| asset.clone())
 }
 
 fn select_flowseal_zip(assets: &[(String, String)]) -> Option<(String, String)> {
@@ -423,9 +460,8 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     let arch_dir = zapret2_arch_dir()?;
     let agent = http_agent();
     let (tag, assets) = latest_release(&agent, ZAPRET2_REPO)?;
-    let (asset_name, expected_digest) = select_zapret2_zip(&assets).ok_or_else(|| {
-        Error::Fetch(format!("no zapret2 zip asset in {ZAPRET2_REPO} ({tag})"))
-    })?;
+    let (asset_name, expected_digest) = select_zapret2_zip(&assets)
+        .ok_or_else(|| Error::Fetch(format!("no zapret2 zip asset in {ZAPRET2_REPO} ({tag})")))?;
     if expected_digest.is_empty() {
         return Err(Error::Fetch(format!(
             "missing SHA-256 digest for {asset_name} in {ZAPRET2_REPO} ({tag})"
@@ -433,8 +469,14 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     }
 
     tracing::info!(%tag, %asset_name, "downloading bol-van/zapret2");
-    let (payload, digest) =
-        download_verified_asset(&agent, ZAPRET2_REPO, &tag, &asset_name, &expected_digest, 64 * 1024 * 1024)?;
+    let (payload, digest) = download_verified_asset(
+        &agent,
+        ZAPRET2_REPO,
+        &tag,
+        &asset_name,
+        &expected_digest,
+        64 * 1024 * 1024,
+    )?;
 
     let bin_dest = bin_dir.join("zapret2");
     let data_dest = data_dir.join("zapret").join("zapret2");
@@ -453,6 +495,8 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     let bin_prefix_rel = format!("binaries/{arch_dir}/");
     let bin_prefix = format!("/{bin_prefix_rel}");
     let mut main_binary_installed = false;
+    let mut files = Vec::new();
+    let mut remaining = 96u64 * 1024 * 1024;
 
     for i in 0..archive.len() {
         let entry = archive
@@ -465,13 +509,14 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             continue;
         };
         let norm = raw_name.replace('\\', "/");
-        if norm.contains("..") {
+        if norm.contains("..") || norm.contains(':') {
             continue;
         }
 
-        let bin_file = norm
-            .strip_prefix(&bin_prefix_rel)
-            .or_else(|| norm.find(&bin_prefix).map(|pos| &norm[pos + bin_prefix.len()..]));
+        let bin_file = norm.strip_prefix(&bin_prefix_rel).or_else(|| {
+            norm.find(&bin_prefix)
+                .map(|pos| &norm[pos + bin_prefix.len()..])
+        });
         let lua_file = norm
             .strip_prefix("lua/")
             .or_else(|| norm.find("/lua/").map(|pos| &norm[pos + 5..]));
@@ -491,7 +536,10 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             };
             if keep {
                 let buf = read_zip_entry_limited(entry, 32 * 1024 * 1024, file_name)?;
-                write_file_atomic(&bin_dest.join(file_name), &buf, true)?;
+                remaining = remaining
+                    .checked_sub(buf.len() as u64)
+                    .ok_or_else(|| Error::Process("zapret2 archive too large".into()))?;
+                files.push((bin_dest.join(file_name), buf, true));
                 if file_name == "nfqws2" || low == "winws2.exe" {
                     main_binary_installed = true;
                 }
@@ -503,7 +551,10 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             {
                 let label = format!("lua/{file_name}");
                 let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
-                write_file_atomic(&lua_dest.join(file_name), &buf, false)?;
+                remaining = remaining
+                    .checked_sub(buf.len() as u64)
+                    .ok_or_else(|| Error::Process("zapret2 archive too large".into()))?;
+                files.push((lua_dest.join(file_name), buf, false));
             }
         } else if let Some(file_name) = fake_file {
             if !file_name.is_empty()
@@ -512,7 +563,10 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
             {
                 let label = format!("fake/{file_name}");
                 let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
-                write_file_atomic(&fake_dest.join(file_name), &buf, false)?;
+                remaining = remaining
+                    .checked_sub(buf.len() as u64)
+                    .ok_or_else(|| Error::Process("zapret2 archive too large".into()))?;
+                files.push((fake_dest.join(file_name), buf, false));
             }
         }
     }
@@ -523,6 +577,23 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         )));
     }
 
+    for file in [
+        "lua/zapret-lib.lua",
+        "lua/zapret-antidpi.lua",
+        "fake/discord-ip-discovery-with-port.bin",
+        "fake/quic_initial_www_google_com.bin",
+        "fake/tls_clienthello_www_google_com.bin",
+    ] {
+        if !files
+            .iter()
+            .any(|(path, buf, _)| *path == data_dest.join(file) && !buf.is_empty())
+        {
+            return Err(Error::Process(format!("zapret2 archive missing {file}")));
+        }
+    }
+    for (path, buf, executable) in files {
+        write_file_atomic(&path, &buf, executable)?;
+    }
     let meta = json!({
         "repo": ZAPRET2_REPO,
         "tag": tag,
@@ -540,19 +611,12 @@ pub fn download_zapret2(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     Ok(tag)
 }
 
-/// Downloads and installs `Flowseal/zapret-discord-youtube` (Windows only).
+/// Install Flowseal strategies alongside the official native zapret2 engine.
 pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
-    if !cfg!(windows) {
-        return Err(Error::InvalidRequest(
-            "Flowseal zapret-discord-youtube only provides Windows builds".to_string(),
-        ));
-    }
-
     let agent = http_agent();
     let (tag, assets) = latest_release(&agent, FLOWSEAL_REPO)?;
-    let (asset_name, expected_digest) = select_flowseal_zip(&assets).ok_or_else(|| {
-        Error::Fetch(format!("no zip asset in {FLOWSEAL_REPO} ({tag})"))
-    })?;
+    let (asset_name, expected_digest) = select_flowseal_zip(&assets)
+        .ok_or_else(|| Error::Fetch(format!("no zip asset in {FLOWSEAL_REPO} ({tag})")))?;
     if expected_digest.is_empty() {
         return Err(Error::Fetch(format!(
             "missing SHA-256 digest for {asset_name} in {FLOWSEAL_REPO} ({tag})"
@@ -560,32 +624,83 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
     }
 
     tracing::info!(%tag, %asset_name, "downloading Flowseal/zapret-discord-youtube");
-    let (payload, digest) =
-        download_verified_asset(&agent, FLOWSEAL_REPO, &tag, &asset_name, &expected_digest, 64 * 1024 * 1024)?;
+    let (payload, digest) = download_verified_asset(
+        &agent,
+        FLOWSEAL_REPO,
+        &tag,
+        &asset_name,
+        &expected_digest,
+        64 * 1024 * 1024,
+    )?;
 
-    // Flowseal only ships strategies/data; the WinDivert binary comes from the
-    // official zapret2 release so both flavors share the current winws2.exe.
     if zapret2_binary_path(bin_dir).is_none() {
         download_zapret2(bin_dir, data_dir)?;
     }
+    install_flowseal_archive(data_dir, &payload)?;
+    let meta = json!({
+        "repo": FLOWSEAL_REPO,
+        "tag": tag,
+        "asset": asset_name,
+        "digest": digest,
+        "installedAt": now_unix(),
+    });
+    write_file_atomic(
+        &data_dir.join("zapret/.flowseal_meta.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        false,
+    )?;
+    Ok(tag)
+}
 
-    let bin_dest = bin_dir.join("zapret-flowseal");
-    let data_dest = data_dir.join("zapret").join("flowseal");
+fn install_flowseal_archive(data_dir: &Path, payload: &[u8]) -> Result<()> {
+    let root = data_dir.join("zapret");
+    let live = root.join("flowseal");
+    let staged = root.join(format!(
+        ".flowseal-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let io_err = |e| Error::Process(format!("install Flowseal: {e}"));
+    std::fs::create_dir_all(&root).map_err(io_err)?;
+    std::fs::create_dir(&staged).map_err(io_err)?;
+    let result = (|| {
+        extract_flowseal(&staged, &live, payload)?;
+        let previous = root.join(".flowseal-previous");
+        if live.exists() {
+            if previous.exists() {
+                std::fs::remove_dir_all(&previous).map_err(io_err)?;
+            }
+            std::fs::rename(&live, &previous).map_err(io_err)?;
+        }
+        if let Err(err) = std::fs::rename(&staged, &live) {
+            if previous.exists() {
+                std::fs::rename(previous, &live).map_err(io_err)?;
+            }
+            return Err(io_err(err));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(staged);
+    }
+    result
+}
+
+fn extract_flowseal(data_dest: &Path, live: &Path, payload: &[u8]) -> Result<()> {
     let data_bin_dest = data_dest.join("bin");
     let lua_dest = data_dest.join("lua");
     let lists_dest = data_dest.join("lists");
     let utils_dest = data_dest.join("utils");
-    for d in [&bin_dest, &data_bin_dest, &lua_dest, &lists_dest, &utils_dest] {
+    for d in [&data_bin_dest, &lua_dest, &lists_dest, &utils_dest] {
         std::fs::create_dir_all(d)
             .map_err(|e| Error::Process(format!("create {}: {e}", d.display())))?;
     }
 
-    // Stale .bat profiles and executables are removed only after extraction succeeds,
-    // so a corrupt archive never leaves an existing install without strategies.
     let mut extracted_bats: HashSet<String> = HashSet::new();
     let mut archive = zip::ZipArchive::new(Cursor::new(payload))
-        .map_err(|e| Error::Process(format!("parse {asset_name}: {e}")))?;
+        .map_err(|e| Error::Process(format!("parse Flowseal: {e}")))?;
 
+    let mut remaining = 64u64 * 1024 * 1024;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
@@ -596,12 +711,15 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         let Ok(raw_name) = entry.name().map(|s| s.into_owned()) else {
             continue;
         };
+        remaining = remaining
+            .checked_sub(entry.size())
+            .ok_or_else(|| Error::Process("Flowseal archive too large".into()))?;
         let norm = raw_name.replace('\\', "/");
         let file_name = Path::new(&norm)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        if file_name.is_empty() || norm.contains("..") {
+        if file_name.is_empty() || norm.contains("..") || norm.contains(':') {
             continue;
         }
 
@@ -611,10 +729,10 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
                 let label = format!("bin/{file_name}");
                 let buf = read_zip_entry_limited(entry, 16 * 1024 * 1024, &label)?;
                 write_file_atomic(&data_bin_dest.join(file_name), &buf, false)?;
-                // Also mirror .bin into bin_dest so exe-relative lookups work too.
-                let _ = write_file_atomic(&bin_dest.join(file_name), &buf, false);
             }
-        } else if (norm.starts_with("lua/") || norm.contains("/lua/")) && file_name.to_ascii_lowercase().ends_with(".lua") {
+        } else if (norm.starts_with("lua/") || norm.contains("/lua/"))
+            && file_name.to_ascii_lowercase().ends_with(".lua")
+        {
             let label = format!("lua/{file_name}");
             let buf = read_zip_entry_limited(entry, 4 * 1024 * 1024, &label)?;
             write_file_atomic(&lua_dest.join(file_name), &buf, false)?;
@@ -643,63 +761,73 @@ pub fn download_flowseal(bin_dir: &Path, data_dir: &Path) -> Result<String> {
         }
     }
 
-    if let Ok(existing) = std::fs::read_dir(&data_dest) {
-        for entry in existing.flatten() {
-            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if low.starts_with("general")
-                && low.ends_with(".bat")
-                && !extracted_bats.contains(&low)
-                && entry.path().is_file()
-            {
-                if let Err(err) = std::fs::remove_file(entry.path()) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(%err, path = %entry.path().display(), "zapret: failed to remove stale bat profile");
-                    }
+    for rel in [
+        "lists/ipset-exclude-user.txt",
+        "lists/list-general-user.txt",
+        "lists/list-exclude-user.txt",
+        "utils/youtube_ws.enabled",
+    ] {
+        let old = live.join(rel);
+        let new = data_dest.join(rel);
+        match std::fs::read(&old) {
+            Ok(bytes) => write_file_atomic(&new, &bytes, false)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !new.exists() && rel.ends_with("-user.txt") {
+                    write_file_atomic(&new, b"\n", false)?;
+                }
+            }
+            Err(err) => return Err(Error::Process(format!("read {}: {err}", old.display()))),
+        }
+    }
+    let profiles = crate::flowseal_parser::load_flowseal_profiles(data_dest, false);
+    let ids: HashSet<_> = profiles.iter().map(|p| &p.id).collect();
+    if !extracted_bats.contains("general.bat") || ids.len() != extracted_bats.len() {
+        return Err(Error::Process(
+            "missing, duplicate or malformed Flowseal profiles".into(),
+        ));
+    }
+    for file in [
+        "lua/blobs.lua",
+        "lua/zapret-lib.lua",
+        "lua/zapret-antidpi.lua",
+    ] {
+        require_file(&data_dest.join(file))?;
+    }
+    let blobs = std::fs::read_to_string(lua_dest.join("blobs.lua"))
+        .map_err(|e| Error::Process(format!("read blobs.lua: {e}")))?;
+    for file in blobs.split(['"', '\'']).filter(|s| s.ends_with(".bin")) {
+        require_file(&data_bin_dest.join(file))?;
+    }
+    for arg in profiles.iter().flat_map(|p| &p.args) {
+        for prefix in [
+            "--lua-init=@",
+            "--hostlist=",
+            "--hostlist-exclude=",
+            "--ipset=",
+            "--ipset-exclude=",
+        ] {
+            if let Some(path) = arg.strip_prefix(prefix) {
+                let path = Path::new(path);
+                if !path.starts_with(data_dest) || !path.is_file() {
+                    return Err(Error::Process(format!(
+                        "invalid Flowseal resource {}",
+                        path.display()
+                    )));
                 }
             }
         }
     }
+    Ok(())
+}
 
-    // Ensure default user lists exist so Flowseal strategies referencing *-user.txt never fail.
-    for (fname, default_body) in [
-        ("ipset-exclude-user.txt", "203.0.113.113/32\n"),
-        ("list-general-user.txt", "domain.example.abc\n"),
-        ("list-exclude-user.txt", "domain.example.abc\n"),
-    ] {
-        let p = lists_dest.join(fname);
-        if !p.exists() {
-            if let Err(err) = std::fs::write(&p, default_body) {
-                tracing::warn!(%err, path = %p.display(), "zapret: failed to write default user list");
-            }
-        }
+pub(crate) fn require_file(path: &Path) -> Result<()> {
+    if !path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err(Error::Process(format!(
+            "missing or empty resource {}",
+            path.display()
+        )));
     }
-
-    // Drop binaries left by older installs that bundled Flowseal's own winws2.
-    if let Ok(existing) = std::fs::read_dir(&bin_dest) {
-        for entry in existing.flatten() {
-            let path = entry.path();
-            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if path.is_file() && (low.ends_with(".exe") || low.ends_with(".dll") || low.ends_with(".sys")) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-
-    let meta = json!({
-        "repo": FLOWSEAL_REPO,
-        "tag": tag,
-        "asset": asset_name,
-        "digest": digest,
-        "installedAt": now_unix(),
-    });
-    if let Err(err) = write_file_atomic(
-        &data_dir.join("zapret/.flowseal_meta.json"),
-        &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-        false,
-    ) {
-        tracing::warn!(%err, "zapret: failed to write .flowseal_meta.json");
-    }
-    Ok(tag)
+    Ok(())
 }
 
 /// Reads installed version tag from metadata stamp file.
@@ -719,67 +847,67 @@ pub fn installed_tag(data_dir: &Path, flavor: ZapretFlavor) -> String {
         .unwrap_or_default()
 }
 
-/// Checks GitHub release update status for `byedpi`, `zapret2`, and (on Windows) `flowseal`.
+/// Checks GitHub release update status for `byedpi`, `zapret2`, and `flowseal`.
 pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
     let agent = http_agent();
 
-    let check_one = |flavor: ZapretFlavor, repo: &str, installed: bool, select_fn: AssetSelector| -> Value {
-        let meta_name = match flavor {
-            ZapretFlavor::ByeDpi => ".byedpi_meta.json",
-            ZapretFlavor::Zapret2 => ".zapret2_meta.json",
-            ZapretFlavor::Flowseal => ".flowseal_meta.json",
-        };
-        let meta_val = std::fs::read(data_dir.join("zapret").join(meta_name))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let installed_tag = meta_val
-            .as_ref()
-            .and_then(|v| v.get("tag").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let installed_digest = meta_val
-            .as_ref()
-            .and_then(|v| v.get("digest").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
+    let check_one =
+        |flavor: ZapretFlavor, repo: &str, installed: bool, select_fn: AssetSelector| -> Value {
+            let meta_name = match flavor {
+                ZapretFlavor::ByeDpi => ".byedpi_meta.json",
+                ZapretFlavor::Zapret2 => ".zapret2_meta.json",
+                ZapretFlavor::Flowseal => ".flowseal_meta.json",
+            };
+            let meta_val = std::fs::read(data_dir.join("zapret").join(meta_name))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let installed_tag = meta_val
+                .as_ref()
+                .and_then(|v| v.get("tag").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let installed_digest = meta_val
+                .as_ref()
+                .and_then(|v| v.get("digest").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
 
-        let mut obj = json!({
-            "installed": installed,
-            "repo": repo,
-            "installedTag": installed_tag,
-            "latestTag": "",
-            "updateAvailable": false,
-            "status": if installed { "unknown" } else { "not-installed" },
-            "error": "",
-        });
+            let mut obj = json!({
+                "installed": installed,
+                "repo": repo,
+                "installedTag": installed_tag,
+                "latestTag": "",
+                "updateAvailable": false,
+                "status": if installed { "unknown" } else { "not-installed" },
+                "error": "",
+            });
 
-        if flavor == ZapretFlavor::Flowseal && !cfg!(windows) {
-            obj["status"] = json!("windows-only");
-            return obj;
-        }
-
-        match latest_release(&agent, repo) {
-            Ok((tag, assets)) => {
-                obj["latestTag"] = json!(tag);
-                if installed {
-                    if let Some((_, latest_digest)) = select_fn(&assets) {
-                        let avail = if !latest_digest.is_empty() {
-                            !installed_digest.eq_ignore_ascii_case(&latest_digest)
-                        } else {
-                            !installed_tag.is_empty() && installed_tag != tag
-                        };
-                        obj["updateAvailable"] = json!(avail);
-                        obj["status"] = json!(if avail { "update-available" } else { "up-to-date" });
+            match latest_release(&agent, repo) {
+                Ok((tag, assets)) => {
+                    obj["latestTag"] = json!(tag);
+                    if installed {
+                        if let Some((_, latest_digest)) = select_fn(&assets) {
+                            let avail = if !latest_digest.is_empty() {
+                                !installed_digest.eq_ignore_ascii_case(&latest_digest)
+                            } else {
+                                !installed_tag.is_empty() && installed_tag != tag
+                            };
+                            obj["updateAvailable"] = json!(avail);
+                            obj["status"] = json!(if avail {
+                                "update-available"
+                            } else {
+                                "up-to-date"
+                            });
+                        }
                     }
                 }
+                Err(err) => {
+                    obj["status"] = json!("error");
+                    obj["error"] = json!(err.to_string());
+                }
             }
-            Err(err) => {
-                obj["status"] = json!("error");
-                obj["error"] = json!(err.to_string());
-            }
-        }
-        obj
-    };
+            obj
+        };
 
     let byedpi_installed = byedpi_binary_path(bin_dir).is_some();
     let zapret2_installed = zapret2_binary_path(bin_dir).is_some();
@@ -794,20 +922,28 @@ pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
 }
 
 pub fn byedpi_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
-    let name = if cfg!(windows) { "ciadpi.exe" } else { "ciadpi" };
+    let name = if cfg!(windows) {
+        "ciadpi.exe"
+    } else {
+        "ciadpi"
+    };
     let p = bin_dir.join("byedpi").join(name);
     p.is_file().then_some(p)
 }
 
 pub fn zapret2_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
-    let name = if cfg!(windows) { "winws2.exe" } else { "nfqws2" };
+    let name = if cfg!(windows) {
+        "winws2.exe"
+    } else {
+        "nfqws2"
+    };
     let p = bin_dir.join("zapret2").join(name);
     p.is_file().then_some(p)
 }
 
 pub fn flowseal_binary_path(bin_dir: &Path) -> Option<std::path::PathBuf> {
     if !cfg!(windows) {
-        return None;
+        return zapret2_binary_path(bin_dir);
     }
     // Prefer the shared official zapret2 binary; keep the legacy bundled
     // Flowseal exe only as a fallback for old installations.
@@ -829,6 +965,20 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    #[test]
+    fn zapret2_prefers_matching_platform_then_universal_archive() {
+        let Ok(arch) = zapret2_arch_dir() else {
+            return;
+        };
+        let mut assets = vec![
+            ("zapret2-1.0-openwrt.zip".into(), String::new()),
+            ("zapret2-1.0.zip".into(), "universal".into()),
+        ];
+        assert_eq!(select_zapret2_zip(&assets).unwrap().1, "universal");
+        assets.push((format!("zapret2-1.0-{arch}.zip"), "native".into()));
+        assert_eq!(select_zapret2_zip(&assets).unwrap().1, "native");
+    }
 
     fn append_tar_entry(tar: &mut Vec<u8>, name: &str, data: &[u8]) {
         let mut hdr = [0u8; 512];
@@ -860,4 +1010,59 @@ mod tests {
         let extracted = extract_byedpi_from_tar_gz(&payload).unwrap();
         assert_eq!(extracted, b"ELF-BYEDPI-BIN");
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires FLOWSEAL_ZIP and NFQWS2 paths"]
+fn native_flowseal_release_dry_run() {
+    let root = std::env::temp_dir().join(format!("pm-flowseal-{}", std::process::id()));
+    let archive = std::fs::read(std::env::var("FLOWSEAL_ZIP").unwrap()).unwrap();
+    install_flowseal_archive(&root, &archive).unwrap();
+    let dir = root.join("zapret/flowseal");
+    let list = dir.join("lists/list-general-user.txt");
+    std::fs::write(&list, "user.example\n").unwrap();
+    assert!(install_flowseal_archive(&root, b"broken").is_err());
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "user.example\n");
+    install_flowseal_archive(&root, &archive).unwrap();
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "user.example\n");
+    for games in [false, true] {
+        let mut profiles = crate::flowseal_parser::load_flowseal_profiles(&dir, games);
+        let mut search = crate::search::Search::new(1234, &profiles);
+        let ranked = profiles
+            .iter()
+            .map(|p| crate::autotune::failed_candidate(p, p.flavor, String::new(), 8))
+            .collect::<Vec<_>>();
+        for generation in 1..=2 {
+            let batch = search.generate(&ranked, generation);
+            assert_eq!(batch.len(), crate::search::BATCH);
+            profiles.extend(batch);
+        }
+        for host in [crate::autotune::YOUTUBE, crate::autotune::DISCORD] {
+            assert!(
+                profiles
+                    .iter()
+                    .all(|p| crate::autotune::covers(p, host, &[], &[])),
+                "{host}"
+            );
+        }
+        assert!(!profiles.is_empty());
+        for profile in &profiles {
+            let out = std::process::Command::new(std::env::var("NFQWS2").unwrap())
+                .current_dir(dir.join("bin"))
+                .args(["--dry-run", "--qnum=17299"])
+                .args(&profile.args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {} {}",
+                profile.id,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        println!("{} profiles passed, game filter: {games}", profiles.len());
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

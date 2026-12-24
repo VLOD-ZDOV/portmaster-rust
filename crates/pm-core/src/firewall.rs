@@ -1372,6 +1372,27 @@ impl PacketEnv for CoreFirewallEnv {
         }
     }
 
+    fn observe_voice_discovery(&self, conn: &pm_network::Connection, pkt: &dyn pm_firewall::packet::QueuedPacket) {
+        if !self.zapret.autotune.waiting_for_voice() {
+            return;
+        }
+        let Some(entity) = &conn.entity else { return };
+        let Some(ip) = entity.ip else { return };
+        if entity.ip_scope != pm_netstate::IpScope::Global || conn.pid <= 0 || conn.pid == self.own_pid {
+            return;
+        }
+        let domain = entity.domain.trim_end_matches('.').to_ascii_lowercase();
+        let discord = conn.process.as_ref().is_some_and(|p| {
+            matches!(p.name.to_ascii_lowercase().trim_end_matches(".exe"),
+                "discord" | "discordcanary" | "discordptb" | "vesktop")
+        });
+        if discord || domain.ends_with(".discord.media") || domain.ends_with(".discord.gg") {
+            if let Some(data) = pkt.payload() {
+                self.zapret.autotune.observe_voice((ip, entity.port).into(), data);
+            }
+        }
+    }
+
     fn zapret_slot(&self, conn: &pm_network::Connection) -> Option<u8> {
         #[cfg(target_os = "linux")]
         {
@@ -2023,6 +2044,12 @@ impl Firewall {
             }
         }
 
+        // Enable kernel per-connection byte accounting so ctnetlink reports
+        // UDP/ICMP and CONNMARK fast-tracked flow bytes (TCP also uses NETLINK_SOCK_DIAG).
+        if let Err(error) = std::fs::write("/proc/sys/net/netfilter/nf_conntrack_acct", b"1\n") {
+            tracing::warn!(%error, "filter: could not write nf_conntrack_acct=1; using NETLINK_SOCK_DIAG for TCP counters");
+        }
+
         // Activation flushed the Portmaster chains, including the Zapret rules
         // inside them; restore those if Zapret is already running (resume).
         self.env.zapret.manager.reapply_iptables();
@@ -2046,12 +2073,6 @@ impl Firewall {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "filter: failed to delete unmarked conntrack entries"),
             }
-        }
-
-        // Enable kernel per-connection byte accounting so ctnetlink reports
-        // UDP/ICMP and CONNMARK fast-tracked flow bytes (TCP also uses NETLINK_SOCK_DIAG).
-        if let Err(error) = std::fs::write("/proc/sys/net/netfilter/nf_conntrack_acct", b"1\n") {
-            tracing::warn!(%error, "filter: could not write nf_conntrack_acct=1; using NETLINK_SOCK_DIAG for TCP counters");
         }
 
         let (tx, mut rx) = mpsc::channel::<pm_interception::queue::QueuedPacket>(16384);

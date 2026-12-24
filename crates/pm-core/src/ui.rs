@@ -46,41 +46,14 @@ pub struct UiState {
 #[derive(Clone, Debug)]
 pub struct PilotDir(pub PathBuf);
 
-/// Finds the active Rust WASM asset directory in the trusted `bin_dir`
-/// (preferring `<bin-dir>/rust-ui`, then system `/usr/lib/portmaster/rust-ui`
-/// on Unix, and legacy `<bin-dir>/pilot-web` only when `rust-ui` is absent).
+/// Never resurrect a removed UI from another Portmaster install.
 pub fn find_rust_ui_dir(_data_dir: &Path, bin_dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    let rust_candidates = [bin_dir.join(RUST_UI_ASSET_DIR)];
-    #[cfg(not(windows))]
-    let rust_candidates = [
-        bin_dir.join(RUST_UI_ASSET_DIR),
-        PathBuf::from("/usr/lib/portmaster").join(RUST_UI_ASSET_DIR),
-        PathBuf::from("/opt/safing/portmaster").join(RUST_UI_ASSET_DIR),
-    ];
-    if let Some(found) = rust_candidates
-        .iter()
-        .find(|p| p.is_dir() && p.join("index.html").is_file())
-    {
-        return found.clone();
+    let rust = bin_dir.join(RUST_UI_ASSET_DIR);
+    let pilot = bin_dir.join(PILOT_ASSET_DIR);
+    if !rust.join("index.html").is_file() && pilot.join("index.html").is_file() {
+        return pilot;
     }
-
-    #[cfg(windows)]
-    let pilot_candidates = [bin_dir.join(PILOT_ASSET_DIR)];
-    #[cfg(not(windows))]
-    let pilot_candidates = [
-        bin_dir.join(PILOT_ASSET_DIR),
-        PathBuf::from("/usr/lib/portmaster").join(PILOT_ASSET_DIR),
-        PathBuf::from("/opt/safing/portmaster").join(PILOT_ASSET_DIR),
-    ];
-    if let Some(found) = pilot_candidates
-        .iter()
-        .find(|p| p.is_dir() && p.join("index.html").is_file())
-    {
-        return found.clone();
-    }
-
-    bin_dir.join(RUST_UI_ASSET_DIR)
+    rust
 }
 
 /// Finds an installed native Qt desktop GUI binary (`portmaster-qt`) in `bin_dir`
@@ -252,7 +225,7 @@ async fn serve_root(Extension(state): Extension<UiState>) -> AxumResponse {
     );
     let default_flavor = if cfg!(windows) { "angular" } else { "qt" };
     let cfg_flavor = state.config.get_as_string(CFG_UI_FLAVOR, default_flavor)();
-    if env_rust || cfg_flavor == "rust-wasm" {
+    if env_rust || cfg_flavor == "rust-wasm" || !state.bin_dir.join("portmaster.zip").is_file() {
         let dir = find_rust_ui_dir(&state.data_dir, &state.bin_dir);
         if dir.is_dir() && dir.join("index.html").is_file() {
             return rust_ui_response(&state, "").await;

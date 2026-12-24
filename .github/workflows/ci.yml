@@ -41,6 +41,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p pm-core --bin portmaster-core-rs
 
+      - name: Check Linux UI retention and rollback
+        run: bash scripts/test-patch-portmaster.sh target/release/portmaster-core-rs
+
       - name: Package Linux artifact
         run: |
           mkdir -p dist
@@ -70,6 +73,10 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p pm-core --bin portmaster-core-rs
+
+      - name: Check Windows UI retention and core replacement
+        shell: pwsh
+        run: ./scripts/test-patch-portmaster.ps1
 
       - name: Package Windows artifact
         shell: bash

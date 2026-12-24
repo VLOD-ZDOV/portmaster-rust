@@ -131,16 +131,7 @@ fn cleanup_table_family(bin: &str) {
             "mangle",
             "PORTMASTER-INGEST-OUTPUT",
             &[
-                "-m",
-                "mark",
-                "!",
-                "--mark",
-                "0",
-                "-m",
-                "connmark",
-                "--mark",
-                &mark_str,
-                "-j",
+                "-m", "mark", "!", "--mark", "0", "-m", "connmark", "--mark", &mark_str, "-j",
                 "RETURN",
             ],
         );
@@ -154,7 +145,15 @@ fn cleanup_table_family(bin: &str) {
             bin,
             "filter",
             "PORTMASTER-FILTER",
-            &["-m", "mark", "--mark", &mark_str, "-j", "CONNMARK", "--save-mark"],
+            &[
+                "-m",
+                "mark",
+                "--mark",
+                &mark_str,
+                "-j",
+                "CONNMARK",
+                "--save-mark",
+            ],
         );
         delete_rule_all(
             bin,
@@ -176,178 +175,213 @@ pub fn cleanup_iptables() {
 }
 
 /// Installs Zapret NFQUEUE routing rules for each active slot `(slot, tcp_ports, udp_ports)`.
-pub fn apply_slot_rules(slots: &[(u8, String, String)]) {
+pub fn apply_slot_rules(slots: &[(u8, String, String)]) -> crate::Result<()> {
     #[cfg(target_os = "linux")]
     {
         cleanup_iptables();
         if slots.is_empty() {
-            return;
+            return Ok(());
+        }
+        if !std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_acct")
+            .is_ok_and(|s| s.trim() == "1")
+        {
+            return Err(crate::Error::Process(
+                "NFQUEUE connbytes requires nf_conntrack_acct=1".into(),
+            ));
         }
         for bin in ["iptables", "ip6tables"] {
-            // 1. Create and link PORTMASTER-ZAPRET in mangle POSTROUTING.
-            let _ = run_ipt(bin, &["-t", "mangle", "-N", CHAIN_ZAPRET]);
-            let _ = run_ipt(bin, &["-t", "mangle", "-F", CHAIN_ZAPRET]);
-            ensure_rule_at_top(bin, "mangle", "POSTROUTING", &["-j", CHAIN_ZAPRET]);
-
-            // 2. Wire per-slot connmark bypass & NFQUEUE dispatch.
-            for (slot, tcp_ports, udp_ports) in slots {
-                let mark_str = (ZAPRET_MARK_BASE + u32::from(*slot)).to_string();
-                let qnum_str = (ZAPRET_MARK_BASE + u32::from(*slot)).to_string();
-
-                // Allow established Zapret-marked flows past Portmaster's NFQUEUE ingest & filter.
-                ensure_rule_at_top(
-                    bin,
-                    "mangle",
-                    "PORTMASTER-INGEST-OUTPUT",
-                    &[
-                        "-m",
-                        "mark",
-                        "!",
-                        "--mark",
-                        "0",
-                        "-m",
-                        "connmark",
-                        "--mark",
-                        &mark_str,
-                        "-j",
-                        "RETURN",
-                    ],
-                );
-                ensure_rule_at_top(
-                    bin,
-                    "filter",
-                    "PORTMASTER-FILTER",
-                    &["-m", "connmark", "--mark", &mark_str, "-j", "RETURN"],
-                );
-                ensure_rule_at_top(
-                    bin,
-                    "filter",
-                    "PORTMASTER-FILTER",
-                    &["-m", "mark", "--mark", &mark_str, "-j", "RETURN"],
-                );
-                ensure_rule_at_top(
-                    bin,
-                    "filter",
-                    "PORTMASTER-FILTER",
-                    &["-m", "mark", "--mark", &mark_str, "-j", "CONNMARK", "--save-mark"],
-                );
-
-                for chunk in multiport_chunks(tcp_ports) {
-                    let _ = run_ipt(
-                        bin,
-                        &[
-                            "-t",
-                            "mangle",
-                            "-A",
-                            CHAIN_ZAPRET,
-                            "-p",
-                            "tcp",
-                            "-m",
-                            "multiport",
-                            "--dports",
-                            &chunk,
-                            "-m",
-                            "mark",
-                            "!",
-                            "--mark",
-                            ZAPRET_FWMARK,
-                            "-m",
-                            "connmark",
-                            "--mark",
-                            &mark_str,
-                            "-m",
-                            "connbytes",
-                            "--connbytes",
-                            "1:15",
-                            "--connbytes-mode",
-                            "packets",
-                            "--connbytes-dir",
-                            "original",
-                            "-j",
-                            "NFQUEUE",
-                            "--queue-num",
-                            &qnum_str,
-                            "--queue-bypass",
-                        ],
-                    );
-                }
-
-                for chunk in multiport_chunks(udp_ports) {
-                    let _ = run_ipt(
-                        bin,
-                        &[
-                            "-t",
-                            "mangle",
-                            "-A",
-                            CHAIN_ZAPRET,
-                            "-p",
-                            "udp",
-                            "-m",
-                            "multiport",
-                            "--dports",
-                            &chunk,
-                            "-m",
-                            "mark",
-                            "!",
-                            "--mark",
-                            ZAPRET_FWMARK,
-                            "-m",
-                            "connmark",
-                            "--mark",
-                            &mark_str,
-                            "-m",
-                            "connbytes",
-                            "--connbytes",
-                            "1:15",
-                            "--connbytes-mode",
-                            "packets",
-                            "--connbytes-dir",
-                            "original",
-                            "-j",
-                            "NFQUEUE",
-                            "--queue-num",
-                            &qnum_str,
-                            "--queue-bypass",
-                        ],
-                    );
-                }
+            if bin == "ip6tables"
+                && !std::fs::read_to_string("/proc/net/if_inet6")
+                    .is_ok_and(|s| !s.trim().is_empty())
+            {
+                continue;
             }
-
-            // 3. Ensure reinjected/fake packets marked with 0x40000000 sit at Rule #1 inside
-            // Portmaster chains so ensure_jump_rules_at_top() never displaces them or leaks
-            // 0x40000000 into CONNMARK --save-mark / --restore-mark.
-            ensure_rule_at_top(
-                bin,
-                "mangle",
-                "PORTMASTER-INGEST-OUTPUT",
-                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
-            );
-            ensure_rule_at_top(
-                bin,
-                "filter",
-                "PORTMASTER-FILTER",
-                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
-            );
+            if !install_family(bin, slots) {
+                cleanup_iptables();
+                return Err(crate::Error::Process(format!(
+                    "{bin}: failed to install Zapret slot rules"
+                )));
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = slots;
+    Ok(())
 }
 
-/// Temporarily routes Portmaster's own HTTPS/QUIC probe traffic (`mark 1709`) to the given
+#[cfg(target_os = "linux")]
+fn install_family(bin: &str, slots: &[(u8, String, String)]) -> bool {
+    let ingest = "PORTMASTER-INGEST-OUTPUT";
+    let filter = "PORTMASTER-FILTER";
+    if !run_ipt(bin, &["-t", "mangle", "-N", CHAIN_ZAPRET]) {
+        return false;
+    }
+    for (slot, tcp, udp) in slots {
+        let mark = (ZAPRET_MARK_BASE + u32::from(*slot)).to_string();
+        if !ensure_rule_at_top(
+            bin,
+            "mangle",
+            ingest,
+            &[
+                "-m", "mark", "!", "--mark", "0", "-m", "connmark", "--mark", &mark, "-j", "RETURN",
+            ],
+        ) || !ensure_rule_at_top(
+            bin,
+            "filter",
+            filter,
+            &["-m", "connmark", "--mark", &mark, "-j", "RETURN"],
+        ) || !ensure_rule_at_top(
+            bin,
+            "filter",
+            filter,
+            &["-m", "mark", "--mark", &mark, "-j", "RETURN"],
+        ) || !ensure_rule_at_top(
+            bin,
+            "filter",
+            filter,
+            &[
+                "-m",
+                "mark",
+                "--mark",
+                &mark,
+                "-j",
+                "CONNMARK",
+                "--save-mark",
+            ],
+        ) {
+            return false;
+        }
+        if tcp.is_empty() && udp.is_empty() {
+            return false;
+        }
+        for (proto, ports) in [("tcp", tcp), ("udp", udp)] {
+            if !ports.is_empty() && ports.split(',').any(|p| multiport_chunks(p).is_empty()) {
+                return false;
+            }
+            for chunk in multiport_chunks(ports) {
+                // Retain bypass for normal application traffic if a child dies.
+                // Temporary validation probes below must never bypass the queue.
+                if !run_ipt(
+                    bin,
+                    &[
+                        "-t",
+                        "mangle",
+                        "-A",
+                        CHAIN_ZAPRET,
+                        "-p",
+                        proto,
+                        "-m",
+                        "multiport",
+                        "--dports",
+                        &chunk,
+                        "-m",
+                        "mark",
+                        "!",
+                        "--mark",
+                        ZAPRET_FWMARK,
+                        "-m",
+                        "connmark",
+                        "--mark",
+                        &mark,
+                        "-m",
+                        "connbytes",
+                        "--connbytes",
+                        "1:15",
+                        "--connbytes-mode",
+                        "packets",
+                        "--connbytes-dir",
+                        "original",
+                        "-j",
+                        "NFQUEUE",
+                        "--queue-num",
+                        &mark,
+                        "--queue-bypass",
+                    ],
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    let fake = ["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"];
+    ensure_rule_at_top(bin, "mangle", ingest, &fake)
+        && ensure_rule_at_top(bin, "filter", filter, &fake)
+        && ensure_rule_at_top(bin, "mangle", "POSTROUTING", &["-j", CHAIN_ZAPRET])
+}
+
+/// Per-probe chain counters exclude unrelated traffic in the normal slot.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_packets(watchdog: bool, ips: &[String]) -> Option<u64> {
+    let chain = if watchdog {
+        "PORTMASTER-ZAPRET-WD"
+    } else {
+        "PORTMASTER-ZAPRET-TUNE"
+    };
+    let mut packets = 0;
+    for (bin, v6) in [("iptables", false), ("ip6tables", true)] {
+        if !ips.iter().any(|ip| ip.contains(':') == v6) {
+            continue;
+        }
+        let out = Command::new(bin)
+            .args(["-w", "5", "-t", "mangle", "-L", chain, "-v", "-n", "-x"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        for line in std::str::from_utf8(&out.stdout).ok()?.lines() {
+            let mut fields = line.split_whitespace();
+            let count = fields.next();
+            if fields.nth(1) == Some("NFQUEUE") {
+                packets += count?.parse::<u64>().ok()?;
+            }
+        }
+    }
+    Some(packets)
+}
+
+/// Temporarily routes Portmaster's own HTTPS probe traffic (`mark 1709`) to the given
 /// target IPs through `AUTOTUNE_QNUM` so auto-tuning does not disturb user applications.
 /// Returns `false` when enabling failed; probes would then bypass the candidate.
 pub fn set_autotune_probe_rules(target_ips: &[String], enable: bool) -> bool {
-    set_probe_rules("PORTMASTER-ZAPRET-TUNE", AUTOTUNE_QNUM, target_ips, enable)
+    set_probe_rules(
+        "PORTMASTER-ZAPRET-TUNE",
+        AUTOTUNE_QNUM,
+        target_ips,
+        enable,
+        None,
+    )
 }
 
 /// Routes Portmaster's own watchdog probes to the given IPs through the global slot 0
 /// NFQUEUE so the live health check measures the active strategy instead of direct traffic.
 pub fn set_watchdog_probe_rules(target_ips: &[String], enable: bool) -> bool {
-    set_probe_rules("PORTMASTER-ZAPRET-WD", ZAPRET_MARK_BASE as u16, target_ips, enable)
+    set_probe_rules(
+        "PORTMASTER-ZAPRET-WD",
+        ZAPRET_MARK_BASE as u16,
+        target_ips,
+        enable,
+        None,
+    )
 }
 
-fn set_probe_rules(chain: &str, qnum: u16, target_ips: &[String], enable: bool) -> bool {
+#[cfg(target_os = "linux")]
+pub(crate) fn set_udp_probe_rules(ips: &[String], port: u16, watchdog: bool, enable: bool) -> bool {
+    let (chain, queue) = if watchdog {
+        ("PORTMASTER-ZAPRET-WD", ZAPRET_MARK_BASE as u16)
+    } else {
+        ("PORTMASTER-ZAPRET-TUNE", AUTOTUNE_QNUM)
+    };
+    set_probe_rules(chain, queue, ips, enable, Some(port))
+}
+
+fn set_probe_rules(
+    chain: &str,
+    qnum: u16,
+    target_ips: &[String],
+    enable: bool,
+    udp: Option<u16>,
+) -> bool {
     #[cfg(target_os = "linux")]
     {
         let qnum_str = qnum.to_string();
@@ -357,73 +391,66 @@ fn set_probe_rules(chain: &str, qnum: u16, target_ips: &[String], enable: bool) 
         }
         for bin in ["iptables", "ip6tables"] {
             let is_v6 = bin == "ip6tables";
+            // A separate rule identity lets us remove only the temporary
+            // accepts, including after a partially failed setup.
+            let fake = [
+                "-m",
+                "mark",
+                "--mark",
+                ZAPRET_FWMARK,
+                "-m",
+                "comment",
+                "--comment",
+                chain,
+                "-j",
+                "ACCEPT",
+            ];
+            delete_rule_all(bin, "mangle", "PORTMASTER-INGEST-OUTPUT", &fake);
+            delete_rule_all(bin, "filter", "PORTMASTER-FILTER", &fake);
             // Always clear any previous probe rules first.
             let _ = run_ipt(bin, &["-t", "mangle", "-F", chain]);
             delete_rule_all(bin, "mangle", "POSTROUTING", &["-j", chain]);
+            let _ = run_ipt(bin, &["-t", "mangle", "-X", chain]);
             if !enable {
-                let _ = run_ipt(bin, &["-t", "mangle", "-X", chain]);
                 continue;
             }
-            let family_ips: Vec<&String> =
-                target_ips.iter().filter(|ip| ip.contains(':') == is_v6).collect();
+            let family_ips: Vec<&String> = target_ips
+                .iter()
+                .filter(|ip| ip.contains(':') == is_v6)
+                .collect();
             if family_ips.is_empty() {
                 continue;
             }
-            let mut family_ok = ensure_rule_at_top(
-                bin,
-                "mangle",
-                "PORTMASTER-INGEST-OUTPUT",
-                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
-            );
-            family_ok &= ensure_rule_at_top(
-                bin,
-                "filter",
-                "PORTMASTER-FILTER",
-                &["-m", "mark", "--mark", ZAPRET_FWMARK, "-j", "ACCEPT"],
-            );
-            let _ = run_ipt(bin, &["-t", "mangle", "-N", chain]);
-            family_ok &= ensure_rule_at_top(bin, "mangle", "POSTROUTING", &["-j", chain]);
+            let mut family_ok =
+                ensure_rule_at_top(bin, "mangle", "PORTMASTER-INGEST-OUTPUT", &fake);
+            family_ok &= ensure_rule_at_top(bin, "filter", "PORTMASTER-FILTER", &fake);
+            family_ok &= run_ipt(bin, &["-t", "mangle", "-N", chain]);
             for ip in family_ips {
-                for proto in ["tcp", "udp"] {
-                    family_ok &= run_ipt(
-                        bin,
-                        &[
-                            "-t",
-                            "mangle",
-                            "-A",
-                            chain,
-                            "-d",
-                            ip,
-                            "-p",
-                            proto,
-                            "--dport",
-                            "443",
-                            "-m",
-                            "mark",
-                            "--mark",
-                            PORTMASTER_MARK_ACCEPT_FINAL,
-                            "-m",
-                            "mark",
-                            "!",
-                            "--mark",
-                            ZAPRET_FWMARK,
-                            "-m",
-                            "connbytes",
-                            "--connbytes",
-                            "1:15",
-                            "--connbytes-mode",
-                            "packets",
-                            "--connbytes-dir",
-                            "original",
-                            "-j",
-                            "NFQUEUE",
-                            "--queue-num",
-                            &qnum_str,
-                            "--queue-bypass",
-                        ],
-                    );
-                }
+                family_ok &= run_ipt(
+                    bin,
+                    &[
+                        "-t",
+                        "mangle",
+                        "-A",
+                        chain,
+                        "-d",
+                        ip,
+                        "-p",
+                        if udp.is_some() { "udp" } else { "tcp" },
+                        "--dport",
+                        &udp.unwrap_or(443).to_string(),
+                        "-m",
+                        "mark",
+                        "--mark",
+                        PORTMASTER_MARK_ACCEPT_FINAL,
+                        "-j",
+                        "NFQUEUE",
+                        "--queue-num",
+                        &qnum_str,
+                    ],
+                );
             }
+            family_ok &= ensure_rule_at_top(bin, "mangle", "POSTROUTING", &["-j", chain]);
             if !family_ok {
                 tracing::warn!(bin, chain, "zapret: failed to install probe routing rules");
                 ok = false;
@@ -433,7 +460,7 @@ fn set_probe_rules(chain: &str, qnum: u16, target_ips: &[String], enable: bool) 
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (chain, qnum, target_ips, enable);
+        let _ = (chain, qnum, target_ips, enable, udp);
         true
     }
 }
@@ -444,7 +471,10 @@ mod tests {
 
     #[test]
     fn splits_and_formats_multiport_chunks() {
-        assert_eq!(multiport_chunks("80,443,19294-19344"), vec!["80,443,19294:19344"]);
+        assert_eq!(
+            multiport_chunks("80,443,19294-19344"),
+            vec!["80,443,19294:19344"]
+        );
         assert_eq!(
             multiport_chunks("80, 443, invalid, 1024-65535, 80"),
             vec!["80,443,1024:65535"]

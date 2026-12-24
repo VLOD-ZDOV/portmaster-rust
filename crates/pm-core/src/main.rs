@@ -57,6 +57,8 @@ fn main() -> ExitCode {
                 eprintln!("failed to clean up IPv6 iptables: {error}");
                 failed = true;
             }
+            pm_zapret::iptables_linux::set_autotune_probe_rules(&[], false);
+            pm_zapret::iptables_linux::set_watchdog_probe_rules(&[], false);
             pm_zapret::cleanup_iptables();
             if failed {
                 return ExitCode::FAILURE;
