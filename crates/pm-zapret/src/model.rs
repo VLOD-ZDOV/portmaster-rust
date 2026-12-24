@@ -160,6 +160,8 @@ pub struct AutoTuneCandidateResult {
     #[serde(default)]
     pub quic_ms: Option<u64>,
     #[serde(default)]
+    pub quic_host: Option<String>,
+    #[serde(default)]
     pub quic_error: Option<String>,
     #[serde(default)]
     pub voice_ms: Option<u64>,

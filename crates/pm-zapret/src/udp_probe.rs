@@ -7,7 +7,14 @@ use pm_proxy::upstream::socks5;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::rustls::{self, RootCertStore};
 
+#[cfg(test)]
 use crate::autotune::YOUTUBE;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Probe {
+    Quic(&'static str),
+    Voice(VoiceTarget),
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VoiceTarget {
@@ -158,10 +165,10 @@ impl Relay {
 async fn exchange(
     socket: std::net::UdpSocket,
     target: SocketAddr,
-    voice: Option<VoiceTarget>,
+    probe: Probe,
     roots: RootCertStore,
 ) -> Result<(), Error> {
-    if let Some(v) = voice {
+    if let Probe::Voice(v) = probe {
         let socket = UdpSocket::from_std(socket)?;
         socket.connect(target).await?;
         if v.ssrc.is_none() {
@@ -190,7 +197,7 @@ async fn exchange(
                 break;
             }
         }
-    } else {
+    } else if let Probe::Quic(host) = probe {
         let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -206,7 +213,7 @@ async fn exchange(
             Arc::new(quinn::TokioRuntime),
         )?;
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
-        let conn = endpoint.connect(target, YOUTUBE)?.await?;
+        let conn = endpoint.connect(target, host)?.await?;
         let info = conn
             .handshake_data()
             .and_then(|h| h.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
@@ -221,7 +228,7 @@ async fn exchange(
 async fn routed(
     proxy: Option<u16>,
     addr: SocketAddr,
-    voice: Option<VoiceTarget>,
+    probe: Probe,
     roots: RootCertStore,
 ) -> Result<(), Error> {
     if let Some(port) = proxy {
@@ -233,7 +240,7 @@ async fn routed(
         let src = client.local_addr()?;
         tokio::select! {
             r = relay.forward(local, src) => r,
-            r = exchange(client, dest, voice, roots) => r,
+            r = exchange(client, dest, probe, roots) => r,
         }
     } else {
         let client = std::net::UdpSocket::bind(if addr.is_ipv4() {
@@ -242,15 +249,11 @@ async fn routed(
             "[::]:0"
         })?;
         client.set_nonblocking(true)?;
-        exchange(client, addr, voice, roots).await
+        exchange(client, addr, probe, roots).await
     }
 }
 
-pub(crate) fn run(
-    proxy: Option<u16>,
-    addr: SocketAddr,
-    voice: Option<VoiceTarget>,
-) -> Result<u64, String> {
+pub(crate) fn run(proxy: Option<u16>, addr: SocketAddr, probe: Probe) -> Result<u64, String> {
     // Also used by synchronous watchdog calls on runtime worker threads.
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -260,7 +263,7 @@ pub(crate) fn run(
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let start = Instant::now();
         rt.block_on(async {
-            tokio::time::timeout(TIMEOUT, routed(proxy, addr, voice, roots))
+            tokio::time::timeout(TIMEOUT, routed(proxy, addr, probe, roots))
                 .await
                 .map_err(|_| "UDP probe timeout".to_string())?
                 .map_err(|e| e.to_string())
@@ -355,16 +358,17 @@ mod tests {
                 });
             }
         });
-        tokio::time::timeout(TIMEOUT, routed(proxy, addr, None, roots))
+        tokio::time::timeout(TIMEOUT, routed(proxy, addr, Probe::Quic(YOUTUBE), roots))
             .await
             .expect("h3 timeout")
             .unwrap();
-        assert!(
-            tokio::time::timeout(TIMEOUT, routed(proxy, addr, None, RootCertStore::empty()))
-                .await
-                .unwrap()
-                .is_err()
-        );
+        assert!(tokio::time::timeout(
+            TIMEOUT,
+            routed(proxy, addr, Probe::Quic(YOUTUBE), RootCertStore::empty())
+        )
+        .await
+        .unwrap()
+        .is_err());
         job.abort();
 
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -388,7 +392,12 @@ mod tests {
         });
         tokio::time::timeout(
             TIMEOUT,
-            routed(proxy, target.addr, Some(target), RootCertStore::empty()),
+            routed(
+                proxy,
+                target.addr,
+                Probe::Voice(target),
+                RootCertStore::empty(),
+            ),
         )
         .await
         .expect("discovery timeout")
@@ -414,7 +423,7 @@ mod tests {
             routed(
                 proxy,
                 addr,
-                Some(VoiceTarget::stun(addr)),
+                Probe::Voice(VoiceTarget::stun(addr)),
                 RootCertStore::empty(),
             ),
         )

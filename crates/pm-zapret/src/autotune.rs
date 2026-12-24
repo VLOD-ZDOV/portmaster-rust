@@ -1,6 +1,6 @@
 //! Repeated HTTPS checks through native Zapret or a dedicated ByeDPI proxy.
 
-use crate::udp_probe::VoiceTarget;
+use crate::udp_probe::{Probe, VoiceTarget};
 use std::collections::HashSet;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -307,14 +307,10 @@ impl Drop for ProbeRoute {
     }
 }
 
-fn udp_check(
-    proxy: Option<u16>,
-    watchdog: bool,
-    voice: Option<VoiceTarget>,
-) -> Result<u64, String> {
-    let addr = match voice {
-        Some(target) => target.addr,
-        None => (YOUTUBE, 443)
+fn udp_check(proxy: Option<u16>, watchdog: bool, probe: Probe) -> Result<u64, String> {
+    let addr = match probe {
+        Probe::Voice(target) => target.addr,
+        Probe::Quic(host) => (host, 443)
             .to_socket_addrs()
             .map_err(|e| e.to_string())?
             .min_by_key(|a| a.is_ipv6())
@@ -348,7 +344,7 @@ fn udp_check(
             .map(Option::flatten)
     };
     let before = packets()?;
-    let ms = crate::udp_probe::run(proxy, addr, voice)?;
+    let ms = crate::udp_probe::run(proxy, addr, probe)?;
     if before.is_some() && packets()? <= before {
         return Err("no UDP traffic through NFQUEUE".into());
     }
@@ -442,7 +438,7 @@ fn voice_check(
                 return Err("voice port outside strategy scope".into());
             }
             ctrl.voice_state("discovery");
-            return udp_check(proxy, watchdog, Some(native)).map(|ms| (ms, false));
+            return udp_check(proxy, watchdog, Probe::Voice(native)).map(|ms| (ms, false));
         }
         if let Some(socket) = flow {
             if !in_scope(socket.remote) {
@@ -461,8 +457,12 @@ fn voice_check(
                 return sample.map(|ms| (ms, true));
             }
             ctrl.voice_state("stun");
-            return udp_check(proxy, watchdog, Some(VoiceTarget::stun(socket.remote)))
-                .map(|ms| (ms, false));
+            return udp_check(
+                proxy,
+                watchdog,
+                Probe::Voice(VoiceTarget::stun(socket.remote)),
+            )
+            .map(|ms| (ms, false));
         }
         ctrl.voice_state("looking");
         if Instant::now() >= deadline {
@@ -472,10 +472,24 @@ fn voice_check(
     }
 }
 
+// Flowseal's domain QUIC section usually covers the YouTube video CDN
+// while its separate TLS section covers www.youtube.com. Never count
+// an uncovered connection merely because the UDP queue saw packets.
+pub(crate) fn quic_host(
+    profile: &ZapretProfile,
+    includes: &[String],
+    excludes: &[String],
+) -> Option<&'static str> {
+    [YOUTUBE, "redirector.googlevideo.com"]
+        .into_iter()
+        .find(|host| covers_service(profile, host, includes, excludes, true))
+}
+
 pub(crate) fn verify_udp(
     ctrl: &AutoTuneController,
     proxy: Option<u16>,
-    ports: &str,
+    profile: &ZapretProfile,
+    desired: &crate::AppliedState,
 ) -> Result<(), String> {
     let (quic, voice) = {
         let st = ctrl.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,10 +499,12 @@ pub(crate) fn verify_udp(
         )
     };
     if quic {
-        udp_check(proxy, true, None)?;
+        let host = quic_host(profile, &desired.custom_hostlist, &desired.exclude_hostlist)
+            .ok_or("QUIC target no longer covered")?;
+        udp_check(proxy, true, Probe::Quic(host))?;
     }
     if voice {
-        let result = voice_check(ctrl, proxy, true, ports);
+        let result = voice_check(ctrl, proxy, true, &profile.udp_ports);
         ctrl.voice_state(if result.is_ok() { "ok" } else { "failed" });
         result?;
     }
@@ -821,6 +837,7 @@ pub(crate) fn failed_candidate(
         discord_ms: None,
         discord_error: Some(err_msg),
         quic_ms: None,
+        quic_host: None,
         quic_error: None,
         voice_ms: None,
         voice_live: false,
@@ -991,13 +1008,7 @@ pub(crate) fn start_seeded(
         (!test_youtube || eligible(YOUTUBE))
             && (!test_discord || eligible(DISCORD))
             && (!quic
-                || covers_service(
-                    p,
-                    YOUTUBE,
-                    &desired.custom_hostlist,
-                    &desired.exclude_hostlist,
-                    true,
-                ))
+                || quic_host(p, &desired.custom_hostlist, &desired.exclude_hostlist).is_some())
             && seen.insert((
                 p.flavor,
                 p.args.clone(),
@@ -1344,7 +1355,10 @@ fn benchmark(
         Err(error) => (None, Some(error)),
     };
     if udp.quic && !zapret.autotune.cancel.load(Ordering::Acquire) {
-        (result.quic_ms, result.quic_error) = add_sample(udp_check(proxy, false, None));
+        let host = quic_host(prof, includes, excludes).ok_or("no covered QUIC host")?;
+        result.quic_host = Some(host.into());
+        (result.quic_ms, result.quic_error) =
+            add_sample(udp_check(proxy, false, Probe::Quic(host)));
     }
     if udp.voice {
         let sample = voice_check(&zapret.autotune, proxy, false, &prof.udp_ports);
@@ -1370,6 +1384,20 @@ fn benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_uses_covered_video_host_and_respects_exclusions() {
+        let mut p = crate::builtin_zapret2_profiles().remove(0);
+        p.args = vec![
+            "--filter-udp=443".into(),
+            "--hostlist-domains=googlevideo.com".into(),
+            "--lua-desync=fake".into(),
+        ];
+        assert_eq!(quic_host(&p, &[], &[]), Some("redirector.googlevideo.com"));
+        assert_eq!(quic_host(&p, &[], &["googlevideo.com".into()]), None);
+        p.args[1] = "--hostlist-domains=discord.com".into();
+        assert!(quic_host(&p, &[], &[]).is_none());
+    }
 
     #[test]
     fn presets_interleave_available_engines() {

@@ -1225,8 +1225,7 @@ impl Zapret {
                 } else {
                     None
                 };
-                autotune::verify_udp(&self.autotune, proxy, &found.udp_ports)
-                    .map_err(Error::Process)?;
+                autotune::verify_udp(&self.autotune, proxy, found, &old).map_err(Error::Process)?;
                 if expected.is_some() && self.autotune.cancel.load(Ordering::Acquire) {
                     return Err(Error::InvalidRequest("auto-tune cancelled".into()));
                 }

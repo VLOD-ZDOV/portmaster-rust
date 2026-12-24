@@ -1047,6 +1047,12 @@ fn native_flowseal_release_dry_run() {
             );
         }
         assert!(!profiles.is_empty());
+        assert!(
+            profiles
+                .iter()
+                .any(|p| crate::autotune::quic_host(p, &[], &[]).is_some()),
+            "no usable Flowseal QUIC profile"
+        );
         for profile in &profiles {
             let out = std::process::Command::new(std::env::var("NFQWS2").unwrap())
                 .current_dir(dir.join("bin"))

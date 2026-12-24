@@ -847,8 +847,8 @@ Item {
                                         color: ms ? "#1de966" : "#ef5350"
                                         font.pixelSize: 11
                                         HoverHandler { id: udpHover }
-                                        ToolTip.visible: udpHover.hovered && !ms
-                                        ToolTip.text: candidate ? candidate[modelData + "Error"] || candidate.youtubeError || "—" : ""
+                                        ToolTip.visible: udpHover.hovered && (!ms || (modelData === "quic" && !!candidate.quicHost))
+                                        ToolTip.text: candidate ? (modelData === "quic" && candidate.quicHost ? candidate.quicHost + "  " : "") + (candidate[modelData + "Error"] || (ms ? "" : candidate.youtubeError || "—")) : ""
                                     }
                                 }
                                 Button {
