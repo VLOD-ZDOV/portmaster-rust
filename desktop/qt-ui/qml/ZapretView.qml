@@ -27,6 +27,69 @@ Item {
     property bool showFirewallWarning: false
     property string selectedFlavor: ""
 
+    function voiceHint(state) {
+        switch (state) {
+        case "looking": return pm.isRu ? "Ищу голосовой канал. Войдите в Discord или Vesktop с включённым брандмауэром." : "Looking for a voice channel. Join in Discord or Vesktop with the firewall running."
+        case "found": return pm.isRu ? "Голосовой канал найден. Оставайтесь в канале." : "Voice connection found. Stay in the channel."
+        case "live": return pm.isRu ? "Проверяю обмен UDP в активном голосовом канале…" : "Checking UDP traffic in the active voice channel…"
+        case "stun": return pm.isRu ? "Проверяю ответ STUN голосового сервера…" : "Checking the voice server’s STUN response…"
+        case "discovery": return pm.isRu ? "Проверяю Discord IP Discovery…" : "Checking Discord IP Discovery…"
+        case "missing": return pm.isRu ? "Канал не найден. Проверьте брандмауэр и войдите в голосовой канал." : "No voice channel found. Check the firewall and join a voice channel."
+        case "scope": return pm.isRu ? "Эта стратегия не поддерживает порт голосового канала." : "This strategy does not cover the voice port."
+        case "idle": return pm.isRu ? "Нет исходящих пакетов через стратегию. Перезайдите в канал." : "No voice packets through this strategy. Rejoin the channel."
+        case "failed": return pm.isRu ? "Голосовой сервер не подтвердил обмен UDP. Подробности в строке результата." : "Voice UDP unconfirmed. See the result row."
+        case "ok": return pm.isRu ? "Получен ответ по UDP от голосового сервера." : "Voice server UDP response received."
+        default: return ""
+        }
+    }
+
+    Popup {
+        id: assignPopup
+        property var result: ({})
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(440, root.width - 24)
+        height: Math.min(410, root.height - 24)
+        modal: true
+        padding: 14
+        background: Rectangle { radius: 8; color: "#18181c"; border.color: "#3f4450" }
+        onOpened: { appSearch.text = ""; appSearch.forceActiveFocus() }
+        contentItem: ColumnLayout {
+            spacing: 9
+            Label { text: pm.isRu ? "Назначить приложению" : "Assign to an app"; color: "white"; font.bold: true }
+            Label {
+                Layout.fillWidth: true; elide: Text.ElideRight; color: "#8ab8f8"
+                text: (assignPopup.result.flavor || "") + " · " + (assignPopup.result.name || "")
+            }
+            Label {
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#b2b2bf"; font.pixelSize: 11
+                text: pm.isRu ? "Выбор включит стратегию для приложения и заменит его ручные аргументы. Глобальный профиль сохранится."
+                              : "Selecting an app enables this strategy and replaces its custom arguments. The global profile stays unchanged."
+            }
+            TextField {
+                id: appSearch; Layout.fillWidth: true
+                placeholderText: pm.isRu ? "Найти приложение" : "Search apps"
+                color: "white"; background: Rectangle { color: "#282830"; radius: 4 }
+            }
+            ListView {
+                id: assignList
+                Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 3
+                model: (pm.allApps || []).filter(function(a) {
+                    return a.key && (a.name || a.id || "").toLowerCase().indexOf(appSearch.text.toLowerCase()) >= 0
+                })
+                ScrollBar.vertical: PmScrollBar {}
+                delegate: ItemDelegate {
+                    width: assignList.width - 10; height: 34
+                    background: Rectangle { color: parent.hovered ? "#263246" : "#202026"; radius: 4 }
+                    contentItem: Label { color: "white"; text: modelData.name || modelData.id; elide: Text.ElideRight }
+                    onClicked: {
+                        pm.assignTestedStrategy(modelData.key, assignPopup.result.profileId, assignPopup.result.flavor)
+                        assignPopup.close()
+                    }
+                }
+            }
+        }
+    }
+
     function startSelected() {
         if (currentFlavor() === pm.zapretStatus.flavor && pm.zapretStatus.activeProfileId) {
             pm.startZapret()
@@ -561,10 +624,19 @@ Item {
             Layout.fillWidth: true
             property var tuneResults: pm.zapretAutotune.results || []
             property bool isRunning: !!pm.zapretAutotune.running
-            property string tuneError: pm.zapretAutotune.error || pm.zapretStatus.error ||
-                (root.tuneVoice && root.tuneDiscord && !isRunning
-                 ? (pm.isRu ? "После старта войдите в голосовой канал Discord за 45 с. Проверяется UDP-соединение без передачи звука."
-                            : "Join Discord voice within 45 s of starting. Tests UDP connectivity without sending audio.") : "")
+            property string tuneError: {
+                var t = pm.zapretAutotune
+                var hint = root.voiceHint(t.voiceState)
+                if (t.error === "no strategy passed every required check" && pm.isRu)
+                    return "Нет стратегии, прошедшей все проверки. " + (hint || "")
+                if (t.error) return t.error
+                if (isRunning && hint) return hint
+                if (pm.zapretStatus.error) return pm.zapretStatus.error
+                if (root.tuneVoice && root.tuneDiscord)
+                    return pm.isRu ? "Оставайтесь в голосовом канале Discord или Vesktop. На Linux тест может временно менять обработку UDP звонка."
+                                   : "Stay in Discord or Vesktop voice. On Linux the test may temporarily change how call UDP is handled."
+                return ""
+            }
             height: Math.min(280, 56 + (tuneError ? 26 : 0) + (isRunning ? 28 : 0) + (tuneResults.length > 0 ? Math.min(138, tuneResults.length * 32 + 12) : 0))
             radius: 6
             color: "#18181c"
@@ -625,7 +697,7 @@ Item {
                             model: [
                                 { id: "adaptive", label: pm.isRu ? "С генерацией" : "Adaptive" },
                                 { id: "byebyedpi", label: "ByeByeDPI" },
-                                { id: "presets", label: pm.isRu ? "Пресеты" : "Presets" }
+                                { id: "presets", label: Qt.platform.os === "linux" ? (pm.isRu ? "Все пресеты" : "All presets") : (pm.isRu ? "Пресеты" : "Presets") }
                             ]
                             delegate: Rectangle {
                                 visible: modelData.id !== "byebyedpi" || root.currentFlavor() === "byedpi"
@@ -704,9 +776,7 @@ Item {
                     Label {
                         Layout.maximumWidth: parent.width * 0.65
                         elide: Text.ElideRight
-                        text: pm.zapretAutotune.currentProfile === "Waiting for Discord voice"
-                              ? (pm.isRu ? "Войдите в голосовой канал Discord в течение 45 с" : "Join Discord voice within 45 s")
-                              : (pm.zapretAutotune.currentIndex || 0) + "/" + (pm.zapretAutotune.total || 0)
+                        text: (pm.zapretAutotune.currentIndex || 0) + "/" + (pm.zapretAutotune.total || 0)
                               + (pm.zapretAutotune.generation ? " • G" + pm.zapretAutotune.generation : "")
                               + (pm.zapretAutotune.currentProfile ? (" — " + pm.zapretAutotune.currentProfile) : "")
                         color: "#8ab8f8"; font.pixelSize: 11
@@ -743,7 +813,7 @@ Item {
                                 spacing: 10
                                 Label {
                                     Layout.fillWidth: true
-                                    text: (isBest ? "★ " : "") + (modelData.name || modelData.profileId || "")
+                                    text: (isBest ? "★ " : "") + (modelData.flavor || "") + " · " + (modelData.name || modelData.profileId || "")
                                     color: "#ffffff"; font.pixelSize: 11; font.bold: isBest
                                     elide: Text.ElideRight
                                 }
@@ -773,13 +843,24 @@ Item {
                                         property var candidate: parent.parent.candidate
                                         visible: (pm.zapretAutotune.targets || []).indexOf(modelData) >= 0
                                         property var ms: candidate ? candidate[modelData + "Ms"] : null
-                                        text: (modelData === "quic" ? "QUIC " : (pm.isRu ? "Голос " : "Voice ")) + (ms ? ms + " ms" : "FAIL")
+                                        text: (modelData === "quic" ? "QUIC " : (pm.isRu ? "Голос " : "Voice ")) + (ms ? (modelData === "voice" && candidate.voiceLive ? "UDP ✓" : ms + " ms") : "FAIL")
                                         color: ms ? "#1de966" : "#ef5350"
                                         font.pixelSize: 11
                                         HoverHandler { id: udpHover }
                                         ToolTip.visible: udpHover.hovered && !ms
                                         ToolTip.text: candidate ? candidate[modelData + "Error"] || candidate.youtubeError || "—" : ""
                                     }
+                                }
+                                Button {
+                                    visible: Qt.platform.os === "linux"
+                                    enabled: !pm.zapretAutotune.running && modelData.successPercent === 100
+                                    Layout.preferredHeight: 21
+                                    opacity: enabled ? 1 : 0.45
+                                    background: Rectangle { color: parent.hovered ? "#254063" : "#202c40"; radius: 4; border.color: "#486898" }
+                                    contentItem: Label { text: parent.text; color: "#a5ccff"; font.pixelSize: 10; verticalAlignment: Text.AlignVCenter }
+                                    text: pm.isRu ? "Для приложения" : "For app"
+                                    font.pixelSize: 10
+                                    onClicked: { assignPopup.result = modelData; assignPopup.open() }
                                 }
                                 Rectangle {
                                     height: 20; radius: 3

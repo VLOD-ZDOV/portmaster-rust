@@ -199,6 +199,10 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 .and_then(Value::as_str)
                 .map(ZapretFlavor::parse);
             let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(true);
+            if body.get("saveForApp").and_then(Value::as_bool) == Some(true) {
+                let profile = sel.tested_profile(id, flavor).map_err(crate::Error::api)?;
+                return serde_json::to_value(profile).map_err(pm_api::ApiError::Json);
+            }
             sel.select_or_save_profile(id, flavor, apply)
                 .map_err(crate::Error::api)?;
             serde_json::to_value(sel.status()).map_err(pm_api::ApiError::Json)
@@ -305,12 +309,7 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
         )
         .with_read(PERMIT_USER)
         .with_struct(move |_| {
-            let st = tune_st
-                .autotune
-                .status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let st = tune_st.autotune.snapshot();
             serde_json::to_value(st).map_err(pm_api::ApiError::Json)
         }),
     )?;

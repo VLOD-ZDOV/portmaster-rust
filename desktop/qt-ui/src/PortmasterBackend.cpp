@@ -1,3 +1,4 @@
+#include <QSysInfo>
 #include "PortmasterBackend.h"
 
 #include <QApplication>
@@ -3044,6 +3045,37 @@ void PortmasterBackend::setAppZapretMode(const QString& scopedKey, const QString
     }
 }
 
+void PortmasterBackend::assignTestedStrategy(const QString& scopedKey, const QString& profileId, const QString& flavor) {
+    if (profileId.isEmpty() || !m_profiles.contains(scopedKey) || m_demoMode) return;
+    const QJsonObject request{
+        {QStringLiteral("id"), profileId},
+        {QStringLiteral("flavor"), flavor},
+        {QStringLiteral("saveForApp"), true},
+        {QStringLiteral("apply"), false},
+    };
+    m_api->httpPost(QStringLiteral("/api/v1/zapret/select-profile"),
+        QJsonDocument(request).toJson(QJsonDocument::Compact), QStringLiteral("application/json"),
+        [this, scopedKey, profileId](int code, const QByteArray& response, const QString& error) {
+            if (code != 200 || QJsonDocument::fromJson(response).object().value(QStringLiteral("id")).toString() != profileId) {
+                emit toastMessage(QStringLiteral("Zapret"), error.isEmpty() ? QString::fromUtf8(response) : error, true);
+                return;
+            }
+            if (!m_profiles.contains(scopedKey)) return;
+            auto app = m_profiles.value(scopedKey);
+            auto cfg = app.value(QStringLiteral("Config")).toObject();
+            // Submit one profile update. Old custom arguments would replace the tested strategy.
+            writeProfileCfg(cfg, QStringLiteral("zapret/mode"), QStringLiteral("enabled"));
+            writeProfileCfg(cfg, QStringLiteral("zapret/customArgs"), QJsonValue::Undefined);
+            writeProfileCfg(cfg, QStringLiteral("zapret/profileId"), profileId);
+            app.insert(QStringLiteral("Config"), cfg);
+            m_profiles.insert(scopedKey, app);
+            m_api->sendPutFrame(QStringLiteral("update"), scopedKey, app);
+            rebuildAppsCache();
+            if (scopedKey == m_selectedProfileKey) rebuildSelectedAppCache();
+            refreshHttpData();
+        });
+}
+
 void PortmasterBackend::setAppZapretProfile(const QString& scopedKey, const QString& profileId) {
     const QString trimmed = profileId.trimmed();
     if (trimmed.isEmpty()) resetAppSetting(scopedKey, QStringLiteral("zapret/profileId"));
@@ -3051,8 +3083,9 @@ void PortmasterBackend::setAppZapretProfile(const QString& scopedKey, const QStr
         const auto flavor = m_zapretStatusMap.value(QStringLiteral("flavor")).toString();
         for (const auto& item : std::as_const(m_zapretProfilesList)) {
             const auto profile = item.toMap();
+            const auto engine = profile.value(QStringLiteral("flavor")).toString();
             if (profile.value(QStringLiteral("id")).toString() == trimmed &&
-                profile.value(QStringLiteral("flavor")).toString() == flavor) {
+                (engine == flavor || QSysInfo::kernelType() == QLatin1String("linux"))) {
                 setAppSetting(scopedKey, QStringLiteral("zapret/profileId"), trimmed);
                 return;
             }

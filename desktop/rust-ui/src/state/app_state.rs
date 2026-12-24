@@ -184,6 +184,8 @@ pub struct AutoTuneCandidate {
     #[serde(default)]
     pub quic_ms: Option<u64>,
     pub voice_ms: Option<u64>,
+    #[serde(default)]
+    pub voice_live: bool,
     pub quic_error: Option<String>,
     pub voice_error: Option<String>,
     #[serde(default)]
@@ -213,6 +215,8 @@ pub struct AutoTuneStatus {
     pub current_index: usize,
     #[serde(default)]
     pub current_profile: String,
+    #[serde(default)]
+    pub voice_state: String,
     #[serde(default)]
     pub best_profile_id: Option<String>,
     #[serde(default)]

@@ -164,6 +164,8 @@ pub struct AutoTuneCandidateResult {
     #[serde(default)]
     pub voice_ms: Option<u64>,
     #[serde(default)]
+    pub voice_live: bool,
+    #[serde(default)]
     pub voice_error: Option<String>,
     #[serde(default)]
     pub passed_checks: usize,
@@ -214,6 +216,8 @@ pub struct AutoTuneStatus {
     pub total: usize,
     pub current_profile: String,
     #[serde(default)]
+    pub voice_state: String,
+    #[serde(default)]
     pub best_profile_id: Option<String>,
     #[serde(default)]
     pub results: Vec<AutoTuneCandidateResult>,
@@ -233,6 +237,7 @@ impl Default for AutoTuneStatus {
             current_index: 0,
             total: 0,
             current_profile: String::new(),
+            voice_state: String::new(),
             best_profile_id: None,
             results: Vec::new(),
             error: None,

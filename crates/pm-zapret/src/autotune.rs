@@ -101,12 +101,26 @@ pub fn byedpi_strategy_bank() -> Vec<ZapretProfile> {
         .collect()
 }
 
+/// Snapshot of an accepted, still active Discord UDP connection. No
+/// packet contents, account information or addresses are exposed via API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceFlow {
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    pub started: i64,
+    pub received: u64,
+    pub direct: bool,
+}
+
+type VoiceSource = Box<dyn Fn() -> Option<VoiceFlow> + Send + Sync>;
+
 /// Coordinates background strategy benchmarking and cancellation.
 pub struct AutoTuneController {
     pub status: Mutex<AutoTuneStatus>,
     pub cancel: AtomicBool,
     listening: AtomicBool,
     voice: Mutex<Option<VoiceTarget>>,
+    source: std::sync::OnceLock<VoiceSource>,
 }
 
 impl Default for AutoTuneController {
@@ -116,6 +130,7 @@ impl Default for AutoTuneController {
             cancel: AtomicBool::new(false),
             listening: AtomicBool::new(false),
             voice: Mutex::new(None),
+            source: std::sync::OnceLock::new(),
         }
     }
 }
@@ -141,28 +156,56 @@ impl AutoTuneController {
         }
     }
 
-    fn wait_for_voice(&self) -> Option<VoiceTarget> {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        while self.waiting_for_voice()
-            && !self.cancel.load(Ordering::Acquire)
-            && Instant::now() < deadline
+    pub fn set_voice_source(&self, source: VoiceSource) {
+        let _ = self.source.set(source);
+    }
+
+    fn flow(&self) -> Option<VoiceFlow> {
+        self.source.get().and_then(|source| source())
+    }
+
+    pub(crate) fn snapshot(&self) -> AutoTuneStatus {
+        let mut st = self
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if st.running
+            && matches!(st.voice_state.as_str(), "looking" | "missing")
+            && (self.flow().is_some()
+                || self
+                    .voice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some())
         {
-            std::thread::sleep(Duration::from_millis(100));
+            st.voice_state = "found".to_owned();
         }
+        st
+    }
+
+    fn voice_state(&self, state: &str) {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .voice_state = state.into();
+    }
+
+    fn clear_voice(&self) {
         self.listening.store(false, Ordering::Release);
-        *self.voice.lock().unwrap_or_else(|e| e.into_inner())
+        self.voice.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
 #[derive(Default, Copy, Clone)]
 struct DatagramTests {
     quic: bool,
-    voice: Option<VoiceTarget>,
+    voice: bool,
 }
 
 impl DatagramTests {
     fn count(self) -> usize {
-        usize::from(self.quic) + usize::from(self.voice.is_some())
+        usize::from(self.quic) + usize::from(self.voice)
     }
 }
 
@@ -174,6 +217,8 @@ static PROBE_LOCK: Mutex<()> = Mutex::new(());
 struct ProbeRoute {
     #[cfg(target_os = "linux")]
     udp: Option<u16>,
+    #[cfg(target_os = "linux")]
+    live: Option<SocketAddr>,
     #[cfg(target_os = "linux")]
     rules: Option<(std::sync::MutexGuard<'static, ()>, bool, Vec<String>)>,
 }
@@ -211,6 +256,7 @@ impl ProbeRoute {
             let route = Self {
                 rules: Some((lock, watchdog, ips)),
                 udp: None,
+                live: None,
             };
             if !route.install(true) {
                 return Err("failed to install NFQUEUE probe rules".into());
@@ -222,6 +268,8 @@ impl ProbeRoute {
             #[cfg(target_os = "linux")]
             udp: None,
             #[cfg(target_os = "linux")]
+            live: None,
+            #[cfg(target_os = "linux")]
             rules: None,
         })
     }
@@ -229,6 +277,9 @@ impl ProbeRoute {
     #[cfg(target_os = "linux")]
     fn install(&self, enable: bool) -> bool {
         if let (Some(port), Some((_, watchdog, ips))) = (self.udp, &self.rules) {
+            if let Some(local) = self.live {
+                return crate::iptables_linux::set_voice_rules(ips, local, port, *watchdog, enable);
+            }
             return crate::iptables_linux::set_udp_probe_rules(ips, port, *watchdog, enable);
         }
         match &self.rules {
@@ -275,6 +326,7 @@ fn udp_check(
         let route = ProbeRoute {
             rules: Some((lock, watchdog, vec![addr.ip().to_string()])),
             udp: Some(addr.port()),
+            live: None,
         };
         if !route.install(true) {
             return Err("failed to route UDP probe".into());
@@ -303,7 +355,128 @@ fn udp_check(
     Ok(ms)
 }
 
-pub(crate) fn verify_udp(ctrl: &AutoTuneController, proxy: Option<u16>) -> Result<(), String> {
+#[cfg(target_os = "linux")]
+fn same_socket(a: VoiceFlow, b: VoiceFlow) -> bool {
+    a.started == b.started && a.local == b.local && a.remote == b.remote && b.direct
+}
+
+#[cfg(target_os = "linux")]
+fn observe_exchange(
+    ctrl: &AutoTuneController,
+    flow: VoiceFlow,
+    mut packets: impl FnMut() -> Result<u64, String>,
+    timeout: Duration,
+) -> Result<u64, String> {
+    let start = Instant::now();
+    let mut baseline = None;
+    while start.elapsed() < timeout {
+        if ctrl.cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        if let Some(now) = ctrl.flow() {
+            if !same_socket(flow, now) {
+                return Err("voice socket changed".into());
+            }
+            if let Some(rx) = baseline {
+                if now.received > rx {
+                    return Ok(start.elapsed().as_millis().max(1) as u64);
+                }
+            } else if packets()? > 0 {
+                // Exclude bytes already delivered before this strategy's first packet.
+                baseline = Some(now.received);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(if baseline.is_some() {
+        "voice UDP sent but no new reply"
+    } else {
+        "no voice traffic through candidate queue"
+    }
+    .into())
+}
+
+#[cfg(target_os = "linux")]
+fn live_voice(ctrl: &AutoTuneController, flow: VoiceFlow, watchdog: bool) -> Result<u64, String> {
+    let lock = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let route = ProbeRoute {
+        rules: Some((lock, watchdog, vec![flow.remote.ip().to_string()])),
+        udp: Some(flow.remote.port()),
+        live: Some(flow.local),
+    };
+    if !route.install(true) {
+        return Err("failed to route voice socket".into());
+    }
+    observe_exchange(
+        ctrl,
+        flow,
+        || {
+            route
+                .packets()?
+                .ok_or_else(|| "missing voice queue counter".into())
+        },
+        Duration::from_secs(6),
+    )
+}
+
+fn voice_check(
+    ctrl: &AutoTuneController,
+    proxy: Option<u16>,
+    watchdog: bool,
+    ports: &str,
+) -> Result<(u64, bool), String> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    #[cfg(target_os = "linux")]
+    let mut retries = 0;
+    let in_scope = |addr: SocketAddr| {
+        crate::port_matches_ranges(&crate::parse_port_ranges(ports), addr.port())
+    };
+    loop {
+        if ctrl.cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        let flow = ctrl.flow();
+        let target = *ctrl.voice.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(native) = target.filter(|t| flow.is_none_or(|f| f.remote == t.addr)) {
+            if !in_scope(native.addr) {
+                return Err("voice port outside strategy scope".into());
+            }
+            ctrl.voice_state("discovery");
+            return udp_check(proxy, watchdog, Some(native)).map(|ms| (ms, false));
+        }
+        if let Some(socket) = flow {
+            if !in_scope(socket.remote) {
+                return Err("voice port outside strategy scope".into());
+            }
+            #[cfg(target_os = "linux")]
+            if proxy.is_none() && socket.direct {
+                ctrl.voice_state("live");
+                let sample = live_voice(ctrl, socket, watchdog);
+                if sample.as_ref().err().map(String::as_str) == Some("voice socket changed")
+                    && retries == 0
+                {
+                    retries += 1;
+                    continue;
+                }
+                return sample.map(|ms| (ms, true));
+            }
+            ctrl.voice_state("stun");
+            return udp_check(proxy, watchdog, Some(VoiceTarget::stun(socket.remote)))
+                .map(|ms| (ms, false));
+        }
+        ctrl.voice_state("looking");
+        if Instant::now() >= deadline {
+            return Err("no active Discord or Vesktop voice socket".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub(crate) fn verify_udp(
+    ctrl: &AutoTuneController,
+    proxy: Option<u16>,
+    ports: &str,
+) -> Result<(), String> {
     let (quic, voice) = {
         let st = ctrl.status.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -315,12 +488,9 @@ pub(crate) fn verify_udp(ctrl: &AutoTuneController, proxy: Option<u16>) -> Resul
         udp_check(proxy, true, None)?;
     }
     if voice {
-        let target = ctrl
-            .voice
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ok_or("Discord voice session expired")?;
-        udp_check(proxy, true, Some(target))?;
+        let result = voice_check(ctrl, proxy, true, ports);
+        ctrl.voice_state(if result.is_ok() { "ok" } else { "failed" });
+        result?;
     }
     Ok(())
 }
@@ -653,6 +823,7 @@ pub(crate) fn failed_candidate(
         quic_ms: None,
         quic_error: None,
         voice_ms: None,
+        voice_live: false,
         voice_error: None,
         passed_checks: 0,
         total_checks,
@@ -698,6 +869,26 @@ pub fn start_autotune_with_mode(
         auto_apply,
         Options::default(),
     )
+}
+
+// Round robin keeps the first results useful even with a large Flowseal pack.
+fn preset_pool(profiles: Vec<ZapretProfile>, byedpi: bool, native: bool) -> Vec<ZapretProfile> {
+    let mut groups: [Vec<_>; 3] = Default::default();
+    for profile in profiles {
+        let index = match profile.flavor {
+            ZapretFlavor::ByeDpi if byedpi => 0,
+            ZapretFlavor::Zapret2 if native => 1,
+            ZapretFlavor::Flowseal if native => 2,
+            _ => continue,
+        };
+        groups[index].push(profile);
+    }
+    let mut groups = groups.map(Vec::into_iter);
+    let mut out = Vec::new();
+    while groups.iter().any(|g| g.len() > 0) {
+        out.extend(groups.iter_mut().filter_map(Iterator::next));
+    }
+    out
 }
 
 pub(crate) fn start_seeded(
@@ -764,11 +955,20 @@ pub(crate) fn start_seeded(
         "presets".to_string()
     };
 
-    let mut candidates: Vec<ZapretProfile> = zapret
-        .list_profiles()
-        .into_iter()
-        .filter(|p| p.flavor == flavor)
-        .collect();
+    let all_engines = cfg!(target_os = "linux") && effective_mode == "presets";
+    let mut candidates: Vec<ZapretProfile> = if all_engines {
+        preset_pool(
+            zapret.list_profiles(),
+            crate::byedpi_binary_path(&zapret.bin_dir).is_some(),
+            crate::zapret2_binary_path(&zapret.bin_dir).is_some(),
+        )
+    } else {
+        zapret
+            .list_profiles()
+            .into_iter()
+            .filter(|p| p.flavor == flavor)
+            .collect()
+    };
     if flavor == ZapretFlavor::ByeDpi && (adaptive || effective_mode == "byebyedpi") {
         let first = candidates.len();
         add_bank_candidates(&mut candidates, test_youtube, test_discord);
@@ -799,6 +999,7 @@ pub(crate) fn start_seeded(
                     true,
                 ))
             && seen.insert((
+                p.flavor,
                 p.args.clone(),
                 p.tcp_ports.clone(),
                 p.udp_ports.clone(),
@@ -807,8 +1008,12 @@ pub(crate) fn start_seeded(
     });
     if candidates.is_empty() {
         return Err(crate::Error::InvalidRequest(format!(
-            "no {} strategies cover selected HTTPS targets",
-            flavor.as_str()
+            "no {} strategies cover the selected targets",
+            if all_engines {
+                "installed"
+            } else {
+                flavor.as_str()
+            }
         )));
     }
 
@@ -825,22 +1030,27 @@ pub(crate) fn start_seeded(
     }
     if voice {
         targets.push("voice".into());
+        zapret.autotune.clear_voice();
         zapret.autotune.listening.store(true, Ordering::Release);
     }
     let initial = AutoTuneStatus {
         running: true,
-        flavor: flavor.as_str().to_string(),
+        flavor: if all_engines { "all" } else { flavor.as_str() }.to_string(),
         mode: effective_mode.clone(),
         seed,
         generation: 0,
         targets: targets.clone(),
         current_index: 0,
         total: candidates.len(),
-        current_profile: if voice {
-            "Waiting for Discord voice".into()
+        current_profile: candidates[0].name.clone(),
+        voice_state: if !voice {
+            ""
+        } else if zapret.autotune.flow().is_some() {
+            "found"
         } else {
-            candidates[0].name.clone()
-        },
+            "looking"
+        }
+        .into(),
         best_profile_id: None,
         results: Vec::new(),
         error: None,
@@ -860,22 +1070,6 @@ pub(crate) fn start_seeded(
         let _guard = RunningGuard {
             status: &zapret.autotune.status,
             armed: true,
-        };
-        let voice = if voice {
-            let Some(target) = zapret.autotune.wait_for_voice() else {
-                let mut st = zapret
-                    .autotune
-                    .status
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                st.current_profile.clear();
-                st.error = Some(if zapret.autotune.cancel.load(Ordering::Acquire) { "auto-tune cancelled" }
-                    else { "No Discord discovery packet. Join voice during the 45 second wait with the firewall running." }.into());
-                return;
-            };
-            Some(target)
-        } else {
-            None
         };
         let udp = DatagramTests { quic, voice };
         let was_running = zapret.manager.is_running();
@@ -919,7 +1113,7 @@ pub(crate) fn start_seeded(
                     let mut st = status();
                     completed += 1;
                     st.current_index = completed;
-                    st.current_profile = prof.name.clone();
+                    st.current_profile = format!("{} · {}", prof.flavor.as_str(), prof.name);
                 }
                 let mut result = benchmark(
                     &zapret,
@@ -930,7 +1124,7 @@ pub(crate) fn start_seeded(
                     adaptive,
                     udp,
                 )
-                .unwrap_or_else(|error| failed_candidate(prof, flavor, error, total_checks));
+                .unwrap_or_else(|error| failed_candidate(prof, prof.flavor, error, total_checks));
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
@@ -942,20 +1136,26 @@ pub(crate) fn start_seeded(
                     .results
                     .iter()
                     .find(|r| r.meets_targets(test_youtube, test_discord))
-                    .map(|r| r.profile_id.clone());
-                st.best_profile_id.clone_from(&winner);
+                    .map(|r| (r.profile_id.clone(), ZapretFlavor::parse(&r.flavor)));
+                st.best_profile_id = winner.as_ref().map(|(id, _)| id.clone());
             }
         }
         let mut applied = false;
         let error = if cancel.load(Ordering::Acquire) {
             Some("auto-tune cancelled".into())
-        } else if let Some(id) = winner {
+        } else if let Some((id, winning_engine)) = winner {
             if !auto_apply {
                 None
             } else if desired != zapret.current_desired_state(zapret.is_enabled()) {
                 Some("settings changed during test; winner was not applied".into())
             } else {
-                match zapret.apply_tested(&id, flavor, test_youtube, test_discord, Some(&desired)) {
+                match zapret.apply_tested(
+                    &id,
+                    winning_engine,
+                    test_youtube,
+                    test_discord,
+                    Some(&desired),
+                ) {
                     Ok(()) => {
                         applied = true;
                         None
@@ -973,15 +1173,13 @@ pub(crate) fn start_seeded(
             }
         }
         let mut st = status();
+        if voice && st.results.iter().any(|r| r.voice_ms.is_some()) && error.is_none() {
+            st.voice_state = "ok".into();
+        }
         if cancel.load(Ordering::Acquire) {
             st.best_profile_id = None;
         }
-        zapret
-            .autotune
-            .voice
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        zapret.autotune.clear_voice();
         st.error = error;
         st.current_profile.clear();
         // RunningGuard releases the slot only after routing, apply and rollback finish.
@@ -1148,19 +1346,17 @@ fn benchmark(
     if udp.quic && !zapret.autotune.cancel.load(Ordering::Acquire) {
         (result.quic_ms, result.quic_error) = add_sample(udp_check(proxy, false, None));
     }
-    if let Some(target) = udp.voice {
-        let in_scope = crate::port_matches_ranges(
-            &crate::parse_port_ranges(&prof.udp_ports),
-            target.addr.port(),
-        );
-        let sample = if !in_scope {
-            Err("voice port outside strategy scope".into())
-        } else if zapret.autotune.cancel.load(Ordering::Acquire) {
-            Err("cancelled".into())
-        } else {
-            udp_check(proxy, false, Some(target))
-        };
-        (result.voice_ms, result.voice_error) = add_sample(sample);
+    if udp.voice {
+        let sample = voice_check(&zapret.autotune, proxy, false, &prof.udp_ports);
+        result.voice_live = matches!(sample, Ok((_, true)));
+        zapret.autotune.voice_state(match &sample {
+            Ok(_) => "ok",
+            Err(e) if e.starts_with("no active") => "missing",
+            Err(e) if e.contains("outside strategy") => "scope",
+            Err(e) if e.starts_with("no voice traffic") => "idle",
+            Err(_) => "failed",
+        });
+        (result.voice_ms, result.voice_error) = add_sample(sample.map(|(ms, _)| ms));
     }
     if let Some(err) = child.try_wait_error() {
         return Err(err);
@@ -1176,6 +1372,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn presets_interleave_available_engines() {
+        let mut pool = crate::builtin_byedpi_profiles();
+        let mut flow = crate::builtin_zapret2_profiles().remove(0);
+        flow.flavor = ZapretFlavor::Flowseal;
+        pool.extend(crate::builtin_zapret2_profiles());
+        pool.push(flow);
+        let all = preset_pool(pool.clone(), true, true);
+        assert_eq!(all.len(), pool.len());
+        assert_eq!(
+            all[..3].iter().map(|p| p.flavor).collect::<Vec<_>>(),
+            [
+                ZapretFlavor::ByeDpi,
+                ZapretFlavor::Zapret2,
+                ZapretFlavor::Flowseal
+            ]
+        );
+        assert!(preset_pool(pool.clone(), true, false)
+            .iter()
+            .all(|p| p.flavor.uses_local_proxy()));
+        assert!(preset_pool(pool, false, true)
+            .iter()
+            .all(|p| !p.flavor.uses_local_proxy()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn live_voice_requires_fresh_replies_on_the_queued_socket() {
+        let flow = VoiceFlow {
+            local: "192.0.2.11:38737".parse().unwrap(),
+            remote: "203.0.113.4:19296".parse().unwrap(),
+            started: 1,
+            received: 1234,
+            direct: true,
+        };
+        let ctrl = AutoTuneController::default();
+        let count = std::sync::atomic::AtomicU64::new(1234);
+        ctrl.set_voice_source(Box::new(move || {
+            Some(VoiceFlow {
+                received: count.fetch_add(1, Ordering::Relaxed),
+                ..flow
+            })
+        }));
+        let timeout = Duration::from_millis(390);
+        assert!(observe_exchange(&ctrl, flow, || Ok(0), timeout).is_err());
+        assert!(observe_exchange(&ctrl, flow, || Ok(1), Duration::from_secs(2)).is_ok());
+        assert!(
+            observe_exchange(&ctrl, VoiceFlow { started: 0, ..flow }, || Ok(1), timeout).is_err()
+        );
+        let silent = AutoTuneController::default();
+        silent.set_voice_source(Box::new(move || Some(flow)));
+        assert!(observe_exchange(&silent, flow, || Ok(1), timeout)
+            .unwrap_err()
+            .contains("no new reply"));
+        silent.cancel.store(true, Ordering::Release);
+        assert_eq!(
+            observe_exchange(&silent, flow, || Ok(1), timeout).unwrap_err(),
+            "cancelled"
+        );
+    }
+
+    #[test]
     fn discovery_is_opt_in_and_only_consumed_once() {
         let ctrl = AutoTuneController::default();
         let mut data = [0; 74];
@@ -1189,7 +1446,9 @@ mod tests {
         assert!(ctrl.waiting_for_voice());
         ctrl.observe_voice(addr, &data);
         ctrl.observe_voice("192.0.2.1:50112".parse().unwrap(), &data);
-        assert_eq!(ctrl.wait_for_voice().unwrap().addr, addr);
+        assert_eq!(ctrl.voice.lock().unwrap().unwrap().addr, addr);
+        ctrl.clear_voice();
+        assert!(ctrl.voice.lock().unwrap().is_none());
         assert!(!ctrl.waiting_for_voice());
     }
 

@@ -407,6 +407,7 @@ public:
     Q_INVOKABLE void setAppXrayNode(const QString& scopedKey, const QString& nodeId);
     Q_INVOKABLE void setAppSplitMode(const QString& scopedKey, const QString& mode); // default, on, off
     Q_INVOKABLE void setAppZapretMode(const QString& scopedKey, const QString& mode); // default, enabled, disabled
+    Q_INVOKABLE void assignTestedStrategy(const QString& scopedKey, const QString& profileId, const QString& flavor);
     Q_INVOKABLE void setAppZapretProfile(const QString& scopedKey, const QString& profileId);
     Q_INVOKABLE void setAppZapretCustomArgs(const QString& scopedKey, const QString& customArgs);
     Q_INVOKABLE void setAppBlockLan(const QString& scopedKey, bool blocked);

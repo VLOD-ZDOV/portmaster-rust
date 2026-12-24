@@ -12,7 +12,7 @@ use crate::autotune::YOUTUBE;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VoiceTarget {
     pub addr: SocketAddr,
-    ssrc: [u8; 4],
+    ssrc: Option<[u8; 4]>,
 }
 
 impl VoiceTarget {
@@ -26,21 +26,25 @@ impl VoiceTarget {
         }
         Some(Self {
             addr,
-            ssrc: packet[4..8].try_into().ok()?,
+            ssrc: Some(packet[4..8].try_into().ok()?),
         })
+    }
+
+    pub fn stun(addr: SocketAddr) -> Self {
+        Self { addr, ssrc: None }
     }
 
     fn request(self) -> [u8; 74] {
         let mut packet = [0; 74];
         packet[..4].copy_from_slice(&[0, 1, 0, 70]);
-        packet[4..8].copy_from_slice(&self.ssrc);
+        packet[4..8].copy_from_slice(&self.ssrc.unwrap_or_default());
         packet
     }
 
     fn valid_response(self, data: &[u8]) -> bool {
         if data.len() != 74
             || data[..4] != [0, 2, 0, 70]
-            || data[4..8] != self.ssrc
+            || self.ssrc.is_none_or(|id| data[4..8] != id)
             || data[72..] == [0, 0]
         {
             return false;
@@ -53,6 +57,51 @@ impl VoiceTarget {
             .and_then(|s| s.parse::<IpAddr>().ok())
             .is_some_and(|ip| !ip.is_unspecified() && !ip.is_multicast())
     }
+}
+
+// RFC 8489 Binding request. Use a new transaction ID, never copy ICE
+// usernames or authentication attributes from the user's WebRTC session.
+fn binding_request() -> [u8; 28] {
+    let mut packet = [0; 28];
+    packet[..8].copy_from_slice(&[0, 1, 0, 8, 0x21, 0x12, 0xa4, 0x42]);
+    packet[8..20].copy_from_slice(&rand::random::<[u8; 12]>());
+    packet[20..24].copy_from_slice(&[0x80, 0x28, 0, 4]);
+    let crc = crc32fast::hash(&packet[..20]) ^ 0x5354554e;
+    packet[24..].copy_from_slice(&crc.to_be_bytes());
+    packet
+}
+
+fn binding_success(request: &[u8; 28], response: &[u8]) -> bool {
+    if response.len() < 20
+        || response[..2] != [1, 1]
+        || response[4..20] != request[4..20]
+        || usize::from(u16::from_be_bytes([response[2], response[3]])) != response.len() - 20
+    {
+        return false;
+    }
+    let mut offset = 20;
+    let mut mapped = false;
+    while offset + 4 <= response.len() {
+        let attr = &response[offset..];
+        let len = usize::from(u16::from_be_bytes([attr[2], attr[3]]));
+        if len + 4 > attr.len() {
+            return false;
+        }
+        if attr[..2] == [0, 0x20] {
+            mapped = len >= 4
+                && matches!((attr[5], len), (1, 8) | (2, 20))
+                && attr[6..8] != [0x21, 0x12];
+        }
+        if attr[..2] == [0x80, 0x28]
+            && (attr.len() != 8
+                || len != 4
+                || attr[4..] != (crc32fast::hash(&response[..offset]) ^ 0x5354554e).to_be_bytes())
+        {
+            return false;
+        }
+        offset += 4 + len.next_multiple_of(4);
+    }
+    offset == response.len() && mapped
 }
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -115,11 +164,31 @@ async fn exchange(
     if let Some(v) = voice {
         let socket = UdpSocket::from_std(socket)?;
         socket.connect(target).await?;
+        if v.ssrc.is_none() {
+            let req = binding_request();
+            socket.send(&req).await?;
+            let mut buf = [0; 1500];
+            // A fake packet may have elicited an unrelated response.
+            // The outer timeout bounds both receive loops.
+            loop {
+                let n = socket.recv(&mut buf).await?;
+                if n < 20 || buf[4..20] != req[4..20] {
+                    continue;
+                }
+                return if binding_success(&req, &buf[..n]) {
+                    Ok(())
+                } else {
+                    Err("WebRTC server did not confirm STUN binding".into())
+                };
+            }
+        }
         socket.send(&v.request()).await?;
         let mut buf = [0; 128];
-        let n = socket.recv(&mut buf).await?;
-        if !v.valid_response(&buf[..n]) {
-            return Err("invalid Discord IP discovery response".into());
+        loop {
+            let n = socket.recv(&mut buf).await?;
+            if v.valid_response(&buf[..n]) {
+                break;
+            }
         }
     } else {
         let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -211,7 +280,7 @@ mod tests {
     fn voice_requires_matching_discovery_response() {
         let v = VoiceTarget {
             addr: "192.0.2.20:50123".parse().unwrap(),
-            ssrc: [1, 2, 3, 4],
+            ssrc: Some([1, 2, 3, 4]),
         };
         let mut data = v.request();
         assert_eq!(
@@ -227,6 +296,27 @@ mod tests {
         assert!(!v.valid_response(&data[..73]));
         data[4] ^= 1;
         assert!(!v.valid_response(&data));
+    }
+
+    fn binding_reply(req: &[u8]) -> Vec<u8> {
+        let mut buf = req[..20].to_vec();
+        buf[..4].copy_from_slice(&[1, 1, 0, 12]);
+        buf.extend_from_slice(&[0, 32, 0, 8, 0, 1, 1, 1, 1, 2, 3, 4]);
+        buf
+    }
+
+    #[test]
+    fn stun_only_accepts_matching_binding_success() {
+        let req = binding_request();
+        let mut reply = binding_reply(&req);
+        assert!(binding_success(&req, &reply));
+        assert!(!binding_success(&binding_request(), &reply));
+        for n in 0..reply.len() {
+            assert!(!binding_success(&req, &reply[..n]));
+        }
+        reply[0] = 0x01;
+        reply[1] = 0x11;
+        assert!(!binding_success(&req, &reply));
     }
 
     async fn roundtrip(proxy: Option<u16>) {
@@ -280,7 +370,7 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = VoiceTarget {
             addr: server.local_addr().unwrap(),
-            ssrc: [1, 2, 3, 4],
+            ssrc: Some([1, 2, 3, 4]),
         };
         let reply = tokio::spawn(async move {
             let mut buf = [0; 1500];
@@ -302,6 +392,34 @@ mod tests {
         )
         .await
         .expect("discovery timeout")
+        .unwrap();
+        reply.await.unwrap();
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let reply = tokio::spawn(async move {
+            let mut buf = [0; 128];
+            loop {
+                let (n, src) = server.recv_from(&mut buf).await.unwrap();
+                if n != 28 || buf[..2] != [0, 1] {
+                    continue;
+                }
+                server.send_to(&[0; 74], src).await.unwrap();
+                server.send_to(&binding_reply(&buf), src).await.unwrap();
+                break;
+            }
+        });
+        tokio::time::timeout(
+            TIMEOUT,
+            routed(
+                proxy,
+                addr,
+                Some(VoiceTarget::stun(addr)),
+                RootCertStore::empty(),
+            ),
+        )
+        .await
+        .expect("stun timeout")
         .unwrap();
         reply.await.unwrap();
     }

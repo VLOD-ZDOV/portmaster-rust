@@ -79,6 +79,12 @@ irm https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/pat
 
 ---
 
+## Changes in v2.2.64
+
+- Linux **All presets** ranks compatible installed ByeDPI, Zapret v2 and Flowseal profiles together. Adaptive mode still targets the engine selected in the toolbar.
+- Linux can run different engines for different applications. In Qt, disable auto-apply if you want to leave the global strategy alone, then choose **For app** beside a passing result. Choosing an app replaces its custom arguments and enables its rule. You can also pick an installed preset from the app details.
+- Discord Voice now recognises active Vesktop connections. You can join before starting the search. HTTPS checks start immediately.
+
 ## Changes in v2.2.63
 
 - Linux can import Flowseal v2 strategies. The adaptive search in Qt and Rust WASM supports optional QUIC and Discord Voice checks.
@@ -106,11 +112,15 @@ In the Qt Zapret panel, choose ByeDPI, Zapret v2 or Flowseal and download the co
 
 Choose YouTube, Discord or both. Adaptive mode runs three HTTPS checks and a page transfer of up to 32 KiB per selected service and strategy. It ranks full passes by latency and variability. It can generate two rounds of up to six unique variants from the highest ranked profiles. The generator varies supported split positions and preserves filters, ports, resources and UDP sections. Disable auto-apply to inspect the results before switching.
 
-The tests contact the selected services. Selection applies globally within the chosen engine. Existing per-app settings remain separate. Only strategies passing every requested check qualify for automatic selection. The winner is checked again after switching.
+The tests contact the selected services. Auto-apply changes the global engine and profile. Explicit per-app choices stay separate. Linux supports up to 16 simultaneous strategy slots, including the global slot when enabled. Windows keeps the selected engine for per-app rules. Only strategies passing every requested check qualify for automatic selection. The winner is checked again after switching.
 
 - **QUIC** requires YouTube. The test negotiates HTTP/3 (ALPN `h3`) over UDP 443 with certificate and hostname validation. It verifies the handshake, not video throughput.
-- **Voice** requires Discord. Start the search with the Portmaster firewall active, then join or rejoin a Discord voice channel within 45 seconds. Stay connected while it runs. The firewall looks for the outbound [Discord IP Discovery](https://docs.discord.com/developers/topics/voice-connections#ip-discovery) request during that window. The test uses its server address, port and SSRC in memory to check matching UDP replies. It does not record or send audio, use account tokens or measure call quality. If detection fails, no strategy is applied. Automatic watchdog switching is disabled for voice results once the session data is discarded.
+- **Voice** requires Discord and an active Portmaster firewall. Join a channel in Discord or Vesktop and stay connected during the run. Portmaster checks active UDP connections and can also recognise [Discord IP Discovery](https://docs.discord.com/developers/topics/voice-connections#ip-discovery). It does not need your account token or record audio.
+- **Live voice on Linux** temporarily routes the detected direct UDP socket through each native candidate. The call may be interrupted. A pass requires outgoing traffic through the candidate queue and new incoming bytes on the same connection. This checks two-way traffic, not audio quality. The UI displays UDP confirmation instead of presenting the observation interval as ping.
+- **Proxied voice** uses a matching Discovery reply or a [STUN Binding](https://www.rfc-editor.org/rfc/rfc8489.html) response. Some WebRTC servers require authenticated ICE and will not answer a standalone STUN request. Missing traffic, an unconfirmed response or an unsupported port cannot qualify a strategy for auto-apply. Watchdog switching stays disabled for voice results.
 - Both UDP tests are opt-in. On Linux the native tests require traffic through the candidate queue. ByeDPI tests use SOCKS5 UDP ASSOCIATE. On Windows native WinDivert strategies can affect other applications during the test.
+
+On Linux, sending `"mode":"presets"` tests all installed engines compatible with the requested services. Status reports `flavor` as `all` and each result identifies its own engine. The `voiceState` field tracks detection and verification.
 
 To supply a seed, send an authenticated POST to `/api/v1/zapret/autotune/start` with this body.
 

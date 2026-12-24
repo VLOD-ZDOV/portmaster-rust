@@ -220,7 +220,7 @@ pub fn ZapretPanel() -> impl IntoView {
                         >
                             <option value="adaptive" selected=true>{move || if is_ru() { "С генерацией" } else { "Adaptive" }}</option>
                             <option value="byebyedpi">"ByeByeDPI (32 strategies)"</option>
-                            <option value="presets">"Fast (Presets)"</option>
+                            <option value="presets">{move || if is_ru() { "Пресеты (на Linux все движки)" } else { "Presets (all engines on Linux)" }}</option>
                         </select>
                         {
                             let s_tune_btn = state.clone();
@@ -247,7 +247,7 @@ pub fn ZapretPanel() -> impl IntoView {
                     </div>
                 </div>
 
-                <p hidden=move || !voice.get()>{move || if is_ru() { "После старта войдите в голосовой канал Discord за 45 с. Проверяется UDP без передачи звука." } else { "Join Discord voice within 45 seconds of starting. Tests UDP without sending audio." }}</p>
+                <p hidden=move || !voice.get()>{move || if is_ru() { "Оставайтесь в канале Discord или Vesktop. На Linux тест может временно менять обработку UDP звонка." } else { "Stay in Discord or Vesktop voice. On Linux this may temporarily change how call UDP is handled." }}</p>
                 {
                     let s_tune_tbl = state.clone();
                     move || {
@@ -255,6 +255,17 @@ pub fn ZapretPanel() -> impl IntoView {
                         let pct = if t.total > 0 { t.current_index * 100 / t.total } else { 0 };
                         view! {
                             <div class="space-y-2">
+                                <div class="text-[11px] text-[#8ab8f8]">{match (t.voice_state.as_str(), is_ru()) {
+                                    ("looking" | "missing",true) => "Ищу подключение Discord или Vesktop. Проверьте брандмауэр и войдите в канал.",
+                                    ("looking" | "missing",false) => "Looking for Discord or Vesktop. Check the firewall and join the channel.",
+                                    ("found" | "live" | "discovery" | "stun",true) => "Канал найден. Проверяю UDP.",
+                                    ("found" | "live" | "discovery" | "stun",false) => "Channel detected. Checking UDP.",
+                                    ("ok",true) => "Ответ сервера получен",
+                                    ("ok",false) => "Voice server replied",
+                                    ("failed" | "scope" | "idle",true) => "Голосовой UDP не подтверждён. См. результаты.",
+                                    ("failed" | "scope" | "idle",false) => "Voice UDP not confirmed. Check results.",
+                                    _ => "",
+                                }}</div>
                                 <div class="flex justify-between text-[11px] text-[#9e9ea7]">
                                     <span>{format!("{} / {} ({pct}%)", t.current_index, t.total)}</span>
                                     <span>{t.current_profile.clone()}</span>
@@ -286,14 +297,14 @@ pub fn ZapretPanel() -> impl IntoView {
                                                         let badge_cls = if r.success_percent >= 80 { "pm-badge pm-badge-ok" } else if r.success_percent >= 40 { "pm-badge pm-badge-warn" } else { "pm-badge pm-badge-err" };
                                                         view! {
                                                             <tr>
-                                                                <td class="text-white font-medium">{r.name}</td>
+                                                                <td class="text-white font-medium">{format!("{} · {}",r.flavor,r.name)}</td>
                                                                 <td><span class=badge_cls>{format!("{}/{} ({}%)", r.passed_checks, r.total_checks, r.success_percent)}</span></td>
                                                                 <td class="font-mono text-[#ababab]">{med}</td>
                                                                 <td class="font-mono text-[11px]">
                                                                     <span class=if r.youtube_ok { "text-[#3df57f]" } else { "text-[#ff6b6b]" }>"YT "</span>
                                                                     <span class=if r.discord_ok { "text-[#3df57f]" } else { "text-[#ff6b6b]" }>"DC"</span>
                                                                     {r.quic_ms.map(|v| format!(" QUIC {v}ms")).or_else(|| r.quic_error.map(|e| format!(" QUIC {e}")))}
-                                                                    {r.voice_ms.map(|v| format!(" Voice {v}ms")).or_else(|| r.voice_error.map(|e| format!(" Voice {e}")))}
+                                                                    {r.voice_ms.map(|v| if r.voice_live { " Voice UDP ✓".to_string() } else { format!(" Voice {v}ms") }).or_else(|| r.voice_error.map(|e| format!(" Voice {e}")))}
                                                                 </td>
                                                                 <td style="text-align:right;">
                                                                     <button class="pm-btn" disabled={t.running || r.success_percent != 100} on:click=move |_| s_apply.zapret_select_profile(pid.clone(), flv.clone())>

@@ -372,7 +372,25 @@ pub(crate) fn set_udp_probe_rules(ips: &[String], port: u16, watchdog: bool, ena
     } else {
         ("PORTMASTER-ZAPRET-TUNE", AUTOTUNE_QNUM)
     };
-    set_probe_rules(chain, queue, ips, enable, Some(port))
+    set_probe_rules(chain, queue, ips, enable, Some((port, None)))
+}
+
+/// A real WebRTC connection has its own ICE credentials. Route only the
+/// selected UDP socket for the current sample, after the firewall verdict.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_voice_rules(
+    ips: &[String],
+    local: std::net::SocketAddr,
+    port: u16,
+    watchdog: bool,
+    enable: bool,
+) -> bool {
+    let (chain, queue) = if watchdog {
+        ("PORTMASTER-ZAPRET-WD", ZAPRET_MARK_BASE as u16)
+    } else {
+        ("PORTMASTER-ZAPRET-TUNE", AUTOTUNE_QNUM)
+    };
+    set_probe_rules(chain, queue, ips, enable, Some((port, Some(local))))
 }
 
 fn set_probe_rules(
@@ -380,7 +398,7 @@ fn set_probe_rules(
     qnum: u16,
     target_ips: &[String],
     enable: bool,
-    udp: Option<u16>,
+    udp: Option<(u16, Option<std::net::SocketAddr>)>,
 ) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -426,6 +444,40 @@ fn set_probe_rules(
             family_ok &= ensure_rule_at_top(bin, "filter", "PORTMASTER-FILTER", &fake);
             family_ok &= run_ipt(bin, &["-t", "mangle", "-N", chain]);
             for ip in family_ips {
+                if let Some((port, Some(local))) = udp {
+                    // The caller verifies that the candidate stays alive, its
+                    // queue counter changes and the same socket receives data.
+                    family_ok &= run_ipt(
+                        bin,
+                        &[
+                            "-t",
+                            "mangle",
+                            "-A",
+                            chain,
+                            "-p",
+                            "udp",
+                            "-s",
+                            &local.ip().to_string(),
+                            "--sport",
+                            &local.port().to_string(),
+                            "-d",
+                            ip,
+                            "--dport",
+                            &port.to_string(),
+                            "-m",
+                            "mark",
+                            "!",
+                            "--mark",
+                            ZAPRET_FWMARK,
+                            "-j",
+                            "NFQUEUE",
+                            "--queue-num",
+                            &qnum_str,
+                            "--queue-bypass",
+                        ],
+                    );
+                    continue;
+                }
                 family_ok &= run_ipt(
                     bin,
                     &[
@@ -438,7 +490,7 @@ fn set_probe_rules(
                         "-p",
                         if udp.is_some() { "udp" } else { "tcp" },
                         "--dport",
-                        &udp.unwrap_or(443).to_string(),
+                        &udp.map_or(443, |v| v.0).to_string(),
                         "-m",
                         "mark",
                         "--mark",

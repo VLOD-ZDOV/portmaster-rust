@@ -1059,218 +1059,142 @@ impl ZapretManager {
             return Ok(());
         }
 
-        let binary = match flavor {
-            ZapretFlavor::ByeDpi => byedpi_binary_path(&self.bin_dir).ok_or_else(|| {
-                let msg = "ByeDPI binary (ciadpi) is not installed; download it first";
-                guard.error = Some(msg.to_string());
-                Error::Process(msg.into())
-            })?,
-            ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir).ok_or_else(|| {
-                let msg = "zapret2 binary is not installed; download it first";
-                guard.error = Some(msg.to_string());
-                Error::Process(msg.into())
-            })?,
-            ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir).ok_or_else(|| {
-                let msg = "Flowseal zapret binary is not installed; download it first";
-                guard.error = Some(msg.to_string());
-                Error::Process(msg.into())
-            })?,
+        let binary_for = |engine: ZapretFlavor| {
+            match engine {
+                ZapretFlavor::ByeDpi => byedpi_binary_path(&self.bin_dir),
+                ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir),
+                ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir),
+            }
+            .ok_or_else(|| {
+                Error::Process(format!(
+                    "{} binary is not installed; download it first",
+                    engine.as_str()
+                ))
+            })
         };
 
-        if flavor == ZapretFlavor::ByeDpi {
-            let mut used_ports: HashSet<u16> = HashSet::new();
-            let mut spawned_children: Vec<RunningChild> = Vec::new();
-            let mut slot_infos: Vec<ActiveSlotInfo> = Vec::new();
-            let mut pids_set: HashSet<u32> = HashSet::new();
-
+        // Linux can mix NFQUEUE engines and SOCKS slots. On Windows only
+        // ByeDPI uses one child per slot; native profiles share WinDivert.
+        if cfg!(target_os = "linux") || flavor.uses_local_proxy() {
+            let mut used_ports = HashSet::new();
+            let mut children = Vec::with_capacity(slots.len());
+            let mut infos = Vec::with_capacity(slots.len());
+            #[cfg(target_os = "linux")]
+            let mut native = Vec::new();
             for spec in slots {
-                let preferred = 10810u16.saturating_add(u16::from(spec.slot));
-                let port = match allocate_loopback_port(preferred, &used_ports) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        for mut ch in spawned_children {
-                            ch.kill_and_wait();
-                        }
-                        guard.error = Some(e.to_string());
-                        return Err(e);
-                    }
-                };
-                used_ports.insert(port);
-                let args = self.prepare_byedpi_args(
-                    &spec.profile,
-                    port,
-                    2048,
-                    false,
-                    custom_hostlist,
-                    exclude_hostlist,
-                )?;
-                let work_dir = binary.parent();
-                match self.spawn_binary(&binary, work_dir, &args, &spec.profile.id) {
-                    Ok(rc) => {
-                        let pid = rc.pid;
-                        pids_set.insert(pid);
-                        spawned_children.push(rc);
-                        slot_infos.push(ActiveSlotInfo {
-                            slot: spec.slot,
-                            qnum: 0,
-                            mark: 0,
-                            port,
-                            profile_id: spec.profile.id.clone(),
-                            profile_name: spec.profile.name.clone(),
-                            pid: Some(pid),
-                            apps_count: spec.apps_count,
-                        });
-                    }
-                    Err(e) => {
-                        for mut ch in spawned_children {
-                            ch.kill_and_wait();
-                        }
-                        guard.error = Some(e.to_string());
-                        return Err(e);
-                    }
-                }
-            }
-
-            // Record PIDs before readiness checks so firewall egress exemption applies immediately.
-            if let Ok(mut pids) = self.active_pids.write() {
-                *pids = pids_set;
-            }
-
-            let mut startup_err: Option<String> = None;
-            for (idx, ch) in spawned_children.iter_mut().enumerate() {
-                let info = &slot_infos[idx];
-                if let Err(e) = wait_for_tcp_ready(
-                    info.port,
-                    ch,
-                    &info.profile_id,
-                    std::time::Duration::from_millis(2000),
-                ) {
-                    startup_err = Some(e.to_string());
-                    break;
-                }
-            }
-            if let Some(err_msg) = startup_err {
-                for mut ch in spawned_children {
-                    ch.kill_and_wait();
-                }
-                if let Ok(mut pids) = self.active_pids.write() {
-                    pids.clear();
-                }
-                guard.running = false;
-                self.running.store(false, Ordering::Release);
-                guard.slots.clear();
-                guard.ipt_slots.clear();
-                guard.error = Some(err_msg.clone());
-                return Err(Error::Process(err_msg));
-            }
-
-            guard.children = spawned_children;
-            guard.slots = slot_infos;
-            guard.ipt_slots.clear();
-            guard.running = true;
-            self.running.store(true, Ordering::Release);
-            return Ok(());
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            let _ = disabled_processes;
-            let mut ipt_slots = Vec::with_capacity(slots.len());
-            let mut spawned_children = Vec::new();
-            let mut slot_infos = Vec::new();
-            let mut pids_set = HashSet::new();
-
-            for spec in slots {
-                let qnum = (ZAPRET_MARK_BASE + u32::from(spec.slot)) as u16;
-                let mark = ZAPRET_MARK_BASE + u32::from(spec.slot);
-                let mut args = vec![format!("--qnum={qnum}")];
-                args.extend(self.prepare_profile_args(
-                    &spec.profile,
-                    custom_hostlist,
-                    exclude_hostlist,
-                )?);
-                match self.spawn_binary(
-                    &binary,
-                    Some(&self.work_dir_for(flavor, &binary)),
-                    &args,
-                    &spec.profile.id,
-                ) {
-                    Ok(rc) => {
-                        let pid = rc.pid;
-                        pids_set.insert(pid);
-                        spawned_children.push(rc);
-                        ipt_slots.push((
+                let engine = spec.profile.flavor;
+                let binary =
+                    binary_for(engine).inspect_err(|e| guard.error = Some(e.to_string()))?;
+                let (args, wd, port, mark) = if engine.uses_local_proxy() {
+                    let port = allocate_loopback_port(10810 + u16::from(spec.slot), &used_ports)?;
+                    used_ports.insert(port);
+                    let args = self.prepare_byedpi_args(
+                        &spec.profile,
+                        port,
+                        2048,
+                        false,
+                        custom_hostlist,
+                        exclude_hostlist,
+                    )?;
+                    (args, binary.parent().map(Path::to_path_buf), port, 0u32)
+                } else {
+                    #[cfg(not(target_os = "linux"))]
+                    return Err(Error::InvalidRequest("incompatible per-app engine".into()));
+                    #[cfg(target_os = "linux")]
+                    {
+                        let mark = ZAPRET_MARK_BASE + u32::from(spec.slot);
+                        let mut args = vec![format!("--qnum={mark}")];
+                        args.extend(self.prepare_profile_args(
+                            &spec.profile,
+                            custom_hostlist,
+                            exclude_hostlist,
+                        )?);
+                        native.push((
                             spec.slot,
                             spec.profile.tcp_ports.clone(),
                             spec.profile.udp_ports.clone(),
                         ));
-                        slot_infos.push(ActiveSlotInfo {
-                            slot: spec.slot,
-                            qnum,
-                            mark,
-                            port: 0,
-                            profile_id: spec.profile.id.clone(),
-                            profile_name: spec.profile.name.clone(),
-                            pid: Some(pid),
-                            apps_count: spec.apps_count,
-                        });
+                        (args, Some(self.work_dir_for(engine, &binary)), 0, mark)
                     }
-                    Err(e) => {
-                        for mut ch in spawned_children {
-                            ch.kill_and_wait();
-                        }
-                        guard.error = Some(e.to_string());
-                        return Err(e);
-                    }
-                }
+                };
+                let child = self
+                    .spawn_binary(&binary, wd.as_deref(), &args, &spec.profile.id)
+                    .inspect_err(|e| guard.error = Some(e.to_string()))?;
+                infos.push(ActiveSlotInfo {
+                    slot: spec.slot,
+                    qnum: mark as u16,
+                    mark,
+                    port,
+                    profile_id: spec.profile.id.clone(),
+                    profile_name: spec.profile.name.clone(),
+                    pid: Some(child.pid),
+                    apps_count: spec.apps_count,
+                });
+                children.push(child);
             }
-
             if let Ok(mut pids) = self.active_pids.write() {
-                *pids = pids_set;
+                pids.extend(children.iter().map(|c| c.pid));
             }
-
-            // Verify children stay alive past initial startup (catches SIGSEGV / bad args / missing files).
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            let mut startup_err: Option<String> = None;
-            for (idx, ch) in spawned_children.iter_mut().enumerate() {
-                if let Ok(Some(status)) = ch.child.try_wait() {
-                    let lbl = slot_infos
-                        .get(idx)
-                        .map(|s| s.profile_id.as_str())
-                        .unwrap_or("zapret2");
-                    startup_err = Some(format_exit_error(lbl, status, &ch.stderr_tail));
-                    break;
+            let ready = (|| -> Result<()> {
+                #[cfg(target_os = "linux")]
+                if !native.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
                 }
-            }
-            if startup_err.is_none() {
-                startup_err = apply_slot_rules(&ipt_slots).err().map(|e| e.to_string());
-            }
-            if let Some(err_msg) = startup_err {
-                for mut ch in spawned_children {
-                    ch.kill_and_wait();
+                for (child, info) in children.iter_mut().zip(&infos) {
+                    if info.port != 0 {
+                        wait_for_tcp_ready(
+                            info.port,
+                            child,
+                            &info.profile_id,
+                            std::time::Duration::from_secs(2),
+                        )?;
+                    } else if let Ok(Some(status)) = child.child.try_wait() {
+                        return Err(Error::Process(format_exit_error(
+                            &info.profile_id,
+                            status,
+                            &child.stderr_tail,
+                        )));
+                    }
                 }
+                #[cfg(target_os = "linux")]
+                if !native.is_empty() {
+                    apply_slot_rules(&native).map_err(|e| Error::Process(e.to_string()))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = ready {
                 if let Ok(mut pids) = self.active_pids.write() {
-                    pids.clear();
+                    for child in &children {
+                        pids.remove(&child.pid);
+                    }
                 }
-                guard.running = false;
-                self.running.store(false, Ordering::Release);
-                guard.slots.clear();
-                guard.ipt_slots.clear();
-                guard.error = Some(err_msg.clone());
-                cleanup_iptables();
-                return Err(Error::Process(err_msg));
+                #[cfg(target_os = "linux")]
+                if !native.is_empty() {
+                    cleanup_iptables();
+                }
+                guard.error = Some(error.to_string());
+                // RunningChild::drop tears down the whole partial batch.
+                return Err(error);
             }
-
-            guard.children = spawned_children;
-            guard.slots = slot_infos;
-            guard.ipt_slots = ipt_slots;
+            guard.children = children;
+            guard.slots = infos;
+            #[cfg(target_os = "linux")]
+            {
+                guard.ipt_slots = native;
+            }
             guard.running = true;
             self.running.store(true, Ordering::Release);
-            Ok(())
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = disabled_processes;
+            unreachable!("all Linux slots are launched individually");
         }
 
         #[cfg(not(target_os = "linux"))]
         {
+            let binary = binary_for(flavor)?;
             // Windows (`winws2.exe`): launch a single WinDivert process. When the binary
             // supports `--applist` (zapret2 v1.0.9+), combine disabled, per-app, and global
             // strategies into one process; otherwise fall back to the global strategy only.
@@ -1459,6 +1383,7 @@ impl ZapretManager {
         let mut dead_slots = Vec::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx = 0;
+        let had_native = !guard.ipt_slots.is_empty();
         let mut last_exit_msg: Option<String> = None;
         while idx < guard.children.len() {
             match guard.children[idx].child.try_wait() {
@@ -1497,7 +1422,7 @@ impl ZapretManager {
         } else {
             false
         };
-        if need_cleanup {
+        if need_cleanup || (had_native && guard.ipt_slots.is_empty()) {
             cleanup_iptables();
         } else if !exited.is_empty() {
             #[cfg(target_os = "linux")]

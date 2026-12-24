@@ -638,7 +638,8 @@ Item {
                                 clip: true
                                 spacing: 2
                                 model: (pm.zapretProfiles || []).filter(function(p) {
-                                    return p.flavor === pm.zapretStatus.flavor
+                                    if (Qt.platform.os !== "linux") return p.flavor === pm.zapretStatus.flavor
+                                    return p.flavor === "byedpi" ? pm.zapretStatus.byedpiInstalled : pm.zapretStatus.zapret2Installed
                                 })
                                 ScrollBar.vertical: PmScrollBar {}
                                 delegate: Rectangle {

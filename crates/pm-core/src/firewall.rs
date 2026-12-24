@@ -1103,6 +1103,53 @@ impl FirewallEnv for CoreFirewallEnv {
     }
 }
 
+fn is_voice_client(conn: &pm_network::Connection, domain: &str) -> bool {
+    let client = |name: &str| {
+        let name = name.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        matches!(name.trim_end_matches(".exe"),
+            "discord" | "discordcanary" | "discordptb" | "discorddevelopment" |
+            "vesktop" | "equibop" | "legcord" | "armcord" | "webcord")
+    };
+    let ctx = &conn.process_context;
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    conn.process.as_ref().is_some_and(|p| client(&p.name))
+        || client(&ctx.process_name) || client(&ctx.binary_path)
+        || client(&ctx.profile_name)
+        || host.ends_with(".discord.media") || host.ends_with(".discord.gg")
+}
+
+fn voice_remote(conn: &pm_network::Connection, own_pid: i32) -> Option<std::net::SocketAddr> {
+    let entity = conn.entity.as_ref()?;
+    if conn.ip_protocol != pm_network::protocol::UDP || conn.inbound || conn.ended != 0
+        || conn.pid <= 0 || conn.pid == own_pid || entity.ip_scope != pm_netstate::IpScope::Global
+        || !matches!(entity.port, 19294..=19344 | 50000..=65535)
+        || !is_voice_client(conn, &entity.domain)
+    {
+        return None;
+    }
+    Some((pm_network::canonical_ip(entity.ip?), entity.port).into())
+}
+
+fn active_voice_flow(network: &Network, own_pid: i32) -> Option<pm_zapret::autotune::VoiceFlow> {
+    // Connections survive permanent firewall verdicts. This also finds calls
+    // established before auto-tune, without recording any packet payload.
+    network.get_all_connections().into_iter().filter_map(|shared| {
+        let conn = shared.try_lock().ok()?;
+        if !matches!(conn.verdict, pm_network::Verdict::Accept | pm_network::Verdict::RerouteToSplitTun)
+            || conn.local_port == 0 { return None; }
+        let remote = voice_remote(&conn, own_pid)?;
+        let local_ip = pm_network::canonical_ip(conn.local_ip?);
+        if local_ip.is_unspecified() || local_ip.is_ipv4() != remote.is_ipv4() {return None;}
+        Some(pm_zapret::autotune::VoiceFlow {
+            local: (local_ip, conn.local_port).into(),
+            remote,
+            started: conn.started,
+            received: conn.bytes_received,
+            direct: conn.verdict == pm_network::Verdict::Accept && !conn.tunneled,
+        })
+    }).max_by_key(|f| (f.started, f.remote.port() < 50000, f.local))
+}
+
 impl PacketEnv for CoreFirewallEnv {
     fn filter_enabled(&self) -> bool {
         self.filter_enabled.load(Ordering::SeqCst)
@@ -1376,20 +1423,8 @@ impl PacketEnv for CoreFirewallEnv {
         if !self.zapret.autotune.waiting_for_voice() {
             return;
         }
-        let Some(entity) = &conn.entity else { return };
-        let Some(ip) = entity.ip else { return };
-        if entity.ip_scope != pm_netstate::IpScope::Global || conn.pid <= 0 || conn.pid == self.own_pid {
-            return;
-        }
-        let domain = entity.domain.trim_end_matches('.').to_ascii_lowercase();
-        let discord = conn.process.as_ref().is_some_and(|p| {
-            matches!(p.name.to_ascii_lowercase().trim_end_matches(".exe"),
-                "discord" | "discordcanary" | "discordptb" | "vesktop")
-        });
-        if discord || domain.ends_with(".discord.media") || domain.ends_with(".discord.gg") {
-            if let Some(data) = pkt.payload() {
-                self.zapret.autotune.observe_voice((ip, entity.port).into(), data);
-            }
+        if let (Some(addr), Some(data)) = (voice_remote(conn, self.own_pid), pkt.payload()) {
+            self.zapret.autotune.observe_voice(addr, data);
         }
     }
 
@@ -1788,6 +1823,11 @@ impl Firewall {
             })
         }));
         let network = Network::new(network_env);
+        let voice_network = Arc::downgrade(&network);
+        let own_pid = env.own_pid;
+        env.zapret.autotune.set_voice_source(Box::new(move || {
+            active_voice_flow(voice_network.upgrade()?.as_ref(), own_pid)
+        }));
         pm_network::register_as_database(&network, &databases)
             .map_err(|error| anyhow::anyhow!("register network database: {error}"))?;
 
@@ -3335,6 +3375,19 @@ fn windows_verdict_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_recognizes_vesktop_even_without_dns_or_process_handle() {
+        let mut conn = pm_network::Connection::default();
+        conn.process_context.profile_name = "Vesktop".to_string();
+        assert!(super::is_voice_client(&conn, ""));
+        conn.process_context.profile_name.clear();
+        conn.process_context.binary_path = r"C:\Discord\DiscordCanary.exe".to_string();
+        assert!(super::is_voice_client(&conn, ""));
+        conn.process_context.binary_path = "/usr/bin/chromium".to_string();
+        assert!(!super::is_voice_client(&conn, "notdiscord.media."));
+        assert!(super::is_voice_client(&conn, "rotterdam123.discord.media."));
+    }
+
     use super::*;
 
     #[test]

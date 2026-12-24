@@ -271,9 +271,6 @@ fn preserve_slots(
     specs: &mut [SlotSpec],
     apps: &mut HashMap<String, Option<u8>>,
 ) {
-    if old.flavor != new.flavor || new.flavor.uses_local_proxy() {
-        return;
-    }
     let mut reserved = [false; MAX_ZAPRET_SLOTS];
     let mut assigned = [None; MAX_ZAPRET_SLOTS];
     if new.include_global {
@@ -632,10 +629,12 @@ impl Zapret {
         let flavor = desired.flavor;
         let include_global = desired.include_global;
         let profiles = self.list_profiles();
-        let resolve = |id: &str| {
+        let resolve = |id: &str, explicit: bool| {
             profiles
                 .iter()
-                .find(|p| p.id == id && p.flavor == flavor)
+                .find(|p| {
+                    p.id == id && (p.flavor == flavor || (explicit && cfg!(target_os = "linux")))
+                })
                 .cloned()
                 .ok_or_else(|| Error::ProfileNotFound(format!("{} ({})", id, flavor.as_str())))
         };
@@ -649,7 +648,7 @@ impl Zapret {
             // global strategy later does not shift their slot/connmark.
             specs.push(SlotSpec {
                 slot: 0,
-                profile: resolve(&desired.active_profile_id)?,
+                profile: resolve(&desired.active_profile_id, false)?,
                 apps_count: 0,
                 is_global: true,
                 process_names: Vec::new(),
@@ -679,11 +678,14 @@ impl Zapret {
                 continue;
             }
 
-            let base_prof = resolve(if pid_str.is_empty() {
-                &desired.active_profile_id
-            } else {
-                pid_str
-            })?;
+            let base_prof = resolve(
+                if pid_str.is_empty() {
+                    &desired.active_profile_id
+                } else {
+                    pid_str
+                },
+                !pid_str.is_empty(),
+            )?;
 
             let key = (base_prof.id.clone(), custom_str.to_string());
             if let Some(&spec_idx) = key_to_slot.get(&key) {
@@ -755,14 +757,22 @@ impl Zapret {
     /// Returns the Linux Zapret NFQUEUE slot for `app_id`, or `None` when disabled
     /// for this app or when userspace ByeDPI proxy routing is active.
     pub fn slot_for_app(&self, app_id: &str) -> Option<u8> {
-        if self.byedpi_active.load(Ordering::Acquire) || !self.manager.is_running() {
+        if !self.manager.is_running() {
             return None;
         }
-        let guard = self.app_slots.read().ok()?;
-        match guard.get(app_id) {
-            Some(opt) => *opt,
-            None => self.global_slot_active.load(Ordering::Acquire).then_some(0),
+        let slot = match self.app_slots.read().ok()?.get(app_id) {
+            Some(opt) => (*opt)?,
+            None => self
+                .global_slot_active
+                .load(Ordering::Acquire)
+                .then_some(0)?,
+        };
+        if self.byedpi_active.load(Ordering::Acquire)
+            && self.byedpi_routes.read().ok()?.contains_key(&slot)
+        {
+            return None;
         }
+        Some(slot)
     }
 
     fn clear_byedpi_routing(&self) {
@@ -965,7 +975,7 @@ impl Zapret {
         ) {
             Ok(()) => {
                 if self.manager.is_running() {
-                    if desired.flavor == ZapretFlavor::ByeDpi {
+                    if specs.iter().any(|s| s.profile.flavor.uses_local_proxy()) {
                         self.refresh_byedpi_routing(&specs, &desired.exclude_hostlist);
                     } else {
                         self.clear_byedpi_routing();
@@ -1215,7 +1225,8 @@ impl Zapret {
                 } else {
                     None
                 };
-                autotune::verify_udp(&self.autotune, proxy).map_err(Error::Process)?;
+                autotune::verify_udp(&self.autotune, proxy, &found.udp_ports)
+                    .map_err(Error::Process)?;
                 if expected.is_some() && self.autotune.cancel.load(Ordering::Acquire) {
                     return Err(Error::InvalidRequest("auto-tune cancelled".into()));
                 }
@@ -1399,9 +1410,16 @@ impl Zapret {
 
     pub fn download_and_install(&self, flavor: ZapretFlavor) -> Result<String> {
         let _install = self.install_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let was_running = self.manager.is_running()
-            && (self.flavor() == flavor
-                || (self.flavor() == ZapretFlavor::Flowseal && flavor == ZapretFlavor::Zapret2));
+        let uses_download = |engine| {
+            engine == flavor
+                || (engine == ZapretFlavor::Flowseal && flavor == ZapretFlavor::Zapret2)
+        };
+        let was_running = self.manager.is_running() && {
+            let active = self.manager.active_slots();
+            self.list_profiles().iter().any(|p| {
+                uses_download(p.flavor) && active.iter().any(|slot| slot.profile_id == p.id)
+            }) || (self.is_enabled() && uses_download(self.flavor()))
+        };
         if was_running {
             {
                 let mut applied = self.applied_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1770,7 +1788,7 @@ impl Zapret {
             if st.running {
                 return None;
             }
-            if st.flavor == self.flavor().as_str() {
+            if st.flavor == "all" || st.flavor == self.flavor().as_str() {
                 (
                     st.targets.iter().any(|s| s == "youtube"),
                     st.targets.iter().any(|s| s == "discord"),
@@ -2133,6 +2151,68 @@ mod tests {
         assert_eq!(map_after.get("local/vesktop"), Some(&Some(1)));
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_routes_mixed_engines_per_app_without_global_fallback() {
+        let data = std::env::temp_dir().join(format!("pm-mixed-slots-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = Arc::new(Config::new());
+        register_options(&cfg).unwrap();
+        let dbs = Arc::new(Databases::new(&data).unwrap());
+        cfg.register_database(&dbs).unwrap();
+        let z = Zapret::new(&cfg, &dbs, data.clone(), data.join("bin"), Arc::default());
+        let mut state = z.current_desired_state(true);
+        state.flavor = ZapretFlavor::Zapret2;
+        state.active_profile_id = builtin_zapret2_profiles()[0].id.clone();
+        let mut flow = builtin_zapret2_profiles().remove(0);
+        flow.id = "custom-flow".into();
+        flow.builtin = false;
+        flow.flavor = ZapretFlavor::Flowseal;
+        z.store.upsert_profile(flow).unwrap();
+        for (app, profile) in [("voice", "byedpi-discord-only"), ("browser", "custom-flow")] {
+            state.app_overrides.push(AppZapretOverride {
+                app_id: app.into(),
+                mode: "enabled".into(),
+                profile_id: profile.into(),
+                custom_args: String::new(),
+                process_names: vec![],
+            });
+        }
+        let (specs, map, _) = z.plan(&state).unwrap();
+        assert_eq!(
+            specs.iter().map(|s| s.profile.flavor).collect::<Vec<_>>(),
+            [
+                ZapretFlavor::Zapret2,
+                ZapretFlavor::ByeDpi,
+                ZapretFlavor::Flowseal
+            ]
+        );
+        *z.app_slots.write().unwrap() = map;
+        z.manager.set_running_for_test(true);
+        z.byedpi_routes.write().unwrap().insert(
+            1,
+            ByeDpiSlotRoute {
+                port: 10811,
+                tcp_ports: vec![(443, 443)],
+                udp_ports: vec![(19294, 19344)],
+            },
+        );
+        z.byedpi_active.store(true, Ordering::Release);
+        z.global_slot_active.store(true, Ordering::Release);
+        assert_eq!(z.slot_for_app("browser"), Some(2));
+        assert_eq!(z.slot_for_app("voice"), None);
+        assert_eq!(z.slot_for_app("other"), Some(0));
+        assert!(z
+            .byedpi_proxy_for_connection("voice", 17, 19296, "")
+            .is_some());
+        assert!(z
+            .byedpi_proxy_for_connection("browser", 6, 443, "")
+            .is_none());
+        state.include_global = false;
+        assert_eq!(z.plan(&state).unwrap().0.len(), 2);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

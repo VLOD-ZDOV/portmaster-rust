@@ -6,6 +6,7 @@ description = "Zapret v2 and Flowseal DPI bypass management, auto-tuning, and pe
 license.workspace = true
 
 [dependencies]
+crc32fast = "1"
 flate2.workspace = true
 hex.workspace = true
 pm-api = { path = "../pm-api" }
