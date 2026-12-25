@@ -29,12 +29,12 @@
   <rect x="260" y="151" width="80.7" height="26" rx="4" fill="#8b949e"/>
   <text x="350.7" y="168.5" class="mono" font-size="12" fill="#c9d1d9">4.7 µs</text>
 
-  <text x="44" y="212.5" font-size="13" fill="#c9d1d9">Rust core before fix</text>
-  <rect x="260" y="195" width="516.2" height="26" rx="4" fill="#d29922"/>
-  <text x="786.2" y="212.5" class="mono" font-size="12" fill="#c9d1d9">20.0 ms</text>
+  <text x="44" y="212.5" font-size="13" fill="#c9d1d9">Rust core (SOCK_DIAG + Hot-PID)</text>
+  <rect x="260" y="195" width="238.9" height="26" rx="4" fill="#3fb950"/>
+  <text x="508.9" y="212.5" class="mono" font-size="12" fill="#3fb950">~0.1 ms (98 µs)</text>
 
-  <text x="44" y="256.5" font-size="13" fill="#c9d1d9">Rust core after fix</text>
-  <rect x="260" y="239" width="480.1" height="26" rx="4" fill="#3fb950"/>
+  <text x="44" y="256.5" font-size="13" fill="#c9d1d9">Rust core (legacy /proc)</text>
+  <rect x="260" y="239" width="480.1" height="26" rx="4" fill="#d29922"/>
   <text x="750.1" y="256.5" class="mono" font-size="12" fill="#c9d1d9">10.0 ms</text>
 
   <text x="44" y="300.5" font-size="13" fill="#c9d1d9">Go core</text>
