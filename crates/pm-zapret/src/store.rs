@@ -1,21 +1,29 @@
 //! Persistent storage of user-defined Zapret profiles in `pm-database`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use pm_database::{DatabaseInfo, Databases, Interface, Key, Meta, Options, Record};
 use serde::{Deserialize, Serialize};
 
-use crate::model::ZapretProfile;
+use crate::model::{StrategyCheckResult, ZapretProfile};
 use crate::{Error, Result};
 
-/// Database name where custom Zapret profiles are stored.
+/// Database name where custom Zapret profiles and check results are stored.
 pub const ZAPRET_DB: &str = "zapret";
 const PROFILES_KEY: &str = "profiles";
+const CHECKS_KEY: &str = "checks";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredProfiles {
     #[serde(default)]
     profiles: Vec<ZapretProfile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredChecks {
+    #[serde(default)]
+    checks: HashMap<String, StrategyCheckResult>,
 }
 
 /// Persistent store backed by `pm-database`.
@@ -88,5 +96,50 @@ impl ZapretStore {
         }
         self.save_all(&list)?;
         Ok(())
+    }
+
+    pub fn list_checks(&self) -> Result<HashMap<String, StrategyCheckResult>> {
+        let full_key = format!("{ZAPRET_DB}:{CHECKS_KEY}");
+        let record = match self.db.get(&full_key) {
+            Ok(record) => record,
+            Err(pm_database::Error::NotFound) => return Ok(HashMap::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let parsed = record.decode::<StoredChecks>()?;
+        Ok(parsed.checks)
+    }
+
+    fn save_checks(&self, checks: &HashMap<String, StrategyCheckResult>) -> Result<()> {
+        let key = Key::new(ZAPRET_DB, CHECKS_KEY);
+        let payload = StoredChecks {
+            checks: checks.clone(),
+        };
+        let record = Record::from_typed(key, Meta::default(), &payload)?;
+        self.db.put(record)?;
+        Ok(())
+    }
+
+    pub fn upsert_check(&self, check: StrategyCheckResult) -> Result<()> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.list_checks().unwrap_or_default();
+        map.insert(check.profile_id.clone(), check);
+        self.save_checks(&map)
+    }
+
+    pub fn upsert_checks(&self, checks: &[StrategyCheckResult]) -> Result<()> {
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.list_checks().unwrap_or_default();
+        for c in checks {
+            map.insert(c.profile_id.clone(), c.clone());
+        }
+        self.save_checks(&map)
+    }
+
+    pub fn clear_checks(&self) -> Result<()> {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_checks(&HashMap::new())
     }
 }

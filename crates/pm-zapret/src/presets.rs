@@ -2,6 +2,176 @@
 
 use crate::model::{ZapretFlavor, ZapretProfile};
 
+/// Curated domain list applied when Smart Scope (`zapret/smartScope`) is enabled,
+/// keeping banking, local, and unaffected websites untouched by DPI desync.
+pub fn default_smart_hostlist() -> Vec<String> {
+    [
+        "youtube.com",
+        "youtu.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "ggpht.com",
+        "youtubei.googleapis.com",
+        "yt3.ggpht.com",
+        "youtube-nocookie.com",
+        "discord.com",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.gg",
+        "discord.media",
+        "discordcdn.com",
+        "discordstatus.com",
+        "dis.gd",
+        "x.com",
+        "twitter.com",
+        "twimg.com",
+        "t.co",
+        "instagram.com",
+        "cdninstagram.com",
+        "fbcdn.net",
+        "soundcloud.com",
+        "sndcdn.com",
+        "ntc.party",
+        "rutracker.org",
+        "nnmclub.to",
+        "7tv.app",
+        "7tv.io",
+        "betterttv.net",
+        "frankerfacez.com",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// Returns built-in curated strategies for Portmaster's built-in 100% safe-Rust
+/// DPI bypass engine (`ZapretFlavor::Native`). Runs in-process with zero external
+/// binaries, zero WinDivert conflicts, per-domain sticky caching, and `--next` auto-fallback.
+pub fn builtin_native_profiles() -> Vec<ZapretProfile> {
+    let s = |v: &str| v.to_string();
+    let v = |items: &[&str]| items.iter().map(|i| s(i)).collect::<Vec<String>>();
+    vec![
+        ZapretProfile {
+            id: s("native-auto-ultimate"),
+            name: s("Portmaster DPI Auto (TLSRec + PadSNI + Disorder + UDP)"),
+            flavor: ZapretFlavor::Native,
+            description: s("4-stage self-adapting cascade with per-domain sticky cache: TLS record split -> RFC 7685 Padding (SNI > 1600B) -> Randomized TLSRec -> TCP Disorder TTL 2 + UDP fakes."),
+            args: v(&[
+                "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod", "--udp-fake=6", "--udp-ttl=7",
+                "--next",
+                "--tls-pad=1600", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod",
+                "--next",
+                "--tlsrec=rand", "--tlsrec-ver=rand", "--split=1,host+1,midsld", "--delay=2", "--http-mod",
+                "--next",
+                "--disorder-ttl=2", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+            last_check: None,
+        },
+        ZapretProfile {
+            id: s("native-tlsrec-midsld"),
+            name: s("TLS Record Split (SNI + MidSLD)"),
+            flavor: ZapretFlavor::Native,
+            description: s("Splits TLS ClientHello into valid TLS records across SNI & midsld with TCP segmentation. Zero overhead."),
+            args: v(&[
+                "--tlsrec=1,host+1,midsld", "--split=1,midsld", "--delay=2", "--http-mod", "--udp-fake=4", "--udp-ttl=7",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+            last_check: None,
+        },
+        ZapretProfile {
+            id: s("native-tls-pad-sni"),
+            name: s("TLS Padding (SNI > 1600B) + TLSRec"),
+            flavor: ZapretFlavor::Native,
+            description: s("Inserts RFC 7685 TLS Padding (0x0015) before SNI to push SNI past the first TCP packet, combined with TLS record split."),
+            args: v(&[
+                "--tls-pad=1600", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod", "--udp-fake=6", "--udp-ttl=7",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+            last_check: None,
+        },
+        ZapretProfile {
+            id: s("native-tlsrec-micro"),
+            name: s("Micro-Chunks TLS (16B Records)"),
+            flavor: ZapretFlavor::Native,
+            description: s("Fragments TLS ClientHello into 16-byte valid TLS records so DPI cannot extract SNI from the first packet."),
+            args: v(&[
+                "--tlsrec=chunk=16", "--split=1,21,42", "--delay=2", "--http-mod", "--udp-fake=6", "--udp-ttl=7",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+            last_check: None,
+        },
+        ZapretProfile {
+            id: s("native-fake-ttl-7"),
+            name: s("TCP Disorder (TTL 2) + TLSRec"),
+            flavor: ZapretFlavor::Native,
+            description: s("Real TCP disorder: drops the first segment at TTL=2 so DPI sees out-of-order packets while the server cleanly reassembles."),
+            args: v(&[
+                "--disorder-ttl=2", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod", "--udp-fake=6", "--udp-ttl=7",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+            last_check: None,
+        },
+        ZapretProfile {
+            id: s("native-fake-ttl-5"),
+            name: s("TCP Disorder (TTL 1) + Rand TLSRec"),
+            flavor: ZapretFlavor::Native,
+            description: s("Close-hop TCP disorder (TTL=1) combined with per-connection randomized TLS record split and header version."),
+            args: v(&[
+                "--disorder-ttl=1", "--tlsrec=rand", "--tlsrec-ver=rand", "--split=1,midsld", "--delay=2", "--http-mod", "--udp-fake=6", "--udp-ttl=5",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+            last_check: None,
+        },
+        ZapretProfile {
+            id: s("native-pure-multisplit"),
+            name: s("Pure MultiSplit (Low Latency)"),
+            flavor: ZapretFlavor::Native,
+            description: s("Minimal-overhead TCP segmentation around SNI & midsld without fake packets or TLS record rewriting."),
+            args: v(&[
+                "--split=1,host+1,midsld,endhost-1", "--delay=1", "--http-mod", "--udp-fake=4", "--udp-ttl=8",
+            ]),
+            tcp_ports: s("80,443,2053,2083,2087,2096,8443"),
+            udp_ports: s("443,19294-19344,50000-65535"),
+            hostlist: Vec::new(),
+            game_filter: false,
+            builtin: true,
+            source_file: None,
+            last_check: None,
+        },
+    ]
+}
+
 /// Returns built-in curated userspace strategies for `hufrea/byedpi` (`ciadpi` / `ciadpi.exe`).
 ///
 /// All presets avoid Linux-only flags (`-S`, `-Y`) so they run identically on Windows and Linux
@@ -33,6 +203,7 @@ pub fn builtin_byedpi_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: s("byedpi-youtube-discord-oob-tlsrec"),
@@ -51,6 +222,7 @@ pub fn builtin_byedpi_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: s("byedpi-youtube-discord-fake-disorder"),
@@ -69,6 +241,7 @@ pub fn builtin_byedpi_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: s("byedpi-youtube-discord-split-disorder"),
@@ -87,6 +260,7 @@ pub fn builtin_byedpi_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: s("byedpi-youtube-only"),
@@ -114,6 +288,7 @@ pub fn builtin_byedpi_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: s("byedpi-discord-only"),
@@ -140,6 +315,7 @@ pub fn builtin_byedpi_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
     ]
 }
@@ -184,6 +360,7 @@ pub fn builtin_zapret2_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: "zapret2-fake-badsum-disorder".to_string(),
@@ -220,6 +397,7 @@ pub fn builtin_zapret2_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: "zapret2-fake-autottl".to_string(),
@@ -251,6 +429,7 @@ pub fn builtin_zapret2_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: "zapret2-fakedsplit-tlsrec".to_string(),
@@ -277,6 +456,7 @@ pub fn builtin_zapret2_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: "zapret2-pure-disorder".to_string(),
@@ -300,6 +480,7 @@ pub fn builtin_zapret2_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: "zapret2-youtube-only".to_string(),
@@ -332,6 +513,7 @@ pub fn builtin_zapret2_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
         ZapretProfile {
             id: "zapret2-discord-only".to_string(),
@@ -364,6 +546,7 @@ pub fn builtin_zapret2_profiles() -> Vec<ZapretProfile> {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         },
     ]
 }

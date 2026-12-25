@@ -156,6 +156,21 @@ Item {
                 }
 
                 Rectangle {
+                    height: 28; radius: 4; color: "#153629"; border.color: "#2ab878"
+                    implicitWidth: rtPreLbl.implicitWidth + 12
+                    Label { id: rtPreLbl; anchors.centerIn: parent; text: pm.isRu ? "⚡ Пресеты маршрута ▾" : "⚡ Routing Presets ▾"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: routingPresetsMenu.open() }
+                    PmMenu {
+                        id: routingPresetsMenu
+                        y: parent.height + 4
+                        MenuItem { text: pm.isRu ? "РФ напрямую, остальное через VPN" : "RU Direct, Rest via VPN"; onTriggered: pm.applyRoutingPreset("ru_direct") }
+                        MenuItem { text: pm.isRu ? "Только заблокированные + ИИ через VPN" : "Blocked + AI Only via VPN"; onTriggered: pm.applyRoutingPreset("blocked_only") }
+                        MenuItem { text: pm.isRu ? "Игры + РФ напрямую, YouTube/Discord/ИИ → VPN" : "Games + RU Direct, YT/DC/AI → VPN"; onTriggered: pm.applyRoutingPreset("gaming_split") }
+                        MenuItem { text: pm.isRu ? "Всё через VPN (кроме локальной сети)" : "All via VPN (except LAN)"; onTriggered: pm.applyRoutingPreset("all_vpn") }
+                    }
+                }
+
+                Rectangle {
                     height: 28; radius: 4; color: "#22242a"; border.color: "#363842"
                     implicitWidth: rstLbl.implicitWidth + 10
                     Label { id: rstLbl; anchors.centerIn: parent; text: pm.t("apps.resetDirect", pm.lang); color: "#cacaca"; font.pixelSize: 10 }

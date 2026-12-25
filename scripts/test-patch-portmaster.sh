@@ -14,7 +14,12 @@ BACKUP_DIR="$tmp/backups"
 mkdir "$INSTALL_DIR" "$BACKUP_DIR"
 DATA_DIR="$tmp/state"
 COMPACT=0
+WITH_ANGULAR=0
+if want_ui angular; then exit 1; fi
+want_ui rust-wasm || exit 1
+WITH_ANGULAR=1
 want_ui angular && want_ui rust-wasm || exit 1
+WITH_ANGULAR=0
 COMPACT=1
 if want_ui rust-wasm; then exit 1; fi
 COMPACT=0

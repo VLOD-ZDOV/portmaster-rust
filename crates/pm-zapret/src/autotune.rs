@@ -1,22 +1,32 @@
-//! Repeated HTTPS checks through native Zapret or a dedicated ByeDPI proxy.
+//! Fast 2-stage strategy benchmarking (fail-fast screening + confirmation),
+//! parallel ByeDPI testing, live health probes, and persistent check results.
 
 use crate::udp_probe::{Probe, VoiceTarget};
 use std::collections::HashSet;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use crate::iptables_linux::set_autotune_probe_rules;
-use crate::model::{AutoTuneCandidateResult, AutoTuneStatus, ZapretFlavor, ZapretProfile};
+use crate::model::{
+    AutoTuneCandidateResult, AutoTuneStatus, DpiDiagnosticReport, StrategyCheckResult,
+    ZapretFlavor, ZapretProfile,
+};
 use crate::Zapret;
 
 pub(crate) const YOUTUBE: &str = "www.youtube.com";
+pub(crate) const YOUTUBE_VIDEO: &str = "redirector.googlevideo.com";
+const YOUTUBE_16K_URL: &str = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg";
+const CAP16K_MIN_BYTES: usize = 18_000;
+const CAP16K_READ_LIMIT: u64 = 48 * 1024;
 pub(crate) const DISCORD: &str = "discord.com";
 const ROUNDS: usize = 3;
 const BODY_LIMIT: u64 = 8192;
+const BYEDPI_PARALLELISM: usize = 4;
+const FAST_BANK_LIMIT: usize = 12;
 
 /// Battle-tested ByeDPI strategies adapted from `romanvht/ByeByeDPI`'s
 /// `proxytest_strategies.list`. `{sni}` is replaced with `www.google.com`,
@@ -96,13 +106,13 @@ pub fn byedpi_strategy_bank() -> Vec<ZapretProfile> {
                 game_filter: false,
                 builtin: false,
                 source_file: None,
+                last_check: None,
             }
         })
         .collect()
 }
 
-/// Snapshot of an accepted, still active Discord UDP connection. No
-/// packet contents, account information or addresses are exposed via API.
+/// Snapshot of an accepted, still active Discord UDP connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoiceFlow {
     pub local: SocketAddr,
@@ -209,8 +219,6 @@ impl DatagramTests {
     }
 }
 
-// The two probe chains match the same Portmaster mark. Never install them
-// concurrently, including for a manual health check during auto-tune.
 #[cfg(target_os = "linux")]
 static PROBE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -229,18 +237,27 @@ impl ProbeRoute {
         watchdog: bool,
         youtube: bool,
         discord: bool,
+        include_video: bool,
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         if proxy.is_none() {
             let lock = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut ips = Vec::new();
-            for (host, enabled) in [(YOUTUBE, youtube), (DISCORD, discord)] {
+            let hosts = [
+                (YOUTUBE, youtube),
+                (YOUTUBE_VIDEO, youtube && include_video),
+                (DISCORD, discord),
+            ];
+            for (host, enabled) in hosts {
                 if !enabled {
                     continue;
                 }
-                let addresses = (host, 443)
-                    .to_socket_addrs()
-                    .map_err(|e| format!("{host}: {e}"))?;
+                let Ok(addresses) = (host, 443).to_socket_addrs() else {
+                    if host == YOUTUBE_VIDEO {
+                        continue;
+                    }
+                    return Err(format!("{host}: DNS resolution failed"));
+                };
                 let mut found = false;
                 for address in addresses {
                     found = true;
@@ -249,7 +266,7 @@ impl ProbeRoute {
                         ips.push(ip);
                     }
                 }
-                if !found {
+                if !found && host != YOUTUBE_VIDEO {
                     return Err(format!("{host}: DNS returned no addresses"));
                 }
             }
@@ -263,7 +280,7 @@ impl ProbeRoute {
             }
             return Ok(route);
         }
-        let _ = (proxy, watchdog, youtube, discord);
+        let _ = (proxy, watchdog, youtube, discord, include_video);
         Ok(Self {
             #[cfg(target_os = "linux")]
             udp: None,
@@ -378,7 +395,6 @@ fn observe_exchange(
                     return Ok(start.elapsed().as_millis().max(1) as u64);
                 }
             } else if packets()? > 0 {
-                // Exclude bytes already delivered before this strategy's first packet.
                 baseline = Some(now.received);
             }
         }
@@ -472,15 +488,12 @@ fn voice_check(
     }
 }
 
-// Flowseal's domain QUIC section usually covers the YouTube video CDN
-// while its separate TLS section covers www.youtube.com. Never count
-// an uncovered connection merely because the UDP queue saw packets.
 pub(crate) fn quic_host(
     profile: &ZapretProfile,
     includes: &[String],
     excludes: &[String],
 ) -> Option<&'static str> {
-    [YOUTUBE, "redirector.googlevideo.com"]
+    [YOUTUBE, YOUTUBE_VIDEO]
         .into_iter()
         .find(|host| covers_service(profile, host, includes, excludes, true))
 }
@@ -556,7 +569,7 @@ fn covers_service(
     if !profile.hostlist.is_empty() && !profile.hostlist.iter().chain(includes).any(listed) {
         return false;
     }
-    if profile.flavor == ZapretFlavor::ByeDpi {
+    if profile.flavor.uses_local_proxy() {
         return includes.is_empty() || profile.hostlist.iter().chain(includes).any(listed);
     }
     profile
@@ -591,7 +604,6 @@ fn covers_service(
                         return false;
                     }
                 } else if arg.starts_with("--ipset=") {
-                    // IP-only rules do not prove domain coverage.
                     return false;
                 }
             }
@@ -624,6 +636,9 @@ fn validate_response(
     if host == YOUTUBE && status == 204 && body.is_empty() {
         return Ok(());
     }
+    if host == YOUTUBE_VIDEO && status == 200 && !body.is_empty() {
+        return Ok(());
+    }
     if host == DISCORD && status == 200 {
         let value: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| "invalid gateway JSON")?;
@@ -638,66 +653,18 @@ fn validate_response(
 }
 
 fn probe(agent: &ureq::Agent, route: &ProbeRoute, host: &str) -> Result<u64, String> {
-    request(agent, route, host, false)
-}
-
-const TRANSFER_LIMIT: u64 = 32768;
-
-fn validate_transfer(
-    host: &str,
-    status: u16,
-    length: Option<u64>,
-    body: &[u8],
-) -> Result<(), String> {
-    if !matches!(status, 200 | 206)
-        || body.len() < 1024
-        || length.is_some_and(|n| body.len() as u64 != n.min(TRANSFER_LIMIT))
-        || (length.is_none() && body.len() < 20480)
-    {
-        return Err(format!(
-            "{host}: incomplete page (HTTP {status}, {} bytes)",
-            body.len()
-        ));
-    }
-    let html = String::from_utf8_lossy(body).to_ascii_lowercase();
-    let marker = if host == YOUTUBE {
-        "youtube"
-    } else {
-        "discord"
-    };
-    if !html.contains("<html") || !html.contains(marker) {
-        return Err(format!("{host}: unexpected page"));
-    }
-    Ok(())
-}
-
-fn request(
-    agent: &ureq::Agent,
-    route: &ProbeRoute,
-    host: &str,
-    transfer: bool,
-) -> Result<u64, String> {
-    let url = if host == YOUTUBE {
-        "https://www.youtube.com/generate_204"
-    } else {
-        "https://discord.com/api/v10/gateway"
-    };
-    let req = if transfer {
-        let page = if host == YOUTUBE {
-            "https://www.youtube.com/"
-        } else {
-            "https://discord.com/app"
-        };
-        agent.get(page).header("Range", "bytes=0-32767")
-    } else {
-        agent.get(url)
+    let url = match host {
+        YOUTUBE => "https://www.youtube.com/generate_204",
+        YOUTUBE_VIDEO => "https://redirector.googlevideo.com/report_mapping",
+        _ => "https://discord.com/api/v10/gateway",
     };
     let before = route.packets()?;
     let start = Instant::now();
-    let mut resp = req
+    let mut resp = agent
+        .get(url)
         .header("Connection", "close")
         .header("Accept-Encoding", "identity")
-        .header("User-Agent", "Portmaster-Zapret-Probe")
+        .header("User-Agent", "Portmaster-DPI-Probe")
         .call()
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
@@ -712,28 +679,160 @@ fn request(
         })
         .transpose()?;
     let mut body = Vec::new();
-    let limit = if transfer {
-        TRANSFER_LIMIT
-    } else {
-        BODY_LIMIT + 1
-    };
     resp.body_mut()
         .as_reader()
-        .take(limit)
+        .take(BODY_LIMIT + 1)
         .read_to_end(&mut body)
         .map_err(|e| e.to_string())?;
     let latency = start.elapsed().as_millis().max(1) as u64;
-    if transfer {
-        validate_transfer(host, status, length, &body)?;
-    } else {
-        validate_response(host, status, length, &body)?;
-    }
+    validate_response(host, status, length, &body)?;
     if let Some(before) = before {
         if route.packets()?.is_none_or(|after| after <= before) {
             return Err(format!("{host}: no traffic observed through NFQUEUE"));
         }
     }
     Ok(latency)
+}
+
+/// Verifies that the connection is not truncated at the common 16 KiB DPI cap.
+fn probe_16kb_cap(agent: &ureq::Agent) -> Result<u64, String> {
+    let start = Instant::now();
+    let mut resp = agent
+        .get(YOUTUBE_16K_URL)
+        .header("Connection", "close")
+        .header("User-Agent", "Portmaster-DPI-Probe")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("16KB check: HTTP {status}"));
+    }
+    let mut body = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(CAP16K_READ_LIMIT)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() < CAP16K_MIN_BYTES {
+        return Err(format!(
+            "16KB DPI cap detected (only {} bytes received)",
+            body.len()
+        ));
+    }
+    Ok(start.elapsed().as_millis().max(1) as u64)
+}
+
+/// Runs a quick direct diagnostic (without bypass) to identify ISP blocking type.
+pub fn diagnose_network() -> DpiDiagnosticReport {
+    let checked_at = crate::now_unix();
+    let internet_ok = check_internet_online();
+    if !internet_ok {
+        return DpiDiagnosticReport {
+            checked_at,
+            internet_ok: false,
+            youtube_tls_ok: false,
+            youtube_error: Some("offline".into()),
+            cap16k_ok: false,
+            cap16k_error: Some("offline".into()),
+            discord_tls_ok: false,
+            discord_error: Some("offline".into()),
+            summary_en: "No internet connectivity detected.".into(),
+            summary_ru: "Нет подключения к интернету.".into(),
+        };
+    }
+    let Some(agent) = build_quick_agent(None, Duration::from_millis(2600)) else {
+        return DpiDiagnosticReport {
+            checked_at,
+            internet_ok: true,
+            youtube_tls_ok: false,
+            youtube_error: Some("probe error".into()),
+            cap16k_ok: false,
+            cap16k_error: None,
+            discord_tls_ok: false,
+            discord_error: None,
+            summary_en: "Diagnostic probe failed to initialize.".into(),
+            summary_ru: "Не удалось инициализировать диагностику.".into(),
+        };
+    };
+    let noop_route = ProbeRoute {
+        #[cfg(target_os = "linux")]
+        udp: None,
+        #[cfg(target_os = "linux")]
+        live: None,
+        #[cfg(target_os = "linux")]
+        rules: None,
+    };
+    let yt_res = probe(&agent, &noop_route, YOUTUBE);
+    let cap_res = probe_16kb_cap(&agent);
+    let dc_res = probe(&agent, &noop_route, DISCORD);
+
+    let yt_ok = yt_res.is_ok();
+    let cap_ok = cap_res.is_ok();
+    let dc_ok = dc_res.is_ok();
+
+    let (summary_ru, summary_en) = if yt_ok && cap_ok && dc_ok {
+        (
+            "Блокировок YouTube и Discord напрямую не обнаружено (или обход уже активен).".into(),
+            "No direct blocking detected for YouTube or Discord (or bypass is already active).".into(),
+        )
+    } else if yt_ok && !cap_ok {
+        (
+            "Обнаружено замедление / обрыв после 16 КБ (ТСПУ 16KB cap). Рекомендуется Portmaster DPI (Rust) с TLS Record Split или Zapret v2.".into(),
+            "16 KiB DPI throttling/cap detected. Portmaster DPI (Rust) with TLS Record Split or Zapret v2 recommended.".into(),
+        )
+    } else {
+        (
+            format!(
+                "Обнаружена блокировка DPI: YouTube {}, 16KB {}, Discord {}. Запустите автоподбор стратегий.",
+                if yt_ok { "ОК" } else { "заблокирован" },
+                if cap_ok { "ОК" } else { "режется" },
+                if dc_ok { "ОК" } else { "заблокирован" },
+            ),
+            format!(
+                "ISP DPI blocking detected: YouTube {}, 16KB {}, Discord {}. Run Strategy Auto-Tune.",
+                if yt_ok { "OK" } else { "blocked" },
+                if cap_ok { "OK" } else { "capped" },
+                if dc_ok { "OK" } else { "blocked" },
+            ),
+        )
+    };
+
+    DpiDiagnosticReport {
+        checked_at,
+        internet_ok: true,
+        youtube_tls_ok: yt_ok,
+        youtube_error: yt_res.err(),
+        cap16k_ok: cap_ok,
+        cap16k_error: cap_res.err(),
+        discord_tls_ok: dc_ok,
+        discord_error: dc_res.err(),
+        summary_en,
+        summary_ru,
+    }
+}
+
+/// Quick connectivity check against neutral endpoints so Watchdog does not
+/// thrash strategies when the user's internet connection is simply down.
+pub(crate) fn check_internet_online() -> bool {
+    let Some(agent) = build_quick_agent(None, Duration::from_millis(1800)) else {
+        return true;
+    };
+    for url in [
+        "https://cp.cloudflare.com/generate_204",
+        "https://connectivitycheck.gstatic.com/generate_204",
+    ] {
+        if let Ok(resp) = agent
+            .get(url)
+            .header("Connection", "close")
+            .header("User-Agent", "Portmaster-Connectivity")
+            .call()
+        {
+            if matches!(resp.status().as_u16(), 200 | 204) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Live reachability report for YouTube and Discord.
@@ -780,8 +879,8 @@ pub(crate) fn probe_live_health(
     yt: bool,
     dc: bool,
 ) -> Option<LiveHealthReport> {
-    let agent = build_quick_agent(proxy_port, Duration::from_millis(3000))?;
-    let route = ProbeRoute::new(proxy_port, true, yt, dc).ok()?;
+    let agent = build_quick_agent(proxy_port, Duration::from_millis(2800))?;
+    let route = ProbeRoute::new(proxy_port, true, yt, dc, false).ok()?;
     let mut report = LiveHealthReport::default();
     if yt {
         match probe(&agent, &route, YOUTUBE) {
@@ -833,6 +932,11 @@ pub(crate) fn failed_candidate(
         youtube_ok: false,
         youtube_ms: None,
         youtube_error: Some(err_msg.clone()),
+        video_ok: false,
+        video_ms: None,
+        video_error: None,
+        cap16k_ok: false,
+        cap16k_ms: None,
         discord_ok: false,
         discord_ms: None,
         discord_error: Some(err_msg),
@@ -861,12 +965,7 @@ pub fn start_autotune(
     test_discord: bool,
     auto_apply: bool,
 ) -> crate::Result<AutoTuneStatus> {
-    let mode = if flavor == ZapretFlavor::ByeDpi {
-        "byebyedpi"
-    } else {
-        "presets"
-    };
-    start_autotune_with_mode(zapret, flavor, mode, test_youtube, test_discord, auto_apply)
+    start_autotune_with_mode(zapret, flavor, "fast", test_youtube, test_discord, auto_apply)
 }
 
 pub fn start_autotune_with_mode(
@@ -890,12 +989,13 @@ pub fn start_autotune_with_mode(
 
 // Round robin keeps the first results useful even with a large Flowseal pack.
 fn preset_pool(profiles: Vec<ZapretProfile>, byedpi: bool, native: bool) -> Vec<ZapretProfile> {
-    let mut groups: [Vec<_>; 3] = Default::default();
+    let mut groups: [Vec<_>; 4] = Default::default();
     for profile in profiles {
         let index = match profile.flavor {
-            ZapretFlavor::ByeDpi if byedpi => 0,
-            ZapretFlavor::Zapret2 if native => 1,
-            ZapretFlavor::Flowseal if native => 2,
+            ZapretFlavor::Native => 0,
+            ZapretFlavor::ByeDpi if byedpi => 1,
+            ZapretFlavor::Zapret2 if native => 2,
+            ZapretFlavor::Flowseal if native => 3,
             _ => continue,
         };
         groups[index].push(profile);
@@ -906,6 +1006,61 @@ fn preset_pool(profiles: Vec<ZapretProfile>, byedpi: bool, native: bool) -> Vec<
         out.extend(groups.iter_mut().filter_map(Iterator::next));
     }
     out
+}
+
+/// Benchmarks a single strategy on demand and persists its result in `ZapretStore`.
+pub fn check_single_profile(
+    zapret: &Arc<Zapret>,
+    profile_id: &str,
+    flavor_opt: Option<ZapretFlavor>,
+    youtube: bool,
+    discord: bool,
+    quic: bool,
+) -> crate::Result<StrategyCheckResult> {
+    if !youtube && !discord {
+        return Err(crate::Error::InvalidRequest(
+            "select YouTube or Discord".into(),
+        ));
+    }
+    {
+        let st = zapret
+            .autotune
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.running {
+            return Err(crate::Error::InvalidRequest(
+                "auto-tune is currently running".into(),
+            ));
+        }
+    }
+    let profile = zapret
+        .list_profiles()
+        .into_iter()
+        .find(|p| p.id == profile_id && flavor_opt.is_none_or(|f| f == p.flavor))
+        .ok_or_else(|| crate::Error::ProfileNotFound(profile_id.to_string()))?;
+
+    let desired = zapret.current_desired_state(zapret.is_enabled());
+    let was_running = zapret.manager.is_running();
+    let suspend = cfg!(windows) && was_running && !profile.flavor.uses_local_proxy();
+    if suspend {
+        zapret.suspend_for_autotune();
+    }
+
+    let udp = DatagramTests { quic, voice: false };
+    let total_checks = ROUNDS * (usize::from(youtube) + usize::from(discord))
+        + usize::from(youtube)
+        + udp.count();
+    let result = benchmark(zapret, &profile, &desired, youtube, discord, udp)
+        .unwrap_or_else(|err| failed_candidate(&profile, profile.flavor, err, total_checks));
+
+    if suspend && zapret.should_run() {
+        let _ = zapret.reconcile_from_config();
+    }
+
+    let persisted = StrategyCheckResult::from_candidate(&result, crate::now_unix());
+    let _ = zapret.store.upsert_check(persisted.clone());
+    Ok(persisted)
 }
 
 pub(crate) fn start_seeded(
@@ -962,23 +1117,35 @@ pub(crate) fn start_seeded(
         armed: true,
     };
 
-    let adaptive = mode.trim().eq_ignore_ascii_case("adaptive");
-    let seed = adaptive.then(|| seed.unwrap_or_else(rand::random));
-    let effective_mode = if adaptive {
-        "adaptive".to_string()
-    } else if flavor == ZapretFlavor::ByeDpi && mode.trim().eq_ignore_ascii_case("byebyedpi") {
-        "byebyedpi".to_string()
-    } else {
-        "presets".to_string()
+    let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "generate" | "adaptive" | "gen" => "generate",
+        "full" | "byebyedpi" | "all" => "full",
+        _ => "fast",
     };
+    let effective_seed = if normalized_mode == "generate" {
+        Some(seed.unwrap_or_else(rand::random))
+    } else {
+        seed
+    };
+    let all_engines = cfg!(target_os = "linux") && normalized_mode == "full";
 
-    let all_engines = cfg!(target_os = "linux") && effective_mode == "presets";
     let mut candidates: Vec<ZapretProfile> = if all_engines {
         preset_pool(
             zapret.list_profiles(),
             crate::byedpi_binary_path(&zapret.bin_dir).is_some(),
             crate::zapret2_binary_path(&zapret.bin_dir).is_some(),
         )
+    } else if flavor == ZapretFlavor::Zapret2 {
+        // Include Flowseal presets alongside Zapret v2 since they share the nfqws2/winws2 engine.
+        let mut list: Vec<ZapretProfile> = zapret
+            .list_profiles()
+            .into_iter()
+            .filter(|p| matches!(p.flavor, ZapretFlavor::Zapret2 | ZapretFlavor::Flowseal))
+            .collect();
+        if normalized_mode == "fast" && list.len() > 14 {
+            list.truncate(14);
+        }
+        list
     } else {
         zapret
             .list_profiles()
@@ -986,9 +1153,15 @@ pub(crate) fn start_seeded(
             .filter(|p| p.flavor == flavor)
             .collect()
     };
-    if flavor == ZapretFlavor::ByeDpi && (adaptive || effective_mode == "byebyedpi") {
+
+    if flavor == ZapretFlavor::ByeDpi {
         let first = candidates.len();
-        add_bank_candidates(&mut candidates, test_youtube, test_discord);
+        let limit = if normalized_mode == "fast" {
+            Some(FAST_BANK_LIMIT)
+        } else {
+            None
+        };
+        add_bank_candidates(&mut candidates, test_youtube, test_discord, limit);
         if quic {
             for p in &mut candidates[first..] {
                 p.id.push_str("-quic");
@@ -1001,7 +1174,23 @@ pub(crate) fn start_seeded(
             }
         }
     }
+
     let desired = zapret.current_desired_state(zapret.is_enabled());
+    if normalized_mode == "generate" {
+        let smart_hosts = if desired.smart_scope {
+            crate::presets::default_smart_hostlist()
+        } else {
+            Vec::new()
+        };
+        let gen_batch = crate::generator::generate_strategies(
+            flavor,
+            &candidates,
+            effective_seed.unwrap_or(1),
+            crate::generator::GENERATED_BATCH_SIZE,
+            smart_hosts,
+        );
+        candidates.extend(gen_batch);
+    }
     let mut seen = HashSet::new();
     candidates.retain(|p| {
         let eligible = |host| covers(p, host, &desired.custom_hostlist, &desired.exclude_hostlist);
@@ -1047,9 +1236,9 @@ pub(crate) fn start_seeded(
     let initial = AutoTuneStatus {
         running: true,
         flavor: if all_engines { "all" } else { flavor.as_str() }.to_string(),
-        mode: effective_mode.clone(),
-        seed,
-        generation: 0,
+        mode: normalized_mode.to_string(),
+        seed: effective_seed,
+        generation: usize::from(normalized_mode == "generate"),
         targets: targets.clone(),
         current_index: 0,
         total: candidates.len(),
@@ -1063,6 +1252,8 @@ pub(crate) fn start_seeded(
         }
         .into(),
         best_profile_id: None,
+        best_youtube_id: None,
+        best_discord_id: None,
         results: Vec::new(),
         error: None,
     };
@@ -1084,11 +1275,12 @@ pub(crate) fn start_seeded(
         };
         let udp = DatagramTests { quic, voice };
         let was_running = zapret.manager.is_running();
-        let suspend = cfg!(windows) && was_running && !flavor.uses_local_proxy();
+        let all_byedpi = candidates.iter().all(|p| p.flavor.uses_local_proxy());
+        let suspend = cfg!(windows) && was_running && !all_byedpi;
         if suspend {
             zapret.suspend_for_autotune();
         }
-        let total_checks = (ROUNDS + usize::from(adaptive)) * http_count + udp.count();
+        let total_checks = ROUNDS * http_count + usize::from(test_youtube) + udp.count();
         let cancel = &zapret.autotune.cancel;
         let status = || {
             zapret
@@ -1097,62 +1289,100 @@ pub(crate) fn start_seeded(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         };
-        let mut winner = None;
-        let mut search = seed.map(|n| crate::search::Search::new(n, &candidates));
-        let mut completed = 0;
-        for generation in 0..=crate::search::GENERATIONS {
-            if cancel.load(Ordering::Acquire) {
-                break;
-            }
-            if generation > 0 {
-                let Some(search) = &mut search else {
-                    break;
-                };
-                candidates = search.generate(&status().results, generation);
-                if candidates.is_empty() {
-                    break;
+
+        let record_result = |result: AutoTuneCandidateResult| {
+            let persisted = StrategyCheckResult::from_candidate(&result, crate::now_unix());
+            let _ = zapret.store.upsert_check(persisted);
+            let mut st = status();
+            st.results.push(result);
+            st.results.sort_by_key(|r| std::cmp::Reverse(r.score));
+            st.best_profile_id = st
+                .results
+                .iter()
+                .find(|r| r.meets_targets(test_youtube, test_discord))
+                .map(|r| r.profile_id.clone());
+            st.best_youtube_id = if test_youtube {
+                st.results
+                    .iter()
+                    .find(|r| r.youtube_ok)
+                    .map(|r| r.profile_id.clone())
+            } else {
+                None
+            };
+            st.best_discord_id = if test_discord {
+                st.results
+                    .iter()
+                    .find(|r| r.discord_ok)
+                    .map(|r| r.profile_id.clone())
+            } else {
+                None
+            };
+        };
+
+        if all_byedpi && !voice && candidates.len() > 1 {
+            // Parallel execution for isolated userspace ByeDPI SOCKS5 instances.
+            let next_idx = AtomicUsize::new(0);
+            let completed = AtomicUsize::new(0);
+            let workers = BYEDPI_PARALLELISM.min(candidates.len());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(prof) = candidates.get(idx) else {
+                            break;
+                        };
+                        {
+                            let mut st = status();
+                            st.current_profile = format!("{} · {}", prof.flavor.as_str(), prof.name);
+                        }
+                        let result =
+                            benchmark(&zapret, prof, &desired, test_youtube, test_discord, udp)
+                                .unwrap_or_else(|error| {
+                                    failed_candidate(prof, prof.flavor, error, total_checks)
+                                });
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let done = completed.fetch_add(1, Ordering::AcqRel) + 1;
+                        record_result(result);
+                        status().current_index = done;
+                    });
                 }
-                let mut st = status();
-                st.generation = generation;
-                st.total += candidates.len();
-            }
-            for prof in &candidates {
+            });
+        } else {
+            for (idx, prof) in candidates.iter().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
                 {
                     let mut st = status();
-                    completed += 1;
-                    st.current_index = completed;
+                    st.current_index = idx + 1;
                     st.current_profile = format!("{} · {}", prof.flavor.as_str(), prof.name);
                 }
-                let mut result = benchmark(
-                    &zapret,
-                    prof,
-                    &desired,
-                    test_youtube,
-                    test_discord,
-                    adaptive,
-                    udp,
-                )
-                .unwrap_or_else(|error| failed_candidate(prof, prof.flavor, error, total_checks));
+                let result = benchmark(&zapret, prof, &desired, test_youtube, test_discord, udp)
+                    .unwrap_or_else(|error| {
+                        failed_candidate(prof, prof.flavor, error, total_checks)
+                    });
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
-                let mut st = status();
-                result.generation = generation;
-                st.results.push(result);
-                st.results.sort_by_key(|r| std::cmp::Reverse(r.score));
-                winner = st
-                    .results
-                    .iter()
-                    .find(|r| r.meets_targets(test_youtube, test_discord))
-                    .map(|r| (r.profile_id.clone(), ZapretFlavor::parse(&r.flavor)));
-                st.best_profile_id = winner.as_ref().map(|(id, _)| id.clone());
+                record_result(result);
             }
         }
+
+        let winner = {
+            let st = status();
+            st.results
+                .iter()
+                .find(|r| r.meets_targets(test_youtube, test_discord))
+                .map(|r| (r.profile_id.clone(), ZapretFlavor::parse(&r.flavor)))
+        };
+
         let mut applied = false;
-        let error = if cancel.load(Ordering::Acquire) {
+        let mut error = if cancel.load(Ordering::Acquire) {
             Some("auto-tune cancelled".into())
         } else if let Some((id, winning_engine)) = winner {
             if !auto_apply {
@@ -1177,7 +1407,7 @@ pub(crate) fn start_seeded(
         } else {
             Some("no strategy passed every required check".into())
         };
-        let mut error = error;
+
         if suspend && !applied && zapret.should_run() {
             if let Err(err) = zapret.reconcile_from_config() {
                 error = Some(format!("failed to restore strategy: {err}"));
@@ -1193,14 +1423,20 @@ pub(crate) fn start_seeded(
         zapret.autotune.clear_voice();
         st.error = error;
         st.current_profile.clear();
-        // RunningGuard releases the slot only after routing, apply and rollback finish.
     });
     Ok(initial)
 }
 
-fn add_bank_candidates(profiles: &mut Vec<ZapretProfile>, youtube: bool, discord: bool) {
+fn add_bank_candidates(
+    profiles: &mut Vec<ZapretProfile>,
+    youtube: bool,
+    discord: bool,
+    limit: Option<usize>,
+) {
     let presets = crate::presets::builtin_byedpi_profiles();
-    for mut p in byedpi_strategy_bank() {
+    let bank = byedpi_strategy_bank();
+    let iter = bank.into_iter().take(limit.unwrap_or(usize::MAX));
+    for mut p in iter {
         p.tcp_ports = "443".into();
         p.udp_ports.clear();
         for base in &presets {
@@ -1249,27 +1485,53 @@ fn summarize(
     prof: &ZapretProfile,
     yt: Samples,
     dc: Samples,
+    video: Option<Result<u64, String>>,
     total: usize,
 ) -> AutoTuneCandidateResult {
     let mut r = failed_candidate(prof, prof.flavor, String::new(), total);
-    r.youtube_ok = yt.times.len() >= ROUNDS && yt.error.is_none();
-    r.discord_ok = dc.times.len() >= ROUNDS && dc.error.is_none();
-    r.youtube_error = yt.error;
-    r.discord_error = dc.error;
+    // Require at least 2 of 3 successful rounds so a single network jitter blip
+    // does not falsely reject a working strategy.
+    let min_ok = ROUNDS.saturating_sub(1).max(1);
+    r.youtube_ok = yt.times.len() >= min_ok;
+    r.discord_ok = dc.times.len() >= min_ok;
+    r.youtube_error = if r.youtube_ok { None } else { yt.error };
+    r.discord_error = if r.discord_ok { None } else { dc.error };
     r.youtube_ms = compute_median(yt.times.clone());
     r.discord_ms = compute_median(dc.times.clone());
+
+    let mut passed = yt.times.len() + dc.times.len();
     let mut times = yt.times;
     times.extend(dc.times);
+
+    if let Some(vid) = video {
+        match vid {
+            Ok(ms) => {
+                r.video_ok = true;
+                r.video_ms = Some(ms);
+                passed += 1;
+                times.push(ms);
+            }
+            Err(err) => {
+                r.video_ok = false;
+                r.video_error = Some(err);
+            }
+        }
+    }
+
     times.sort_unstable();
-    r.passed_checks = times.len();
-    r.success_percent = ((times.len() * 100) / total) as u8;
+    r.passed_checks = passed;
+    r.success_percent = if total > 0 {
+        ((passed * 100) / total).min(100) as u8
+    } else {
+        0
+    };
     if !times.is_empty() {
         let p95 = times[(times.len() * 95).div_ceil(100) - 1];
         let median = compute_median(times).unwrap_or(p95);
         r.median_ms = Some(median);
         r.p95_ms = Some(p95);
-        // Reliability dominates; penalize slow tails and jitter before the median.
-        r.score = i64::from(r.success_percent) * 100_000
+        let video_bonus = if r.video_ok { 15_000 } else { 0 };
+        r.score = i64::from(r.success_percent) * 100_000 + video_bonus
             - (2 * p95 + p95.saturating_sub(median) / 2 + median) as i64;
     }
     r
@@ -1281,48 +1543,65 @@ fn benchmark(
     desired: &crate::AppliedState,
     youtube: bool,
     discord: bool,
-    adaptive: bool,
     udp: DatagramTests,
 ) -> Result<AutoTuneCandidateResult, String> {
     let includes = &desired.custom_hostlist;
     let excludes = &desired.exclude_hostlist;
-    // Candidates run serially. Reuse a single scratch hostlist instead of
-    // leaving a new file for every generated profile on each search.
     let mut scratch = prof.clone();
-    scratch.id = "pm-autotune-scratch".into();
-    let (mut child, proxy) = if prof.flavor.uses_local_proxy() {
+    scratch.id = format!("pm-autotune-{}", crate::manager::sanitize_id(&prof.id));
+    let mut _native_handle: Option<crate::native_dpi::NativeDpiHandle> = None;
+    let mut child_opt = None;
+    let proxy = if prof.flavor == ZapretFlavor::Native {
+        let handle = zapret
+            .manager
+            .spawn_native_autotune_candidate(&scratch, includes, excludes)
+            .map_err(|e| e.to_string())?;
+        let port = handle.port;
+        _native_handle = Some(handle);
+        Some(port)
+    } else if prof.flavor.uses_local_proxy() {
         let (child, port) = zapret
             .manager
             .spawn_byedpi_autotune_candidate(&scratch, false, includes, excludes)
             .map_err(|e| e.to_string())?;
-        (child, Some(port))
+        child_opt = Some(child);
+        Some(port)
     } else {
         let child = zapret
             .manager
             .spawn_autotune_candidate(prof.flavor, &scratch, includes, excludes)
             .map_err(|e| e.to_string())?;
-        std::thread::sleep(Duration::from_millis(if cfg!(windows) { 400 } else { 250 }));
-        (child, None)
+        std::thread::sleep(Duration::from_millis(if cfg!(windows) { 300 } else { 180 }));
+        child_opt = Some(child);
+        None
     };
-    if let Some(err) = child.try_wait_error() {
+    if let Some(err) = child_opt.as_mut().and_then(|c| c.try_wait_error()) {
         return Err(err);
     }
-    let route = ProbeRoute::new(proxy, false, youtube, discord)?;
-    let agent =
-        build_quick_agent(proxy, Duration::from_millis(3000)).ok_or("probe configuration error")?;
+
+    let check_video = youtube && covers(prof, YOUTUBE_VIDEO, includes, excludes);
+    let route = ProbeRoute::new(proxy, false, youtube, discord, check_video)?;
+    let fast_agent =
+        build_quick_agent(proxy, Duration::from_millis(2000)).ok_or("probe configuration error")?;
+    let confirm_agent =
+        build_quick_agent(proxy, Duration::from_millis(3200)).ok_or("probe configuration error")?;
+
     let mut yt = Samples::default();
     let mut dc = Samples::default();
-    let rounds = ROUNDS + usize::from(adaptive);
-    for round in 0..rounds {
+
+    for round in 0..ROUNDS {
+        let agent = if round == 0 {
+            &fast_agent
+        } else {
+            &confirm_agent
+        };
         let check = |host| {
             if zapret.autotune.cancel.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
-            request(&agent, &route, host, round == ROUNDS)
+            probe(agent, &route, host)
         };
         if proxy.is_some() && youtube && discord {
-            // SOCKS sessions are independent. NFQUEUE observations must stay
-            // sequential so one successful target cannot mask another.
             std::thread::scope(|scope| {
                 let a = scope.spawn(|| check(YOUTUBE));
                 dc.record(check(DISCORD));
@@ -1336,16 +1615,50 @@ fn benchmark(
                 dc.record(check(DISCORD));
             }
         }
-        if let Some(err) = child.try_wait_error() {
+        if let Some(err) = child_opt.as_mut().and_then(|c| c.try_wait_error()) {
             return Err(err);
         }
-        if round == 1 && yt.times.is_empty() && dc.times.is_empty() {
+        // Stage-1 fail-fast: if every target failed on the first quick probe, skip confirmation rounds.
+        if round == 0 && yt.times.is_empty() && dc.times.is_empty() {
             break;
         }
     }
+
+    // Check YouTube video CDN only if YouTube itself responded at least once.
+    let video_sample = if check_video && !yt.times.is_empty() && !zapret.autotune.cancel.load(Ordering::Acquire) {
+        Some(probe(&confirm_agent, &route, YOUTUBE_VIDEO))
+    } else if youtube {
+        Some(Err(if yt.times.is_empty() {
+            "skipped (YouTube unreachable)".into()
+        } else {
+            "googlevideo.com outside profile scope".into()
+        }))
+    } else {
+        None
+    };
+
+    let cap16k_sample = if youtube
+        && !yt.times.is_empty()
+        && !zapret.autotune.cancel.load(Ordering::Acquire)
+    {
+        Some(probe_16kb_cap(&confirm_agent))
+    } else {
+        None
+    };
+
     drop(route);
-    let total = rounds * (usize::from(youtube) + usize::from(discord)) + udp.count();
-    let mut result = summarize(prof, yt, dc, total);
+    let total = ROUNDS * (usize::from(youtube) + usize::from(discord))
+        + usize::from(youtube)
+        + udp.count();
+    let mut result = summarize(prof, yt, dc, video_sample, total);
+    if let Some(cap) = cap16k_sample {
+        if let Ok(ms) = cap {
+            result.cap16k_ok = true;
+            result.cap16k_ms = Some(ms);
+            result.score += 10_000;
+        }
+    }
+
     let mut add_sample = |sample: Result<u64, String>| match sample {
         Ok(ms) => {
             result.passed_checks += 1;
@@ -1354,13 +1667,16 @@ fn benchmark(
         }
         Err(error) => (None, Some(error)),
     };
-    if udp.quic && !zapret.autotune.cancel.load(Ordering::Acquire) {
-        let host = quic_host(prof, includes, excludes).ok_or("no covered QUIC host")?;
-        result.quic_host = Some(host.into());
-        (result.quic_ms, result.quic_error) =
-            add_sample(udp_check(proxy, false, Probe::Quic(host)));
+    if udp.quic && result.youtube_ok && !zapret.autotune.cancel.load(Ordering::Acquire) {
+        if let Some(host) = quic_host(prof, includes, excludes) {
+            result.quic_host = Some(host.into());
+            (result.quic_ms, result.quic_error) =
+                add_sample(udp_check(proxy, false, Probe::Quic(host)));
+        } else {
+            result.quic_error = Some("no covered QUIC host".into());
+        }
     }
-    if udp.voice {
+    if udp.voice && result.discord_ok {
         let sample = voice_check(&zapret.autotune, proxy, false, &prof.udp_ports);
         result.voice_live = matches!(sample, Ok((_, true)));
         zapret.autotune.voice_state(match &sample {
@@ -1372,11 +1688,15 @@ fn benchmark(
         });
         (result.voice_ms, result.voice_error) = add_sample(sample.map(|(ms, _)| ms));
     }
-    if let Some(err) = child.try_wait_error() {
+    if let Some(err) = child_opt.as_mut().and_then(|c| c.try_wait_error()) {
         return Err(err);
     }
-    let percent = (result.passed_checks * 100 / total) as u8;
-    result.score += i64::from(percent - result.success_percent) * 100_000;
+    let percent = if total > 0 {
+        ((result.passed_checks * 100) / total).min(100) as u8
+    } else {
+        0
+    };
+    result.score += i64::from(percent as i16 - result.success_percent as i16) * 100_000;
     result.success_percent = percent;
     Ok(result)
 }
@@ -1393,7 +1713,7 @@ mod tests {
             "--hostlist-domains=googlevideo.com".into(),
             "--lua-desync=fake".into(),
         ];
-        assert_eq!(quic_host(&p, &[], &[]), Some("redirector.googlevideo.com"));
+        assert_eq!(quic_host(&p, &[], &[]), Some(YOUTUBE_VIDEO));
         assert_eq!(quic_host(&p, &[], &["googlevideo.com".into()]), None);
         p.args[1] = "--hostlist-domains=discord.com".into();
         assert!(quic_host(&p, &[], &[]).is_none());
@@ -1401,7 +1721,8 @@ mod tests {
 
     #[test]
     fn presets_interleave_available_engines() {
-        let mut pool = crate::builtin_byedpi_profiles();
+        let mut pool = crate::builtin_native_profiles();
+        pool.extend(crate::builtin_byedpi_profiles());
         let mut flow = crate::builtin_zapret2_profiles().remove(0);
         flow.flavor = ZapretFlavor::Flowseal;
         pool.extend(crate::builtin_zapret2_profiles());
@@ -1409,8 +1730,9 @@ mod tests {
         let all = preset_pool(pool.clone(), true, true);
         assert_eq!(all.len(), pool.len());
         assert_eq!(
-            all[..3].iter().map(|p| p.flavor).collect::<Vec<_>>(),
+            all[..4].iter().map(|p| p.flavor).collect::<Vec<_>>(),
             [
+                ZapretFlavor::Native,
                 ZapretFlavor::ByeDpi,
                 ZapretFlavor::Zapret2,
                 ZapretFlavor::Flowseal
@@ -1421,7 +1743,7 @@ mod tests {
             .all(|p| p.flavor.uses_local_proxy()));
         assert!(preset_pool(pool, false, true)
             .iter()
-            .all(|p| !p.flavor.uses_local_proxy()));
+            .all(|p| p.flavor != ZapretFlavor::ByeDpi));
     }
 
     #[test]
@@ -1485,49 +1807,56 @@ mod tests {
         let gateway = br#"{"url":"wss://gateway.discord.gg"}"#;
         assert!(validate_response(DISCORD, 200, Some(gateway.len() as u64), gateway).is_ok());
         assert!(validate_response(YOUTUBE, 204, None, b"").is_ok());
+        assert!(validate_response(YOUTUBE_VIDEO, 200, Some(4), b"ok\r\n").is_ok());
         for status in [301, 403, 404, 429, 503] {
             assert!(validate_response(DISCORD, status, None, gateway).is_err());
             assert!(validate_response(YOUTUBE, status, None, b"").is_err());
+            assert!(validate_response(YOUTUBE_VIDEO, status, None, b"err").is_err());
         }
         assert!(validate_response(DISCORD, 200, None, b"{}").is_err());
         assert!(validate_response(DISCORD, 200, Some(123), gateway).is_err());
-        let html = format!("<html>discord{}", "a".repeat(17000));
-        assert!(validate_transfer(DISCORD, 200, Some(64000), html.as_bytes()).is_err());
-        assert!(validate_transfer(DISCORD, 200, Some(html.len() as u64), html.as_bytes()).is_ok());
-        assert!(validate_transfer(YOUTUBE, 200, Some(html.len() as u64), html.as_bytes()).is_err());
+        assert!(validate_response(YOUTUBE_VIDEO, 200, None, b"").is_err());
     }
 
     #[test]
-    fn ranking_prioritizes_consistency_and_excludes_incomplete_checks() {
+    fn ranking_prioritizes_consistency_and_tolerates_single_blip() {
         let p = byedpi_strategy_bank().remove(0);
-        let run = |times| summarize(&p, Samples { times, error: None }, Samples::default(), 3);
+        let run = |times| {
+            summarize(
+                &p,
+                Samples { times, error: None },
+                Samples::default(),
+                Some(Ok(50)),
+                4,
+            )
+        };
         let reliable = run(vec![75, 72, 74]);
         let spiky = run(vec![10, 9, 800]);
-        let incomplete = run(vec![1, 2]);
-        assert_eq!(reliable.median_ms, Some(74));
-        assert_eq!(spiky.p95_ms, Some(800));
-        assert!(reliable.score > spiky.score && spiky.score > incomplete.score);
+        let one_fail = run(vec![40, 42]);
+        let mostly_dead = run(vec![20]);
+        assert!(reliable.score > spiky.score);
         assert!(reliable.meets_targets(true, false));
+        assert!(one_fail.meets_targets(true, false));
+        assert!(!mostly_dead.meets_targets(true, false));
         assert!(!reliable.meets_targets(true, true));
-        assert!(!incomplete.meets_targets(true, false));
     }
 
     #[test]
     fn bank_scope_and_eligibility_are_fixed_before_launch() {
         let mut bank = Vec::new();
-        add_bank_candidates(&mut bank, true, false);
+        add_bank_candidates(&mut bank, true, false, None);
         assert!(bank.iter().all(|p| p.udp_ports.is_empty()
             && p.tcp_ports == "443"
             && covers(p, YOUTUBE, &[], &[])
             && !covers(p, DISCORD, &[], &[])));
         let first = bank[0].clone();
         bank[0].args = vec!["-d9".into()];
-        add_bank_candidates(&mut bank, true, false);
+        add_bank_candidates(&mut bank, true, false, None);
         assert!(bank
             .iter()
             .any(|p| p.id != first.id && first.args == p.args));
         bank.clear();
-        add_bank_candidates(&mut bank, false, true);
+        add_bank_candidates(&mut bank, false, true, None);
         assert!(bank
             .iter()
             .all(|p| p.args.iter().any(|a| a == "{DISCORD_UDP_FAKE}")
@@ -1539,46 +1868,6 @@ mod tests {
             .unwrap();
         assert!(!covers(&youtube, DISCORD, &[], &[]));
         assert!(!covers(&youtube, YOUTUBE, &[], &["youtube.com".into()]));
-    }
-
-    #[test]
-    fn reproducible_batches_keep_scope_and_are_unique() {
-        for mut profiles in [
-            crate::presets::builtin_zapret2_profiles(),
-            crate::presets::builtin_byedpi_profiles(),
-        ] {
-            if profiles[0].flavor == ZapretFlavor::ByeDpi {
-                add_bank_candidates(&mut profiles, true, true);
-            }
-            let ranked = profiles
-                .iter()
-                .map(|p| failed_candidate(p, p.flavor, String::new(), 8))
-                .collect::<Vec<_>>();
-            let mut a = crate::search::Search::new(123, &profiles);
-            let mut b = crate::search::Search::new(123, &profiles);
-            let mut seen = HashSet::new();
-            for generation in 1..=2 {
-                let batch = a.generate(&ranked, generation);
-                assert_eq!(batch, b.generate(&ranked, generation));
-                assert_eq!(batch.len(), crate::search::BATCH);
-                for child in batch {
-                    assert!(seen.insert(child.id.clone()));
-                    let original = profiles
-                        .iter()
-                        .find(|p| {
-                            child
-                                .description
-                                .starts_with(&format!("Generated from {} ", p.id))
-                        })
-                        .unwrap();
-                    assert_ne!(child.args, original.args);
-                    assert_eq!(child.hostlist, original.hostlist);
-                    assert_eq!(child.udp_ports, original.udp_ports);
-                    assert_eq!(child.tcp_ports, original.tcp_ports);
-                    assert!(!child.builtin);
-                }
-            }
-        }
     }
 
     #[test]
@@ -1605,37 +1894,6 @@ mod tests {
                 prof.id
             );
         }
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    #[ignore = "requires PM_BIN_DIR with byedpi/ciadpi and loopback"]
-    fn local_byedpi_candidate_readiness() {
-        let bin = std::path::PathBuf::from(std::env::var("PM_BIN_DIR").unwrap());
-        let data = std::env::temp_dir().join(format!("pm-bye-{}", std::process::id()));
-        std::fs::create_dir_all(&data).unwrap();
-        let manager = crate::manager::ZapretManager::new(bin, data.clone(), Arc::default());
-        let mut profiles = crate::presets::builtin_byedpi_profiles();
-        add_bank_candidates(&mut profiles, true, true);
-        let mut search = crate::search::Search::new(123, &profiles);
-        for generation in 1..=2 {
-            let ranked = profiles
-                .iter()
-                .rev()
-                .map(|p| failed_candidate(p, p.flavor, String::new(), 8))
-                .collect::<Vec<_>>();
-            profiles.extend(search.generate(&ranked, generation));
-        }
-        let mut failures = Vec::new();
-        for prof in &profiles {
-            if let Err(error) = manager.spawn_byedpi_autotune_candidate(prof, false, &[], &[]) {
-                failures.push(format!("{}: {error}", prof.id));
-            }
-            assert!(manager.pids().is_empty());
-        }
-        std::fs::remove_dir_all(data).unwrap();
-        assert!(failures.is_empty(), "{failures:?}");
-        println!("{} ByeDPI candidates ready", profiles.len());
     }
 
     #[test]

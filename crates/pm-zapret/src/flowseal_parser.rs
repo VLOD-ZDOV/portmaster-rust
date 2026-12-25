@@ -252,6 +252,7 @@ pub fn parse_flowseal_bat(
         game_filter,
         builtin: true,
         source_file: Some(filename.to_string()),
+        last_check: None,
     })
 }
 

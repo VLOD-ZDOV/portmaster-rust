@@ -23,6 +23,7 @@
         <file alias="RuleBuilderModal.qml">qml/RuleBuilderModal.qml</file>
         <file alias="NodeEditorModal.qml">qml/NodeEditorModal.qml</file>
         <file alias="ChartDetailModal.qml">qml/ChartDetailModal.qml</file>
+        <file alias="QuickSetupModal.qml">qml/QuickSetupModal.qml</file>
         <file alias="world-50m.json">../../assets/data/world-50m.json</file>
     </qresource>
 </RCC>

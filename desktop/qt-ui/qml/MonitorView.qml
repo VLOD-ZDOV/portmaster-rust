@@ -513,7 +513,7 @@ Item {
                         property bool isBlock: model.verdict === "block" || model.verdict === "drop" || model.verdict === "failed"
                         property bool isAsk: model.verdict === "ask"
                         property bool isXray: !!model.tunneled || model.verdict === "tunneled"
-                        height: expanded ? 92 : 34
+                        height: expanded ? Math.max(176, rowCol.implicitHeight + 12) : 34
                         color: expanded ? (pm.theme.cardHover || "#232328") : (rowMa.containsMouse ? (pm.theme.cardHover || "#202024") : (index % 2 === 0 ? (pm.theme.card || "#18181b") : (pm.theme.surfaceAlt || "#151517")))
 
                         MouseArea {
@@ -532,10 +532,12 @@ Item {
                         }
 
                         ColumnLayout {
-                            anchors.fill: parent
+                            id: rowCol
+                            anchors.left: parent.left; anchors.right: parent.right
+                            anchors.top: parent.top
                             anchors.leftMargin: 14; anchors.rightMargin: 14
-                            anchors.topMargin: 5; anchors.bottomMargin: 5
-                            spacing: 6
+                            anchors.topMargin: 6; anchors.bottomMargin: 6
+                            spacing: 8
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -671,58 +673,202 @@ Item {
                                 }
                             }
 
-                            // Expanded Inline Action Bar
-                            RowLayout {
+                            // Detailed Expanded Connection Card (matching official Portmaster client)
+                            Rectangle {
                                 visible: rowItem.expanded
                                 Layout.fillWidth: true
-                                spacing: 10
+                                implicitHeight: detailCol.implicitHeight + 18
+                                radius: 6
+                                color: "#14151a"
+                                border.color: isBlock ? "#4a1c1c" : (isXray ? "#24436b" : "#282a34")
 
-                                Label {
-                                    text: (model.fullTimeStr && model.fullTimeStr !== "—" ? (model.fullTimeStr + " • ") : "")
-                                          + (model.reason || (pm.isRu ? "По умолчанию" : "Default policy"))
-                                          + (model.scope ? (" • " + model.scope) : "")
-                                          + (model.asOwner ? (" • " + model.asOwner) : "")
-                                    color: "#8e8e98"; font.pixelSize: 11
-                                    elide: Text.ElideRight; Layout.fillWidth: true
-                                }
+                                ColumnLayout {
+                                    id: detailCol
+                                    anchors.fill: parent
+                                    anchors.margins: 10
+                                    spacing: 10
 
-                                Rectangle {
-                                    height: 24; radius: 4; color: "#136734"
-                                    implicitWidth: alLbl.implicitWidth + 14
-                                    Label { id: alLbl; anchors.centerIn: parent; text: pm.isRu ? "+ Правило прил." : "+ Permit App"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
-                                    ToolTip.visible: alBtnMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
-                                    MouseArea {
-                                        id: alBtnMa
-                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        onClicked: function(m) {
-                                            if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(model.connId, true)
-                                            else pm.allowOrBlockConnection(model.connId, true)
+                                    // 1. Verdict & Reason Banner
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        Rectangle {
+                                            height: 20; radius: 4
+                                            implicitWidth: dVerdictLbl.implicitWidth + 12
+                                            color: isBlock ? "#3d1414" : (isAsk ? "#3b3612" : (isXray ? "#173256" : "#123821"))
+                                            Label {
+                                                id: dVerdictLbl; anchors.centerIn: parent
+                                                text: (isXray ? "XRAY VPN" : (model.verdict || "accept")).toUpperCase()
+                                                color: isBlock ? "#ff6b6b" : (isAsk ? "#e9d81d" : (isXray ? "#60a5fa" : "#1de966"))
+                                                font.pixelSize: 10; font.bold: true
+                                            }
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            text: (model.reason || (pm.isRu ? "Разрешено политикой по умолчанию" : "Permitted by default policy"))
+                                                  + (model.reasonOptionKey ? ("  [" + model.reasonOptionKey + "]") : "")
+                                                  + (model.filterLists ? ((pm.isRu ? "  • Списки: " : "  • Lists: ") + model.filterLists) : "")
+                                            color: "#d4d4dc"; font.pixelSize: 11
                                         }
                                     }
-                                }
-                                Rectangle {
-                                    height: 24; radius: 4; color: "#7a1515"
-                                    implicitWidth: blLbl.implicitWidth + 14
-                                    Label { id: blLbl; anchors.centerIn: parent; text: pm.isRu ? "- Блок прил." : "- Block App"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
-                                    ToolTip.visible: blBtnMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
-                                    MouseArea {
-                                        id: blBtnMa
-                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        onClicked: function(m) {
-                                            if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(model.connId, false)
-                                            else pm.allowOrBlockConnection(model.connId, false)
+
+                                    // 2. 3-Column Technical Details Grid
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 16
+
+                                        // Col A: Destination & Network
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop
+                                            spacing: 4
+                                            Label { text: pm.isRu ? "НАЗНАЧЕНИЕ" : "DESTINATION"; color: "#6e7180"; font.pixelSize: 9; font.bold: true }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; color: "#ffffff"
+                                                text: (pm.isRu ? "Домен: " : "Domain: ") + (model.domain || "—")
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; font.family: "monospace"; color: "#b8bac4"
+                                                text: "IP: " + (model.ip || "—") + (model.port > 0 ? (":" + model.port) : "") + (model.ipVersion > 0 ? (" (IPv" + model.ipVersion + ")") : "")
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; color: "#9e9ea8"
+                                                text: (pm.isRu ? "Протокол: " : "Protocol: ") + (model.proto || "—") + (model.connType ? (" / " + model.connType.toUpperCase()) : "") + (model.scope ? (" • " + model.scope) : "")
+                                            }
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 6
+                                                FlagBadge { visible: (model.country || "") !== ""; code: model.country || ""; badgeWidth: 16; badgeHeight: 11 }
+                                                Label {
+                                                    Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; color: "#9e9ea8"
+                                                    text: (model.country || "—")
+                                                          + (model.asn > 0 ? (" • AS" + model.asn) : "")
+                                                          + (model.asOwner ? (" " + model.asOwner) : "")
+                                                }
+                                            }
+                                        }
+
+                                        // Col B: Source & Routing
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop
+                                            spacing: 4
+                                            Label { text: pm.isRu ? "ИСТОЧНИК И МАРШРУТ" : "SOURCE & ROUTE"; color: "#6e7180"; font.pixelSize: 9; font.bold: true }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; color: "#ffffff"
+                                                text: (pm.isRu ? "Приложение: " : "App: ") + (model.app || "—") + (model.pid > 0 ? (" (PID " + model.pid + ")") : "")
+                                            }
+                                            Label {
+                                                visible: (model.processPath || "") !== ""
+                                                Layout.fillWidth: true; elide: Text.ElideMiddle; font.pixelSize: 10; font.family: "monospace"; color: "#8a8c96"
+                                                text: model.processPath || ""
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; font.family: "monospace"; color: "#9e9ea8"
+                                                text: (pm.isRu ? "Локальный: " : "Local: ") + (model.localIp || "—") + (model.localPort > 0 ? (":" + model.localPort) : "")
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; color: "#9e9ea8"
+                                                text: (model.direction === "inbound" ? (pm.isRu ? "↙ Входящее" : "↙ Inbound") : (pm.isRu ? "↗ Исходящее" : "↗ Outbound"))
+                                                      + " • " + (isXray ? "Xray VPN" : (pm.isRu ? "Прямое" : "Direct"))
+                                                      + (model.encrypted ? (pm.isRu ? " • 🔒 TLS" : " • 🔒 Encrypted") : "")
+                                            }
+                                        }
+
+                                        // Col C: Timing & Traffic
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop
+                                            spacing: 4
+                                            Label { text: pm.isRu ? "ВРЕМЯ И ТРАФИК" : "TIMING & TRAFFIC"; color: "#6e7180"; font.pixelSize: 9; font.bold: true }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11
+                                                color: model.active ? "#1de966" : "#9e9ea8"
+                                                text: (model.active ? (pm.isRu ? "● Активно" : "● Active") : (pm.isRu ? "○ Завершено" : "○ Ended"))
+                                                      + " • " + (model.durationStr || "—")
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; font.family: "monospace"; color: "#b8bac4"
+                                                text: (pm.isRu ? "Начало: " : "Start: ") + (model.fullTimeStr || "—")
+                                            }
+                                            Label {
+                                                visible: (model.endedTimeStr || "") !== ""
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; font.family: "monospace"; color: "#8a8c96"
+                                                text: (pm.isRu ? "Конец: " : "End: ") + (model.endedTimeStr || "")
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; font.family: "monospace"; color: "#d4d4dc"
+                                                text: "↓ " + (model.rxStr || "0 B") + "   ↑ " + (model.txStr || "0 B")
+                                            }
                                         }
                                     }
-                                }
-                                Rectangle {
-                                    height: 24; radius: 4; color: "#262834"; border.color: "#4e97fa"
-                                    implicitWidth: glLbl.implicitWidth + 14
-                                    Label { id: glLbl; anchors.centerIn: parent; text: pm.isRu ? "- В глобальный блок" : "- Global Block"; color: "#4e97fa"; font.pixelSize: 10; font.bold: true }
-                                    MouseArea {
-                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            var pat = model.domain !== "" ? ("- ." + model.domain) : ("- " + model.ip)
-                                            pm.promoteRuleToGlobal("filter/endpoints", pat)
+
+                                    // 3. Action Buttons Bar
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        Label {
+                                            Layout.fillWidth: true; elide: Text.ElideMiddle
+                                            font.pixelSize: 10; font.family: "monospace"; color: "#5c5e6a"
+                                            text: "ID: " + (model.connId || "—")
+                                        }
+
+                                        Rectangle {
+                                            height: 24; radius: 4; color: "#22242c"; border.color: "#363846"
+                                            implicitWidth: cpLbl.implicitWidth + 14
+                                            Label { id: cpLbl; anchors.centerIn: parent; text: pm.isRu ? "Копировать цель" : "Copy Target"; color: "#cacaca"; font.pixelSize: 10 }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: pm.copyToClipboard(model.domain || model.ip || "")
+                                            }
+                                        }
+                                        Rectangle {
+                                            visible: (model.profileKey || "") !== ""
+                                            height: 24; radius: 4; color: "#202c40"; border.color: "#486898"
+                                            implicitWidth: oaLbl.implicitWidth + 14
+                                            Label { id: oaLbl; anchors.centerIn: parent; text: pm.isRu ? "Профиль прил." : "App Profile"; color: "#a5ccff"; font.pixelSize: 10 }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: if (model.profileKey) root.openApp(model.profileKey)
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 24; radius: 4; color: "#136734"
+                                            implicitWidth: alLbl.implicitWidth + 14
+                                            Label { id: alLbl; anchors.centerIn: parent; text: pm.isRu ? "+ Правило прил." : "+ Permit App"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
+                                            ToolTip.visible: alBtnMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
+                                            MouseArea {
+                                                id: alBtnMa
+                                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(m) {
+                                                    if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(model.connId, true)
+                                                    else pm.allowOrBlockConnection(model.connId, true)
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 24; radius: 4; color: "#7a1515"
+                                            implicitWidth: blLbl.implicitWidth + 14
+                                            Label { id: blLbl; anchors.centerIn: parent; text: pm.isRu ? "- Блок прил." : "- Block App"; color: "#ffffff"; font.pixelSize: 10; font.bold: true }
+                                            ToolTip.visible: blBtnMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
+                                            MouseArea {
+                                                id: blBtnMa
+                                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(m) {
+                                                    if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(model.connId, false)
+                                                    else pm.allowOrBlockConnection(model.connId, false)
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 24; radius: 4; color: "#262834"; border.color: "#4e97fa"
+                                            implicitWidth: glLbl.implicitWidth + 14
+                                            Label { id: glLbl; anchors.centerIn: parent; text: pm.isRu ? "- Глобальный блок" : "- Global Block"; color: "#4e97fa"; font.pixelSize: 10; font.bold: true }
+                                            MouseArea {
+                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    var pat = model.domain !== "" ? ("- ." + model.domain) : ("- " + model.ip)
+                                                    pm.promoteRuleToGlobal("filter/endpoints", pat)
+                                                }
+                                            }
                                         }
                                     }
                                 }

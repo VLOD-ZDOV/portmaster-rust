@@ -833,6 +833,7 @@ pub(crate) fn require_file(path: &Path) -> Result<()> {
 /// Reads installed version tag from metadata stamp file.
 pub fn installed_tag(data_dir: &Path, flavor: ZapretFlavor) -> String {
     let fname = match flavor {
+        ZapretFlavor::Native => return "builtin".to_string(),
         ZapretFlavor::ByeDpi => ".byedpi_meta.json",
         ZapretFlavor::Zapret2 => ".zapret2_meta.json",
         ZapretFlavor::Flowseal => ".flowseal_meta.json",
@@ -854,6 +855,15 @@ pub fn check_updates(bin_dir: &Path, data_dir: &Path) -> Value {
     let check_one =
         |flavor: ZapretFlavor, repo: &str, installed: bool, select_fn: AssetSelector| -> Value {
             let meta_name = match flavor {
+                ZapretFlavor::Native => {
+                    return serde_json::json!({
+                        "installed": true,
+                        "installedTag": "builtin",
+                        "latestTag": "builtin",
+                        "updateAvailable": false,
+                        "status": "up-to-date"
+                    })
+                }
                 ZapretFlavor::ByeDpi => ".byedpi_meta.json",
                 ZapretFlavor::Zapret2 => ".zapret2_meta.json",
                 ZapretFlavor::Flowseal => ".flowseal_meta.json",
@@ -1027,17 +1037,7 @@ fn native_flowseal_release_dry_run() {
     install_flowseal_archive(&root, &archive).unwrap();
     assert_eq!(std::fs::read_to_string(&list).unwrap(), "user.example\n");
     for games in [false, true] {
-        let mut profiles = crate::flowseal_parser::load_flowseal_profiles(&dir, games);
-        let mut search = crate::search::Search::new(1234, &profiles);
-        let ranked = profiles
-            .iter()
-            .map(|p| crate::autotune::failed_candidate(p, p.flavor, String::new(), 8))
-            .collect::<Vec<_>>();
-        for generation in 1..=2 {
-            let batch = search.generate(&ranked, generation);
-            assert_eq!(batch.len(), crate::search::BATCH);
-            profiles.extend(batch);
-        }
+        let profiles = crate::flowseal_parser::load_flowseal_profiles(&dir, games);
         for host in [crate::autotune::YOUTUBE, crate::autotune::DISCORD] {
             assert!(
                 profiles

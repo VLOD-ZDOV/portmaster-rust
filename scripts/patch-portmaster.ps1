@@ -19,9 +19,11 @@ function Invoke-PortmasterPatch {
         [string]$Tag = "latest",
 
         [ValidateRange(1, 9999)]
-        [int]$KeepBackups = 2,
+        [int]$KeepBackups = 1,
 
         [switch]$Compact,
+
+        [switch]$WithAngular,
 
         [switch]$Restore,
 
@@ -465,7 +467,10 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
         function Test-UiWanted([string]$Flavor) {
             if (Test-Path -LiteralPath (Join-Path $DataDir "ui-disabled\$Flavor")) { return $false }
             if ($Flavor -eq "rust-wasm" -and $Compact) { return $false }
-            if (-not (Test-Path (Join-Path $InstallDir "portmaster-core.exe"))) { return $true }
+            if ($Flavor -eq "angular" -and $WithAngular) { return $true }
+            if (-not (Test-Path (Join-Path $InstallDir "portmaster-core.exe"))) {
+                return ($Flavor -ne "angular")
+            }
             if ($Flavor -eq "angular") { return (Test-Path (Join-Path $InstallDir "portmaster.zip")) }
             return (Test-Path (Join-Path $InstallDir "rust-ui\index.html"))
         }
@@ -597,6 +602,13 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
             New-Item -ItemType HardLink -Path $namedCore -Target $corePath -ErrorAction Stop | Out-Null
         } catch {
             Copy-Item -LiteralPath $tempBin -Destination $namedCore
+        }
+        # Remove stale Go core binary when using Rust core to save disk space.
+        if ($Core -eq "rs") {
+            $staleGo = Join-Path $InstallDir "portmaster-core-go.exe"
+            if (Test-Path -LiteralPath $staleGo) {
+                Remove-Item -LiteralPath $staleGo -Force -ErrorAction SilentlyContinue
+            }
         }
 
         # Install new tray binary in InstallDir, all captured running paths, and standard candidate paths

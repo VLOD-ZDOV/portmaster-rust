@@ -279,6 +279,26 @@ Rectangle {
             }
         }
 
+        // Quick Update Check Button
+        Rectangle {
+            Layout.alignment: Qt.AlignHCenter
+            width: 34; height: 34; radius: 10
+            color: updNavMa.containsMouse ? "#183f28" : "transparent"
+            border.color: updNavMa.containsMouse ? "#1de966" : "transparent"
+            ToolTip.visible: updNavMa.containsMouse
+            ToolTip.text: pm.isRu ? "Проверить обновления Portmaster" : "Check for Portmaster Updates"
+            Label {
+                anchors.centerIn: parent
+                text: "↑"
+                color: updNavMa.containsMouse ? "#1de966" : "#ababab"
+                font.pixelSize: 15; font.bold: true
+            }
+            MouseArea {
+                id: updNavMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: pm.checkUpdates()
+            }
+        }
+
         // Vector Tools Icon + Dark Menu
         Rectangle {
             Layout.alignment: Qt.AlignHCenter

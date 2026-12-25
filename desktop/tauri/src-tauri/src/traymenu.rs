@@ -201,6 +201,46 @@ pub(crate) fn find_qt_binary() -> Option<std::path::PathBuf> {
     None
 }
 
+fn ui_bin_candidates() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        dirs.push(std::path::PathBuf::from(pf).join("Portmaster"));
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.push(std::path::PathBuf::from("/usr/lib/portmaster"));
+        dirs.push(std::path::PathBuf::from("/opt/safing/portmaster"));
+    }
+    dirs
+}
+
+fn is_angular_installed() -> bool {
+    ui_bin_candidates()
+        .iter()
+        .any(|d| d.join("portmaster.zip").is_file())
+}
+
+fn is_rust_wasm_installed() -> bool {
+    ui_bin_candidates().iter().any(|d| {
+        d.join("rust-ui").join("index.html").is_file()
+            || d.join("pilot-web").join("index.html").is_file()
+    })
+}
+
+fn ui_availability_snapshot() -> (bool, bool, bool) {
+    (
+        is_angular_installed(),
+        is_rust_wasm_installed(),
+        find_qt_binary().is_some(),
+    )
+}
+
 fn build_tray_menu(
     app: &tauri::AppHandle,
     status: &str,
@@ -209,13 +249,42 @@ fn build_tray_menu(
 ) -> core::result::Result<ContextMenu, Box<dyn std::error::Error>> {
     load_theme(app);
 
-    let open_angular_btn = MenuItemBuilder::with_id(OPEN_ANGULAR_KEY, "Open Angular UI").build(app)?;
-    let open_rust_btn = MenuItemBuilder::with_id(OPEN_RUST_KEY, "Open Rust WASM UI").build(app)?;
-    let qt_available = find_qt_binary().is_some();
-    let open_qt_btn = MenuItemBuilder::with_id(OPEN_QT_KEY, "Open Qt 6 Native GUI")
-        .enabled(qt_available)
+    let (angular_available, rust_available, qt_available) = ui_availability_snapshot();
+    let web_available = angular_available || rust_available;
+
+    let open_angular_btn = MenuItemBuilder::with_id(
+        OPEN_ANGULAR_KEY,
+        if angular_available {
+            "Open Angular UI"
+        } else {
+            "Open Angular UI (not installed)"
+        },
+    )
+    .enabled(angular_available)
+    .build(app)?;
+    let open_rust_btn = MenuItemBuilder::with_id(
+        OPEN_RUST_KEY,
+        if rust_available {
+            "Open Rust WASM UI"
+        } else {
+            "Open Rust WASM UI (not installed)"
+        },
+    )
+    .enabled(rust_available)
+    .build(app)?;
+    let open_qt_btn = MenuItemBuilder::with_id(
+        OPEN_QT_KEY,
+        if qt_available {
+            "Open Qt 6 Native GUI"
+        } else {
+            "Open Qt 6 Native GUI (not installed)"
+        },
+    )
+    .enabled(qt_available)
+    .build(app)?;
+    let open_browser_btn = MenuItemBuilder::with_id(OPEN_BROWSER_KEY, "Open in Web Browser")
+        .enabled(web_available)
         .build(app)?;
-    let open_browser_btn = MenuItemBuilder::with_id(OPEN_BROWSER_KEY, "Open in Web Browser").build(app)?;
     let exit_ui_btn = MenuItemBuilder::with_id(EXIT_UI_KEY, "Exit UI").build(app)?;
     let shutdown_btn = MenuItemBuilder::with_id(SHUTDOWN_KEY, "Shut Down Portmaster").build(app)?;
 
@@ -369,9 +438,7 @@ fn build_tray_menu(
     
     items.push(&open_angular_btn);
     items.push(&open_rust_btn);
-    if qt_available {
-        items.push(&open_qt_btn);
-    }
+    items.push(&open_qt_btn);
     items.push(&open_browser_btn);
     items.push(&s);
 
@@ -693,9 +760,19 @@ pub async fn tray_handler(cli: PortAPI, app: tauri::AppHandle) {
 
     let mut system_status = SystemStatus::default();
     let mut spn_status: String = "".to_string();
+    let mut last_ui_avail = ui_availability_snapshot();
+    let mut ui_check_interval = tokio::time::interval(std::time::Duration::from_secs(10));
+    ui_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = ui_check_interval.tick() => {
+                let avail = ui_availability_snapshot();
+                if avail != last_ui_avail {
+                    last_ui_avail = avail;
+                    update_icon(icon.clone(), system_status.clone(), spn_status.clone());
+                }
+            },
             msg = system_status_subscription.recv() => {
                 let msg = match msg {
                     Some(m) => m,

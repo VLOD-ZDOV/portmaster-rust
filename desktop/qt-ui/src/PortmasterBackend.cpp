@@ -462,14 +462,36 @@ ConnRecord normalizeConnRecord(const QJsonObject& raw, bool session) {
 
     const QJsonObject extra = pick("extra_data", "ExtraData").toObject();
     QString reason = raw.value(QLatin1String("verdict_reason")).toString();
-    if (reason.isEmpty()) {
-        QJsonValue rObj = extra.contains(QLatin1String("reason"))
-                              ? extra.value(QLatin1String("reason"))
-                              : extra.value(QLatin1String("Reason"));
-        if (rObj.isObject()) {
-            reason = rObj.toObject().value(QLatin1String("Msg")).toString();
-        }
+    QString reasonOptionKey;
+    QJsonValue rObj = extra.contains(QLatin1String("reason"))
+                          ? extra.value(QLatin1String("reason"))
+                          : extra.value(QLatin1String("Reason"));
+    if (rObj.isObject()) {
+        const auto ro = rObj.toObject();
+        if (reason.isEmpty()) reason = ro.value(QLatin1String("Msg")).toString();
+        reasonOptionKey = ro.value(QLatin1String("OptionKey")).toString();
     }
+    if (reasonOptionKey.isEmpty()) {
+        reasonOptionKey = pick("reason_option_key", "ReasonOptionKey").toString();
+    }
+
+    QStringList listsOut;
+    auto collectLists = [&](const QJsonValue& v) {
+        if (v.isArray()) {
+            for (const auto& item : v.toArray()) {
+                const QString s = item.toString().trimmed();
+                if (!s.isEmpty() && !listsOut.contains(s)) listsOut.append(s);
+            }
+        } else if (v.isString()) {
+            for (const QString& part : v.toString().split(',', Qt::SkipEmptyParts)) {
+                const QString s = part.trimmed();
+                if (!s.isEmpty() && !listsOut.contains(s)) listsOut.append(s);
+            }
+        }
+    };
+    collectLists(extra.value(QLatin1String("blockedByLists")));
+    collectLists(extra.value(QLatin1String("lists")));
+    collectLists(pick("filter_lists", "FilterLists"));
 
     const QString profRaw = pick("profile", "ProfileID").toString();
     QString dbKey;
@@ -479,20 +501,23 @@ ConnRecord normalizeConnRecord(const QJsonObject& raw, bool session) {
                     : QStringLiteral("core:profiles/%1").arg(profRaw.contains('/') ? profRaw : QStringLiteral("local/") + profRaw);
     }
 
-    const QJsonValue stVal = pick("started", "Started");
-    qint64 startedTs = 0;
-    if (stVal.isString()) {
-        QDateTime dt = QDateTime::fromString(stVal.toString(), Qt::ISODateWithMs);
-        if (!dt.isValid()) dt = QDateTime::fromString(stVal.toString(), Qt::ISODate);
-        if (dt.isValid()) {
-            // SQLite history rows without a Z/+offset suffix are stored in UTC.
-            if (dt.timeSpec() == Qt::LocalTime) dt.setTimeZone(QTimeZone::utc());
-            startedTs = dt.toSecsSinceEpoch();
+    auto parseTs = [](const QJsonValue& val) -> qint64 {
+        if (val.isString()) {
+            QDateTime dt = QDateTime::fromString(val.toString(), Qt::ISODateWithMs);
+            if (!dt.isValid()) dt = QDateTime::fromString(val.toString(), Qt::ISODate);
+            if (dt.isValid()) {
+                if (dt.timeSpec() == Qt::LocalTime) dt.setTimeZone(QTimeZone::utc());
+                return dt.toSecsSinceEpoch();
+            }
+        } else if (val.isDouble()) {
+            qint64 rawTs = static_cast<qint64>(val.toDouble(0));
+            return (rawTs > 100000000000LL) ? (rawTs / 1000) : rawTs;
         }
-    } else if (stVal.isDouble()) {
-        qint64 rawTs = static_cast<qint64>(stVal.toDouble(0));
-        startedTs = (rawTs > 100000000000LL) ? (rawTs / 1000) : rawTs;
-    }
+        return 0;
+    };
+
+    const qint64 startedTs = parseTs(pick("started", "Started"));
+    const qint64 endedTs = parseTs(pick("ended", "Ended"));
 
     const qint64 rx = static_cast<qint64>(pick("bytes_received", "BytesReceived").toDouble(0));
     const qint64 tx = static_cast<qint64>(pick("bytes_sent", "BytesSent").toDouble(0));
@@ -504,7 +529,15 @@ ConnRecord normalizeConnRecord(const QJsonObject& raw, bool session) {
     rec.profileName = pick("profile_name", "ProfileName").toString();
     rec.domain = pick("domain", "Domain").toString();
     rec.ip = pick("remote_ip", "RemoteIP").toString();
+    rec.localIp = pick("local_ip", "LocalIP").toString();
     rec.port = pick("remote_port", "RemotePort").toInt();
+    rec.localPort = pick("local_port", "LocalPort").toInt();
+    rec.asn = pick("asn", "ASN").toInt();
+    rec.ipVersion = pick("ip_version", "IPVersion").toInt();
+    rec.pid = pick("pid", "PID").toInt();
+    if (rec.pid == 0) rec.pid = extra.value(QLatin1String("pid")).toInt();
+    rec.processPath = pick("process_path", "ProcessPath").toString();
+    if (rec.processPath.isEmpty()) rec.processPath = extra.value(QLatin1String("processPath")).toString();
     rec.proto = protoNameFromVal(pick("ip_protocol", "IPProtocol"));
     rec.direction = pick("direction", "Direction").toString(QStringLiteral("outbound")).toLower();
     rec.scope = scopeSlugFromVal(pick("scope", "Scope"));
@@ -512,14 +545,20 @@ ConnRecord normalizeConnRecord(const QJsonObject& raw, bool session) {
     rec.asOwner = pick("as_owner", "ASOwner").toString();
     rec.verdict = verdict;
     rec.reason = reason;
+    rec.reasonOptionKey = reasonOptionKey;
+    rec.filterLists = listsOut.join(QStringLiteral(", "));
     rec.connType = pick("type", "Type").toString().toLower();
     rec.rx = rx;
     rec.tx = tx;
     rec.bytesStr = formatBytesStatic(rx + tx);
+    rec.rxStr = formatBytesStatic(rx);
+    rec.txStr = formatBytesStatic(tx);
     rec.startedTs = startedTs;
+    rec.endedTs = endedTs;
     rec.tunneled = tunneled || verdict == QLatin1String("tunneled");
     rec.active = pick("active", "Active").toBool(false);
     rec.internal = pick("internal", "Internal").toBool(false);
+    rec.encrypted = pick("encrypted", "Encrypted").toBool(false);
     rec.session = session;
     return rec;
 }
@@ -684,6 +723,26 @@ QVariant ConnectionListModel::data(const QModelIndex& index, int role) const {
         case ConnTypeRole: return c.connType;
         case TimeRole: return formatConnTime(c.startedTs);
         case FullTimeRole: return formatConnFullTime(c.startedTs);
+        case EndedTimeRole: return c.endedTs > 0 ? formatConnFullTime(c.endedTs) : QString();
+        case DurationRole: {
+            if (c.startedTs <= 0) return QStringLiteral("—");
+            const qint64 end = c.endedTs > 0 ? c.endedTs : QDateTime::currentSecsSinceEpoch();
+            const qint64 sec = qMax<qint64>(0, end - c.startedTs);
+            if (sec < 60) return QStringLiteral("%1s").arg(sec);
+            if (sec < 3600) return QStringLiteral("%1m %2s").arg(sec / 60).arg(sec % 60);
+            return QStringLiteral("%1h %2m").arg(sec / 3600).arg((sec % 3600) / 60);
+        }
+        case RxStrRole: return c.rxStr.isEmpty() ? formatBytesStatic(c.rx) : c.rxStr;
+        case TxStrRole: return c.txStr.isEmpty() ? formatBytesStatic(c.tx) : c.txStr;
+        case AsnRole: return c.asn;
+        case LocalIpRole: return c.localIp;
+        case LocalPortRole: return c.localPort;
+        case IpVersionRole: return c.ipVersion;
+        case PidRole: return c.pid;
+        case ProcessPathRole: return c.processPath;
+        case ReasonOptionKeyRole: return c.reasonOptionKey;
+        case FilterListsRole: return c.filterLists;
+        case EncryptedRole: return c.encrypted;
         default: return QVariant();
     }
 }
@@ -711,6 +770,19 @@ QHash<int, QByteArray> ConnectionListModel::roleNames() const {
         {ConnTypeRole, "connType"},
         {TimeRole, "timeStr"},
         {FullTimeRole, "fullTimeStr"},
+        {EndedTimeRole, "endedTimeStr"},
+        {DurationRole, "durationStr"},
+        {RxStrRole, "rxStr"},
+        {TxStrRole, "txStr"},
+        {AsnRole, "asn"},
+        {LocalIpRole, "localIp"},
+        {LocalPortRole, "localPort"},
+        {IpVersionRole, "ipVersion"},
+        {PidRole, "pid"},
+        {ProcessPathRole, "processPath"},
+        {ReasonOptionKeyRole, "reasonOptionKey"},
+        {FilterListsRole, "filterLists"},
+        {EncryptedRole, "encrypted"},
     };
     return roles;
 }
@@ -927,6 +999,8 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
       m_chartTickTimer(new QTimer(this)),
       m_zapretTuneTimer(new QTimer(this)),
       m_connModel(new ConnectionListModel(&m_connections, this)),
+      m_activeAppsModel(new AppListModel(this)),
+      m_mainAppsModel(new AppListModel(this)),
       m_withTray(withTray),
       m_iconStore(QSharedPointer<PortmasterIconStore>::create()),
       m_iconBatchTimer(new QTimer(this)),
@@ -954,6 +1028,7 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
         const QString savedPing = qs.value(QStringLiteral("xrayPingMode"), QStringLiteral("tcp")).toString().trimmed().toLower();
         m_xrayPingMode = (savedPing == QLatin1String("icmp") || savedPing == QLatin1String("http")) ? savedPing : QStringLiteral("tcp");
         m_historyLimit = qBound(500, qs.value(QStringLiteral("historyLimit"), 2000).toInt(), 50000);
+        m_quickSetupDone = qs.value(QStringLiteral("quickSetupDone"), false).toBool();
         m_themeId = qs.value(QStringLiteral("themeId"), QStringLiteral("default-dark")).toString();
         m_themeMap = buildThemeMap(m_themeId, &m_themeId);
         m_hideGraphs = qs.value(QStringLiteral("hideGraphs"), false).toBool();
@@ -985,21 +1060,21 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
     });
 
     m_appsTickTimer->setSingleShot(true);
-    m_appsTickTimer->setInterval(2500);
+    m_appsTickTimer->setInterval(5000);
     connect(m_appsTickTimer, &QTimer::timeout, this, [this]() {
         rebuildAppsCache();
         if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
     });
 
     m_settingsTimer->setSingleShot(true);
-    m_settingsTimer->setInterval(60);
+    m_settingsTimer->setInterval(80);
     connect(m_settingsTimer, &QTimer::timeout, this, [this]() {
         rebuildSettingsCache();
         if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
     });
 
     m_connsTimer->setSingleShot(true);
-    m_connsTimer->setInterval(250);
+    m_connsTimer->setInterval(650);
     connect(m_connsTimer, &QTimer::timeout, this, [this]() {
         rebuildConnectionsCache();
         scheduleAppsTickRebuild();
@@ -1023,7 +1098,7 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
     m_api->start();
 
     auto* poll = new QTimer(this);
-    poll->setInterval(3000);
+    poll->setInterval(5000);
     connect(poll, &QTimer::timeout, this, &PortmasterBackend::refreshHttpData);
     poll->start();
 }
@@ -1266,6 +1341,10 @@ bool PortmasterBackend::zapretAutoStart() const {
 
 bool PortmasterBackend::zapretGameFilter() const {
     return effectiveValue(QStringLiteral("zapret/gameFilter")).toBool(false);
+}
+
+bool PortmasterBackend::zapretSmartScope() const {
+    return effectiveValue(QStringLiteral("zapret/smartScope")).toBool(true);
 }
 
 void PortmasterBackend::setSettingsExpertise(int level) {
@@ -1529,12 +1608,23 @@ void PortmasterBackend::setupTray() {
     connect(m_trayThemeDarkAct, &QAction::triggered, this, [setTheme]() { setTheme(QStringLiteral("dark")); });
     m_trayMenu->addSeparator();
 
-    auto* showAct = m_trayMenu->addAction(QStringLiteral("Open Portmaster"));
-    connect(showAct, &QAction::triggered, this, &PortmasterBackend::showWindowRequested);
-    auto* openBrowserAct = m_trayMenu->addAction(QStringLiteral("Open in Web Browser"));
-    connect(openBrowserAct, &QAction::triggered, this, [this]() {
+    auto openWebUrl = [this](const QString& url) {
         m_api->httpPost(QStringLiteral("/api/v1/core/api-port"), "{\"lease\":\"open\"}", QStringLiteral("application/json"), nullptr);
-        QDesktopServices::openUrl(QUrl(QStringLiteral("http://127.0.0.1:817")));
+        QDesktopServices::openUrl(QUrl(url));
+    };
+    m_trayOpenAngularAct = m_trayMenu->addAction(QStringLiteral("Open Angular UI"));
+    connect(m_trayOpenAngularAct, &QAction::triggered, this, [openWebUrl]() {
+        openWebUrl(QStringLiteral("http://127.0.0.1:817/ui/modules/portmaster/"));
+    });
+    m_trayOpenRustAct = m_trayMenu->addAction(QStringLiteral("Open Rust WASM UI"));
+    connect(m_trayOpenRustAct, &QAction::triggered, this, [openWebUrl]() {
+        openWebUrl(QStringLiteral("http://127.0.0.1:817/rust/"));
+    });
+    m_trayOpenQtAct = m_trayMenu->addAction(QStringLiteral("Open Qt 6 Native GUI"));
+    connect(m_trayOpenQtAct, &QAction::triggered, this, &PortmasterBackend::showWindowRequested);
+    m_trayOpenBrowserAct = m_trayMenu->addAction(QStringLiteral("Open in Web Browser"));
+    connect(m_trayOpenBrowserAct, &QAction::triggered, this, [openWebUrl]() {
+        openWebUrl(QStringLiteral("http://127.0.0.1:817"));
     });
     m_trayMenu->addSeparator();
 
@@ -1602,6 +1692,56 @@ void PortmasterBackend::updateTrayMenu() {
     if (m_trayThemeSysAct) m_trayThemeSysAct->setChecked(m_trayTheme == QLatin1String("system"));
     if (m_trayThemeLightAct) m_trayThemeLightAct->setChecked(m_trayTheme == QLatin1String("light"));
     if (m_trayThemeDarkAct) m_trayThemeDarkAct->setChecked(m_trayTheme == QLatin1String("dark"));
+
+    // Mark installed UIs normally (enabled) and removed UIs grayed out (disabled).
+    bool angularInstalled = false;
+    bool rustInstalled = false;
+    bool qtInstalled = true;
+    const QVariantList flavors = m_uiReportMap.value(QStringLiteral("flavors")).toList();
+    if (!flavors.isEmpty()) {
+        for (const QVariant& v : flavors) {
+            const QVariantMap f = v.toMap();
+            const QString id = f.value(QStringLiteral("id")).toString();
+            const bool inst = f.value(QStringLiteral("installed")).toBool();
+            if (id == QLatin1String("angular")) angularInstalled = inst;
+            else if (id == QLatin1String("rust-wasm")) rustInstalled = inst;
+            else if (id == QLatin1String("qt")) qtInstalled = inst;
+        }
+    } else {
+        const QStringList dirs = {
+            QCoreApplication::applicationDirPath(),
+            QStringLiteral("/usr/lib/portmaster"),
+            QStringLiteral("/opt/safing/portmaster"),
+        };
+        for (const QString& d : dirs) {
+            if (QFile::exists(d + QStringLiteral("/portmaster.zip"))) angularInstalled = true;
+            if (QFile::exists(d + QStringLiteral("/rust-ui/index.html")) ||
+                QFile::exists(d + QStringLiteral("/pilot-web/index.html"))) {
+                rustInstalled = true;
+            }
+        }
+    }
+    if (m_trayOpenAngularAct) {
+        m_trayOpenAngularAct->setEnabled(angularInstalled);
+        m_trayOpenAngularAct->setText(angularInstalled
+            ? QStringLiteral("Open Angular UI")
+            : QStringLiteral("Open Angular UI (not installed)"));
+    }
+    if (m_trayOpenRustAct) {
+        m_trayOpenRustAct->setEnabled(rustInstalled);
+        m_trayOpenRustAct->setText(rustInstalled
+            ? QStringLiteral("Open Rust WASM UI")
+            : QStringLiteral("Open Rust WASM UI (not installed)"));
+    }
+    if (m_trayOpenQtAct) {
+        m_trayOpenQtAct->setEnabled(qtInstalled);
+        m_trayOpenQtAct->setText(qtInstalled
+            ? QStringLiteral("Open Qt 6 Native GUI")
+            : QStringLiteral("Open Qt 6 Native GUI (not installed)"));
+    }
+    if (m_trayOpenBrowserAct) {
+        m_trayOpenBrowserAct->setEnabled(angularInstalled || rustInstalled);
+    }
 }
 
 void PortmasterBackend::updateTrayIcon() {
@@ -1786,17 +1926,20 @@ void PortmasterBackend::refreshHttpData() {
     const bool needTrayStatus = hasTray();
     if (!uiVis && !needTrayStatus) return;
 
-    // Poll /api/v1/ui/flavors and auth/geodata every ~15s (5 x 3s) to avoid frequent scans.
-    if (uiVis && (m_uiPollTick % 5) == 0) {
+    // Poll /api/v1/ui/flavors every ~25s (5 x 5s) even in tray mode so removed UIs gray out live.
+    if ((uiVis || needTrayStatus) && (m_uiPollTick % 5) == 0) {
         m_api->httpGet(QStringLiteral("/api/v1/ui/flavors"), [this](int code, const QByteArray& body, const QString&) {
             if (code == 200 && body != m_lastUiReportBytes) {
                 m_lastUiReportBytes = body;
                 m_uiReportMap = QJsonDocument::fromJson(body).object().toVariantMap();
                 emit uiReportChanged();
+                updateTrayMenu();
             }
         });
-        refreshAdminLock();
-        if (m_geodataHints.isEmpty()) fetchGeodataHints();
+        if (uiVis) {
+            refreshAdminLock();
+            if (m_geodataHints.isEmpty()) fetchGeodataHints();
+        }
     }
     ++m_uiPollTick;
 
@@ -1815,41 +1958,47 @@ void PortmasterBackend::refreshHttpData() {
     });
     if (!uiVis) return;
 
-    m_api->httpGet(QStringLiteral("/api/v1/xray/nodes"), [this](int code, const QByteArray& body, const QString&) {
-        if (code == 200 && body != m_lastXrayNodesBytes) {
-            m_lastXrayNodesBytes = body;
-            QVariantList out;
-            const QJsonArray arr = QJsonDocument::fromJson(body).array();
-            out.reserve(arr.size());
-            for (const auto& v : arr) {
-                if (v.isObject()) out.append(v.toObject().toVariantMap());
-            }
-            m_xrayNodesList = std::move(out);
-            rebuildMapPins();
-            rebuildAppsCache();
-            if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
-            emit xrayChanged();
-        }
-    });
-    m_api->httpGet(QStringLiteral("/api/v1/xray/subscriptions"), [this](int code, const QByteArray& body, const QString&) {
-        if (code == 200 && body != m_lastXraySubsBytes) {
-            m_lastXraySubsBytes = body;
-            QVariantList out;
-            const QJsonArray arr = QJsonDocument::fromJson(body).array();
-            out.reserve(arr.size());
-            for (const auto& v : arr) {
-                if (v.isObject()) {
-                    QVariantMap m = v.toObject().toVariantMap();
-                    m.insert(QStringLiteral("name"), QUrl::fromPercentEncoding(m.value(QStringLiteral("name")).toString().toUtf8()));
-                    out.append(std::move(m));
+    const bool pollSlowLists = (m_uiPollTick == 1 || (m_uiPollTick % 6) == 0);
+
+    if (pollSlowLists || m_lastXrayNodesBytes.isEmpty()) {
+        m_api->httpGet(QStringLiteral("/api/v1/xray/nodes"), [this](int code, const QByteArray& body, const QString&) {
+            if (code == 200 && body != m_lastXrayNodesBytes) {
+                m_lastXrayNodesBytes = body;
+                QVariantList out;
+                const QJsonArray arr = QJsonDocument::fromJson(body).array();
+                out.reserve(arr.size());
+                for (const auto& v : arr) {
+                    if (v.isObject()) out.append(v.toObject().toVariantMap());
                 }
+                m_xrayNodesList = std::move(out);
+                rebuildMapPins();
+                rebuildAppsCache();
+                if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
+                emit xrayChanged();
             }
-            m_xraySubsList = std::move(out);
-            emit xrayChanged();
-        }
-    });
-    // Poll the xray-rust/geodata and zapret update status on startup and every ~60s (20 x 3s ticks).
-    if (m_uiPollTick == 1 || (m_uiPollTick % 20) == 0) {
+        });
+    }
+    if (pollSlowLists || m_lastXraySubsBytes.isEmpty()) {
+        m_api->httpGet(QStringLiteral("/api/v1/xray/subscriptions"), [this](int code, const QByteArray& body, const QString&) {
+            if (code == 200 && body != m_lastXraySubsBytes) {
+                m_lastXraySubsBytes = body;
+                QVariantList out;
+                const QJsonArray arr = QJsonDocument::fromJson(body).array();
+                out.reserve(arr.size());
+                for (const auto& v : arr) {
+                    if (v.isObject()) {
+                        QVariantMap m = v.toObject().toVariantMap();
+                        m.insert(QStringLiteral("name"), QUrl::fromPercentEncoding(m.value(QStringLiteral("name")).toString().toUtf8()));
+                        out.append(std::move(m));
+                    }
+                }
+                m_xraySubsList = std::move(out);
+                emit xrayChanged();
+            }
+        });
+    }
+    // Poll the xray-rust/geodata and zapret update status on startup and every ~60s (12 x 5s ticks).
+    if (m_uiPollTick == 1 || (m_uiPollTick % 12) == 0) {
         fetchXrayUpdates(false);
         fetchZapretUpdates(false);
     }
@@ -1860,25 +2009,29 @@ void PortmasterBackend::refreshHttpData() {
             emit zapretChanged();
         }
     });
-    m_api->httpGet(QStringLiteral("/api/v1/zapret/profiles"), [this](int code, const QByteArray& body, const QString&) {
-        if (code == 200 && body != m_lastZapretProfilesBytes) {
-            m_lastZapretProfilesBytes = body;
-            QVariantList out;
-            const QJsonArray arr = QJsonDocument::fromJson(body).array();
-            out.reserve(arr.size());
-            for (const auto& v : arr) {
-                if (v.isObject()) out.append(v.toObject().toVariantMap());
+    if (pollSlowLists || m_lastZapretProfilesBytes.isEmpty()) {
+        m_api->httpGet(QStringLiteral("/api/v1/zapret/profiles"), [this](int code, const QByteArray& body, const QString&) {
+            if (code == 200 && body != m_lastZapretProfilesBytes) {
+                m_lastZapretProfilesBytes = body;
+                QVariantList out;
+                const QJsonArray arr = QJsonDocument::fromJson(body).array();
+                out.reserve(arr.size());
+                for (const auto& v : arr) {
+                    if (v.isObject()) out.append(v.toObject().toVariantMap());
+                }
+                m_zapretProfilesList = std::move(out);
+                rebuildAppsCache();
+                if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
+                emit zapretChanged();
             }
-            m_zapretProfilesList = std::move(out);
-            rebuildAppsCache();
-            if (!m_selectedProfileKey.isEmpty()) rebuildSelectedAppCache();
-            emit zapretChanged();
-        }
-    });
+        });
+    }
     if (m_zapretAutotuneMap.value(QStringLiteral("running")).toBool()) {
         pollZapretAutotune();
     }
-    refreshScenarios();
+    if (pollSlowLists || m_scenariosList.isEmpty()) {
+        refreshScenarios();
+    }
     if (!m_historyLoaded && !m_historyFetching) {
         loadHistoryFromDb(false);
     }
@@ -2337,6 +2490,12 @@ void PortmasterBackend::rebuildAppsCache() {
     bool gSplit = globalSplit();
     bool blockedViaVpn = effectiveValue(QStringLiteral("xray/blockedAppsViaVpn")).toBool(false);
     bool spnEnabled = effectiveValue(QStringLiteral("spn/enable")).toBool(false);
+    const QVariantList prevActive = m_activeAppsCache;
+    const QVariantList prevOffline = m_offlineAppsCache;
+    const QVariantList prevAll = m_allAppsCache;
+    const int prevSideXray = m_sideXrayTotal;
+    const int prevSideDirect = m_sideDirectTotal;
+    const int prevSideBlocked = m_sideBlockedTotal;
     m_activeAppsCache.clear();
     m_offlineAppsCache.clear();
     m_allAppsCache.clear();
@@ -2584,7 +2743,144 @@ void PortmasterBackend::rebuildAppsCache() {
         if (sa != sb) return sa > sb;
         return ma.value(QStringLiteral("name")).toString().toLower() < mb.value(QStringLiteral("name")).toString().toLower();
     });
-    emit appsChanged();
+    if (m_allAppsCache != prevAll || m_activeAppsCache != prevActive || m_offlineAppsCache != prevOffline
+        || m_sideXrayTotal != prevSideXray || m_sideDirectTotal != prevSideDirect || m_sideBlockedTotal != prevSideBlocked) {
+        QVector<QVariantMap> byTraffic;
+        byTraffic.reserve(m_allAppsCache.size());
+        for (const QVariant& v : m_allAppsCache) {
+            const QVariantMap m = v.toMap();
+            const qint64 tot = m.value(QStringLiteral("rxBytes")).toLongLong() + m.value(QStringLiteral("txBytes")).toLongLong();
+            if (tot > 0) byTraffic.append(m);
+        }
+        std::sort(byTraffic.begin(), byTraffic.end(), [](const QVariantMap& a, const QVariantMap& b) {
+            const qint64 ta = a.value(QStringLiteral("rxBytes")).toLongLong() + a.value(QStringLiteral("txBytes")).toLongLong();
+            const qint64 tb = b.value(QStringLiteral("rxBytes")).toLongLong() + b.value(QStringLiteral("txBytes")).toLongLong();
+            return ta > tb;
+        });
+        m_topTrafficApps.clear();
+        for (int i = 0; i < byTraffic.size() && i < 6; ++i) {
+            QVariantMap m = byTraffic[i];
+            const qint64 tot = m.value(QStringLiteral("rxBytes")).toLongLong() + m.value(QStringLiteral("txBytes")).toLongLong();
+            m.insert(QStringLiteral("totalStr"), formatBytes(tot));
+            m_topTrafficApps.append(std::move(m));
+        }
+        syncAppsModels();
+        emit appsChanged();
+    }
+}
+
+AppListModel::AppListModel(QObject* parent) : QAbstractListModel(parent) {}
+
+int AppListModel::rowCount(const QModelIndex& parent) const {
+    return parent.isValid() ? 0 : m_items.size();
+}
+
+QVariant AppListModel::data(const QModelIndex& index, int role) const {
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_items.size()) return QVariant();
+    if (role == AppDataRole) return m_items.at(index.row());
+    return QVariant();
+}
+
+QHash<int, QByteArray> AppListModel::roleNames() const {
+    static const QHash<int, QByteArray> roles{{AppDataRole, "appData"}};
+    return roles;
+}
+
+void AppListModel::syncItems(const QVector<QVariantMap>& next) {
+    if (next.size() == m_items.size()) {
+        bool sameKeys = true;
+        for (int i = 0; i < next.size(); ++i) {
+            if (m_items[i].value(QStringLiteral("key")) != next[i].value(QStringLiteral("key"))) {
+                sameKeys = false;
+                break;
+            }
+        }
+        if (sameKeys) {
+            for (int i = 0; i < next.size(); ++i) {
+                if (m_items[i] != next[i]) {
+                    m_items[i] = next[i];
+                    const QModelIndex idx = index(i);
+                    emit dataChanged(idx, idx, {AppDataRole});
+                }
+            }
+            return;
+        }
+    }
+    const int prevCount = m_items.size();
+    beginResetModel();
+    m_items = next;
+    endResetModel();
+    if (m_items.size() != prevCount) emit countChanged();
+}
+
+void PortmasterBackend::setAppsFilter(const QString& searchQuery, const QString& routingFilter, bool sortByFolder) {
+    const QString q = searchQuery.trimmed().toLower();
+    const QString rf = routingFilter.isEmpty() ? QStringLiteral("all") : routingFilter;
+    if (m_appsSearchQuery == q && m_appsRoutingFilter == rf && m_appsSortByFolder == sortByFolder) {
+        return;
+    }
+    m_appsSearchQuery = q;
+    m_appsRoutingFilter = rf;
+    m_appsSortByFolder = sortByFolder;
+    syncAppsModels();
+}
+
+void PortmasterBackend::syncAppsModels() {
+    auto matches = [&](const QVariantMap& app) -> bool {
+        if (!m_appsSearchQuery.isEmpty()) {
+            const QString n = app.value(QStringLiteral("name")).toString().toLower();
+            const QString p = app.value(QStringLiteral("path")).toString().toLower();
+            if (!n.contains(m_appsSearchQuery) && !p.contains(m_appsSearchQuery)) return false;
+        }
+        const int alive = app.value(QStringLiteral("alive")).toInt();
+        const int sess = app.value(QStringLiteral("sessionConns")).toInt();
+        if (m_appsRoutingFilter == QLatin1String("active")) {
+            return m_onlyNowApps ? (alive > 0) : (alive > 0 || sess > 0);
+        }
+        if (m_appsRoutingFilter == QLatin1String("offline")) {
+            return m_onlyNowApps ? (alive <= 0) : (alive <= 0 && sess <= 0);
+        }
+        if (m_appsRoutingFilter == QLatin1String("vpn")) {
+            return app.value(QStringLiteral("effectiveVpn")).toBool();
+        }
+        if (m_appsRoutingFilter == QLatin1String("blocked")) {
+            return app.value(QStringLiteral("blockInternet")).toBool()
+                || app.value(QStringLiteral("action")).toString() == QLatin1String("block");
+        }
+        return true;
+    };
+
+    QVector<QVariantMap> act;
+    QVector<QVariantMap> main;
+    act.reserve(m_activeAppsCache.size());
+    for (const QVariant& v : m_activeAppsCache) {
+        const QVariantMap m = v.toMap();
+        if (matches(m)) act.append(m);
+    }
+    const QVariantList& srcMain = (m_appsRoutingFilter == QLatin1String("all")) ? m_offlineAppsCache : m_allAppsCache;
+    main.reserve(srcMain.size());
+    for (const QVariant& v : srcMain) {
+        const QVariantMap m = v.toMap();
+        if (matches(m)) main.append(m);
+    }
+
+    if (m_appsSortByFolder) {
+        auto cmpFolder = [](const QVariantMap& a, const QVariantMap& b) {
+            const QString da = a.value(QStringLiteral("parentDir")).toString().toLower();
+            const QString db = b.value(QStringLiteral("parentDir")).toString().toLower();
+            if (da != db) {
+                if (da.isEmpty()) return false;
+                if (db.isEmpty()) return true;
+                return da < db;
+            }
+            return a.value(QStringLiteral("name")).toString().toLower() < b.value(QStringLiteral("name")).toString().toLower();
+        };
+        std::sort(act.begin(), act.end(), cmpFolder);
+        std::sort(main.begin(), main.end(), cmpFolder);
+    }
+
+    if (m_activeAppsModel) m_activeAppsModel->syncItems(act);
+    if (m_mainAppsModel) m_mainAppsModel->syncItems(main);
 }
 
 void PortmasterBackend::selectApp(const QString& scopedKey) {
@@ -2884,6 +3180,18 @@ void PortmasterBackend::rebuildConnectionsCache() {
         });
     }
 
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastSpeedMs > 0 && nowMs > m_lastSpeedMs) {
+        const double dtSec = static_cast<double>(nowMs - m_lastSpeedMs) / 1000.0;
+        const qint64 dRx = qMax<qint64>(0, totalRx - m_lastSpeedRxTotal);
+        const qint64 dTx = qMax<qint64>(0, totalTx - m_lastSpeedTxTotal);
+        m_liveRxSpeedStr = formatBytes(static_cast<qint64>(dRx / dtSec)) + QStringLiteral("/s");
+        m_liveTxSpeedStr = formatBytes(static_cast<qint64>(dTx / dtSec)) + QStringLiteral("/s");
+    }
+    m_lastSpeedRxTotal = totalRx;
+    m_lastSpeedTxTotal = totalTx;
+    m_lastSpeedMs = nowMs;
+
     m_connModel->syncFrom(limit);
     emit connectionsChanged();
 }
@@ -3076,16 +3384,42 @@ void PortmasterBackend::assignTestedStrategy(const QString& scopedKey, const QSt
         });
 }
 
+void PortmasterBackend::assignAppZapret(const QString& scopedKey, const QString& profileId, const QString& flavor) {
+    Q_UNUSED(flavor);
+    const QString trimmed = profileId.trimmed();
+    if (!m_profiles.contains(scopedKey) || trimmed.isEmpty()) return;
+    auto app = m_profiles.value(scopedKey);
+    auto cfg = app.value(QStringLiteral("Config")).toObject();
+    writeProfileCfg(cfg, QStringLiteral("zapret/mode"), QStringLiteral("enabled"));
+    writeProfileCfg(cfg, QStringLiteral("zapret/customArgs"), QJsonValue::Undefined);
+    writeProfileCfg(cfg, QStringLiteral("zapret/profileId"), trimmed);
+    app.insert(QStringLiteral("Config"), cfg);
+    m_profiles.insert(scopedKey, app);
+    if (!m_demoMode) {
+        m_api->sendPutFrame(QStringLiteral("update"), scopedKey, app);
+    }
+    rebuildAppsCache();
+    if (scopedKey == m_selectedProfileKey) rebuildSelectedAppCache();
+    if (!m_demoMode) {
+        QTimer::singleShot(300, this, &PortmasterBackend::refreshHttpData);
+    }
+    emit toastMessage(QStringLiteral("Zapret"),
+        m_ru ? QStringLiteral("Обход для приложения назначен.") : QStringLiteral("Per-app bypass assigned."),
+        false);
+}
+
 void PortmasterBackend::setAppZapretProfile(const QString& scopedKey, const QString& profileId) {
     const QString trimmed = profileId.trimmed();
     if (trimmed.isEmpty()) resetAppSetting(scopedKey, QStringLiteral("zapret/profileId"));
     else {
         const auto flavor = m_zapretStatusMap.value(QStringLiteral("flavor")).toString();
+        const bool isLinux = (QSysInfo::kernelType() == QLatin1String("linux"));
         for (const auto& item : std::as_const(m_zapretProfilesList)) {
             const auto profile = item.toMap();
             const auto engine = profile.value(QStringLiteral("flavor")).toString();
             if (profile.value(QStringLiteral("id")).toString() == trimmed &&
-                (engine == flavor || QSysInfo::kernelType() == QLatin1String("linux"))) {
+                (isLinux || engine == flavor || engine == QLatin1String("native") || engine == QLatin1String("byedpi")
+                 || (flavor == QLatin1String("zapret2") && engine == QLatin1String("flowseal")))) {
                 setAppSetting(scopedKey, QStringLiteral("zapret/profileId"), trimmed);
                 return;
             }
@@ -3572,6 +3906,7 @@ void PortmasterBackend::setHistoryLimit(int limit) {
     emit historyConfigChanged();
     if (static_cast<int>(m_connections.size()) > m_historyLimit) {
         m_connections.resize(static_cast<size_t>(m_historyLimit));
+        m_connections.shrink_to_fit();
         m_connections.shrink_to_fit();
         m_connSeqById.clear();
         m_connHeadSeq = static_cast<qint64>(m_connections.size());
@@ -4079,6 +4414,9 @@ void PortmasterBackend::restartZapret() {
 
 static QString normalizeZapretFlavor(const QString& flavor) {
     const QString fl = flavor.trimmed().toLower();
+    if (fl == QLatin1String("native") || fl == QLatin1String("rust") || fl == QLatin1String("builtin")) {
+        return QStringLiteral("native");
+    }
     if (fl == QLatin1String("byedpi") || fl == QLatin1String("ciadpi")) {
         return QStringLiteral("byedpi");
     }
@@ -4325,6 +4663,183 @@ void PortmasterBackend::setZapretWatchdog(bool enabled, bool checkNow) {
         });
 }
 
+void PortmasterBackend::checkZapretProfile(const QString& id, const QString& flavor, bool youtube, bool discord, bool quic) {
+    const QString trimmed = id.trimmed();
+    if (trimmed.isEmpty() || !m_zapretCheckingId.isEmpty()) return;
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("Zapret"), m_ru ? QStringLiteral("Проверка завершена (демо).") : QStringLiteral("Check completed (demo)."), false);
+        return;
+    }
+    m_zapretCheckingId = trimmed;
+    emit zapretChanged();
+    QJsonObject body{
+        {QStringLiteral("id"), trimmed},
+        {QStringLiteral("youtube"), youtube},
+        {QStringLiteral("discord"), discord},
+        {QStringLiteral("quic"), quic},
+    };
+    if (!flavor.trimmed().isEmpty()) body.insert(QStringLiteral("flavor"), flavor.trimmed().toLower());
+    m_api->httpPost(QStringLiteral("/api/v1/zapret/check-one"),
+        QJsonDocument(body).toJson(QJsonDocument::Compact),
+        QStringLiteral("application/json"),
+        [this, trimmed](int code, const QByteArray& resp, const QString& netErr) {
+            m_zapretCheckingId.clear();
+            m_lastZapretProfilesBytes.clear();
+            emit zapretChanged();
+            if (code == 200) {
+                const QJsonObject obj = QJsonDocument::fromJson(resp).object();
+                const bool ytOk = obj.value(QStringLiteral("youtubeOk")).toBool();
+                const bool dcOk = obj.value(QStringLiteral("discordOk")).toBool();
+                const int pct = obj.value(QStringLiteral("successPercent")).toInt();
+                const QString summary = QStringLiteral("YT %1 · DC %2 (%3%)")
+                    .arg(ytOk ? QStringLiteral("✓") : QStringLiteral("✗"))
+                    .arg(dcOk ? QStringLiteral("✓") : QStringLiteral("✗"))
+                    .arg(pct);
+                emit toastMessage(QStringLiteral("Zapret"), summary, !(ytOk || dcOk));
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Zapret"),
+                    msg.isEmpty() ? (m_ru ? QStringLiteral("Ошибка проверки стратегии.") : QStringLiteral("Strategy check failed.")) : msg,
+                    true);
+            }
+            refreshHttpData();
+        });
+}
+
+void PortmasterBackend::clearZapretChecks() {
+    if (m_demoMode) return;
+    m_api->httpDelete(QStringLiteral("/api/v1/zapret/checks"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                m_lastZapretProfilesBytes.clear();
+                emit toastMessage(QStringLiteral("Zapret"),
+                    m_ru ? QStringLiteral("Результаты проверок очищены.") : QStringLiteral("Check results cleared."),
+                    false);
+                refreshHttpData();
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Zapret"), msg.isEmpty() ? QStringLiteral("Failed") : msg, true);
+            }
+        });
+}
+
+void PortmasterBackend::runDpiDiagnostic() {
+    if (m_demoMode) {
+        m_dpiDiagnosticMap = QVariantMap{
+            {QStringLiteral("internetOk"), true},
+            {QStringLiteral("youtubeTlsOk"), true},
+            {QStringLiteral("cap16kOk"), false},
+            {QStringLiteral("discordTlsOk"), false},
+            {QStringLiteral("summaryRu"), QStringLiteral("Демо: обнаружен 16KB cap на YouTube и блок Discord.")},
+            {QStringLiteral("summaryEn"), QStringLiteral("Demo: 16KB cap on YouTube and Discord block detected.")},
+        };
+        emit zapretChanged();
+        return;
+    }
+    m_api->httpPost(QStringLiteral("/api/v1/zapret/diagnose"), "{}", QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                m_dpiDiagnosticMap = QJsonDocument::fromJson(resp).object().toVariantMap();
+                emit zapretChanged();
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("DPI"), msg.isEmpty() ? QStringLiteral("Diagnostic failed") : msg, true);
+            }
+        });
+}
+
+void PortmasterBackend::markQuickSetupDone() {
+    if (m_quickSetupDone) return;
+    m_quickSetupDone = true;
+    QSettings qs(QStringLiteral("Safing"), QStringLiteral("PortmasterQt"));
+    qs.setValue(QStringLiteral("quickSetupDone"), true);
+    emit settingsChanged();
+}
+
+void PortmasterBackend::applyRoutingPreset(const QString& presetId, const QStringList& extraRules) {
+    QStringList rules;
+    const QString id = presetId.trimmed().toLower();
+    if (id == QLatin1String("ru_direct")) {
+        rules = {
+            QStringLiteral("- LAN"),
+            QStringLiteral("- Localhost"),
+            QStringLiteral("- geoip:private"),
+            QStringLiteral("- geosite:private"),
+            QStringLiteral("- geoip:ru"),
+            QStringLiteral("- geosite:category-ru"),
+            QStringLiteral("- .ru"),
+            QStringLiteral("- .xn--p1ai"),
+            QStringLiteral("- .su"),
+        };
+    } else if (id == QLatin1String("blocked_only")) {
+        rules = {
+            QStringLiteral("- LAN"),
+            QStringLiteral("- Localhost"),
+            QStringLiteral("- geoip:private"),
+            QStringLiteral("- geosite:private"),
+            QStringLiteral("+ geosite:youtube"),
+            QStringLiteral("+ geosite:discord"),
+            QStringLiteral("+ geosite:openai"),
+            QStringLiteral("+ geosite:anthropic"),
+            QStringLiteral("+ geosite:google-gemini"),
+            QStringLiteral("+ geosite:xai"),
+            QStringLiteral("+ .grok.com"),
+            QStringLiteral("+ .x.ai"),
+            QStringLiteral("+ geosite:instagram"),
+            QStringLiteral("+ geosite:twitter"),
+            QStringLiteral("+ geosite:facebook"),
+            QStringLiteral("+ geosite:spotify"),
+            QStringLiteral("- geoip:ru"),
+            QStringLiteral("- geosite:category-ru"),
+        };
+    } else if (id == QLatin1String("gaming_split")) {
+        rules = {
+            QStringLiteral("- LAN"),
+            QStringLiteral("- Localhost"),
+            QStringLiteral("- geoip:private"),
+            QStringLiteral("- geosite:private"),
+            QStringLiteral("- geosite:category-games"),
+            QStringLiteral("- geosite:steam"),
+            QStringLiteral("- geosite:epicgames"),
+            QStringLiteral("- geosite:battlenet"),
+            QStringLiteral("- geosite:riot"),
+            QStringLiteral("- geoip:ru"),
+            QStringLiteral("- geosite:category-ru"),
+            QStringLiteral("+ geosite:youtube"),
+            QStringLiteral("+ geosite:discord"),
+            QStringLiteral("+ geosite:openai"),
+            QStringLiteral("+ geosite:anthropic"),
+            QStringLiteral("+ geosite:google-gemini"),
+            QStringLiteral("+ geosite:xai"),
+            QStringLiteral("+ .grok.com"),
+            QStringLiteral("+ .x.ai"),
+        };
+    } else if (id == QLatin1String("all_vpn")) {
+        rules = {
+            QStringLiteral("- LAN"),
+            QStringLiteral("- Localhost"),
+            QStringLiteral("- geoip:private"),
+            QStringLiteral("- geosite:private"),
+        };
+    } else {
+        return;
+    }
+
+    for (const QString& raw : extraRules) {
+        const QString r = raw.trimmed();
+        if (!r.isEmpty() && !rules.contains(r)) {
+            rules.append(r);
+        }
+    }
+
+    updateSetting(QStringLiteral("xray/rules"), QVariant(rules));
+    emit toastMessage(
+        QStringLiteral("Routing"),
+        m_ru ? QStringLiteral("Пресет маршрутизации применён (%1 правил).").arg(rules.size())
+             : QStringLiteral("Routing preset applied (%1 rules).").arg(rules.size()),
+        false);
+}
+
 void PortmasterBackend::refreshScenarios() {
     if (m_demoMode) {
         if (m_scenariosList.isEmpty()) {
@@ -4566,6 +5081,7 @@ void PortmasterBackend::pollZapretAutotune() {
                                  : QStringLiteral("Best strategy: %1").arg(resolveZapretProfileName(m_zapretProfilesList, best)),
                             false);
                     }
+                    m_lastZapretProfilesBytes.clear();
                     refreshHttpData();
                 }
             }
@@ -4626,6 +5142,7 @@ void PortmasterBackend::switchUiFlavor(const QString& flavorId) {
         if (code == 200) {
             m_uiReportMap = QJsonDocument::fromJson(resp).object().toVariantMap();
             emit uiReportChanged();
+            updateTrayMenu();
         }
     });
 }
@@ -4640,6 +5157,7 @@ void PortmasterBackend::installUiFlavor(const QString& flavorId) {
         if (code == 200) {
             m_uiReportMap = QJsonDocument::fromJson(resp).object().toVariantMap();
             emit toastMessage(QStringLiteral("UI"), m_ru ? (flavorId + QStringLiteral(" установлен.")) : (flavorId + QStringLiteral(" installed.")), false);
+            updateTrayMenu();
         } else {
             const QString msg = QString::fromUtf8(resp).trimmed();
             emit toastMessage(QStringLiteral("UI"),
@@ -4660,6 +5178,7 @@ void PortmasterBackend::uninstallUiFlavor(const QString& flavorId) {
         if (code == 200) {
             m_uiReportMap = QJsonDocument::fromJson(resp).object().toVariantMap();
             emit toastMessage(QStringLiteral("UI"), m_ru ? (flavorId + QStringLiteral(" удалён.")) : (flavorId + QStringLiteral(" uninstalled.")), false);
+            updateTrayMenu();
         } else {
             const QString msg = QString::fromUtf8(resp).trimmed();
             emit toastMessage(QStringLiteral("UI"),
@@ -4853,7 +5372,28 @@ void PortmasterBackend::testDnsServers(const QString& domain) {
 }
 
 void PortmasterBackend::checkUpdates() {
-    m_api->httpPost(QStringLiteral("/api/v1/updates/check"), "{}", QStringLiteral("application/json"), nullptr);
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("Portmaster"),
+            m_ru ? QStringLiteral("Проверка обновлений запущена (демо).") : QStringLiteral("Update check triggered (demo)."),
+            false);
+        return;
+    }
+    m_api->httpPost(QStringLiteral("/api/v1/updates/check"), "{}", QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    m_ru ? QStringLiteral("Проверка обновлений запущена. Если выйдет новая версия — появится уведомление.")
+                         : QStringLiteral("Update check started. A notification will appear if a new release is available."),
+                    false);
+                fetchXrayUpdates(true);
+                fetchZapretUpdates(true);
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    msg.isEmpty() ? (m_ru ? QStringLiteral("Не удалось проверить обновления.") : QStringLiteral("Update check failed.")) : msg,
+                    true);
+            }
+        });
 }
 
 void PortmasterBackend::restartCore() {

@@ -16,8 +16,6 @@ Item {
     property bool showCreateDrawer: false
     property bool showImportDrawer: false
     property bool showMergeDrawer: false
-    property var cachedFilteredMain: []
-    property var cachedFilteredActive: []
 
     function toggleSelected(k) {
         var next = Object.assign({}, selectedKeys)
@@ -38,59 +36,14 @@ Item {
         showMergeDrawer = false
     }
 
-    function matchesFilter(app) {
-        if (searchQuery !== "") {
-            var q = searchQuery.trim().toLowerCase()
-            var n = (app.name || "").toLowerCase()
-            var p = (app.path || "").toLowerCase()
-            if (q !== "" && n.indexOf(q) < 0 && p.indexOf(q) < 0) return false
-        }
-        if (routingFilter === "active") return pm.onlyNowApps ? (app.alive > 0) : (app.alive > 0 || (app.sessionConns || 0) > 0)
-        if (routingFilter === "offline") return pm.onlyNowApps ? (app.alive <= 0) : (app.alive <= 0 && (app.sessionConns || 0) <= 0)
-        if (routingFilter === "vpn") return app.effectiveVpn
-        if (routingFilter === "blocked") return !!(app.blockInternet || app.action === "block")
-        return true
+    function syncFilter() {
+        pm.setAppsFilter(searchQuery, routingFilter, sortByFolder)
     }
 
-    function recompute() {
-        var act = []
-        var main = []
-        var srcActive = pm.activeApps || []
-        var srcMain = (routingFilter === "all") ? (pm.offlineApps || []) : (pm.allApps || [])
-
-        for (var i = 0; i < srcActive.length; i++) {
-            if (matchesFilter(srcActive[i])) act.push(srcActive[i])
-        }
-        for (var j = 0; j < srcMain.length; j++) {
-            if (matchesFilter(srcMain[j])) main.push(srcMain[j])
-        }
-        if (sortByFolder) {
-            var cmpFolder = function(a, b) {
-                var da = (a.parentDir || "").toLowerCase()
-                var db = (b.parentDir || "").toLowerCase()
-                if (da !== db) {
-                    if (da === "") return 1
-                    if (db === "") return -1
-                    return da.localeCompare(db)
-                }
-                return (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
-            }
-            act.sort(cmpFolder)
-            main.sort(cmpFolder)
-        }
-        cachedFilteredActive = act
-        cachedFilteredMain = main
-    }
-
-    onSearchQueryChanged: recompute()
-    onRoutingFilterChanged: recompute()
-    onSortByFolderChanged: recompute()
-    Component.onCompleted: recompute()
-    Connections {
-        target: pm
-        function onAppsChanged() { root.recompute() }
-        function onLangChanged() { root.recompute() }
-    }
+    onSearchQueryChanged: syncFilter()
+    onRoutingFilterChanged: syncFilter()
+    onSortByFolderChanged: syncFilter()
+    Component.onCompleted: syncFilter()
 
     component AppCard: Rectangle {
         property var app: ({})
@@ -606,7 +559,7 @@ Item {
             property int cols: Math.max(1, Math.floor((width - 12) / 400))
             cellWidth: Math.floor((width - 12) / cols)
             cellHeight: 72
-            model: root.cachedFilteredMain
+            model: pm.mainAppsModel
             ScrollBar.vertical: PmScrollBar {}
             PmWheelHelper {}
 
@@ -620,11 +573,11 @@ Item {
                     spacing: 10
 
                     RowLayout {
-                        visible: root.routingFilter === "all" && (root.cachedFilteredActive.length > 0 || pm.onlyNowApps)
+                        visible: root.routingFilter === "all" && (pm.activeAppsModel.count > 0 || pm.onlyNowApps)
                         Layout.fillWidth: true
                         spacing: 10
                         Label {
-                            text: pm.t("apps.active", pm.lang) + " (" + root.cachedFilteredActive.length + ")"
+                            text: pm.t("apps.active", pm.lang) + " (" + pm.activeAppsModel.count + ")"
                             color: "#1de966"
                             font.pixelSize: 12
                             font.bold: true
@@ -652,18 +605,18 @@ Item {
                         id: activeFlow
                         Layout.fillWidth: true
                         spacing: 10
-                        visible: root.routingFilter === "all" && root.cachedFilteredActive.length > 0
+                        visible: root.routingFilter === "all" && pm.activeAppsModel.count > 0
                         property int cols: Math.max(1, Math.floor((width + 10) / 400))
                         property real cw: Math.floor((width - (cols - 1) * 10) / cols)
                         Repeater {
-                            model: root.cachedFilteredActive
-                            AppCard { app: modelData; width: activeFlow.cw }
+                            model: pm.activeAppsModel
+                            AppCard { app: model.appData; width: activeFlow.cw }
                         }
                     }
 
                     Label {
-                        topPadding: (root.cachedFilteredActive.length > 0 && root.routingFilter === "all") ? 6 : 0
-                        text: (root.routingFilter === "all" ? pm.t("apps.all", pm.lang) : pm.t("apps.title", pm.lang)) + " (" + root.cachedFilteredMain.length + ")"
+                        topPadding: (pm.activeAppsModel.count > 0 && root.routingFilter === "all") ? 6 : 0
+                        text: (root.routingFilter === "all" ? pm.t("apps.all", pm.lang) : pm.t("apps.title", pm.lang)) + " (" + pm.mainAppsModel.count + ")"
                         color: "#9e9ea6"
                         font.pixelSize: 12
                         font.bold: true
@@ -678,13 +631,13 @@ Item {
                     anchors.fill: parent
                     anchors.rightMargin: 10
                     anchors.bottomMargin: 10
-                    app: modelData
+                    app: model.appData
                 }
             }
 
             Label {
                 anchors.centerIn: parent
-                visible: root.cachedFilteredMain.length === 0 && (root.routingFilter !== "all" || root.cachedFilteredActive.length === 0)
+                visible: pm.mainAppsModel.count === 0 && (root.routingFilter !== "all" || pm.activeAppsModel.count === 0)
                 text: pm.isRu ? "Профили приложений не найдены." : "No matching application profiles."
                 color: "#76767e"; font.pixelSize: 13
             }

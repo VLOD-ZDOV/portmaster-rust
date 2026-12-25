@@ -68,6 +68,8 @@ impl Database {
 
     fn apply_migrations(&self) -> Result<(), DbError> {
         let conn = self.lock();
+        // Enable incremental auto-vacuum so deleted history rows actually shrink the file on disk.
+        let _ = conn.execute_batch("PRAGMA history.auto_vacuum=INCREMENTAL;");
         // journal_mode returns a row, so it cannot go through execute_batch.
         conn.query_row("PRAGMA history.journal_mode=WAL", [], |_| Ok(()))?;
         conn.execute_batch(
@@ -364,6 +366,7 @@ impl Database {
             rows.collect::<Result<_, _>>()?
         };
         let mut errors = Vec::new();
+        let mut deleted_total = 0usize;
         for profile in profiles {
             let days = retention_days(&profile);
             if days == 0 {
@@ -374,9 +377,16 @@ impl Database {
                 "DELETE FROM history.connections WHERE profile = :profile AND active = FALSE AND datetime(started) < datetime(:threshold)",
                 rusqlite::named_params! {":profile": profile, ":threshold": format_sqlite(threshold)},
             );
-            if let Err(e) = res {
-                errors.push(format!("profile {profile}: {e}"));
+            match res {
+                Ok(n) => deleted_total += n,
+                Err(e) => errors.push(format!("profile {profile}: {e}")),
             }
+        }
+        if deleted_total > 0 {
+            let _ = self.lock().execute_batch(
+                "PRAGMA history.incremental_vacuum(200);
+                 PRAGMA history.wal_checkpoint(TRUNCATE);",
+            );
         }
         let _ = self.lock().execute_batch("PRAGMA shrink_memory;");
         Ok(errors)

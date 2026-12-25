@@ -184,6 +184,24 @@ Item {
 
                     Item { Layout.fillWidth: true }
 
+                    // Live Throughput Indicator
+                    Rectangle {
+                        height: 28; radius: 5; color: "#151820"; border.color: "#283044"
+                        implicitWidth: spdRow.implicitWidth + 16
+                        Row {
+                            id: spdRow; anchors.centerIn: parent; spacing: 8
+                            Label { text: "↓ " + (pm.liveRxSpeedStr || "0 B/s"); color: "#1de966"; font.pixelSize: 11; font.family: "monospace"; font.bold: true }
+                            Label { text: "↑ " + (pm.liveTxSpeedStr || "0 B/s"); color: "#60a5fa"; font.pixelSize: 11; font.family: "monospace"; font.bold: true }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 28; radius: 5; color: "#173b66"; border.color: "#4e97fa"
+                        implicitWidth: wizBtnLbl.implicitWidth + 16
+                        Label { id: wizBtnLbl; anchors.centerIn: parent; text: pm.isRu ? "✨ Мастер настройки" : "✨ Quick Setup"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: quickSetupModal.openWizard() }
+                    }
+
                     Label {
                         visible: !!(pm.selfTestReport && pm.selfTestReport.externalIp)
                         color: (pm.selfTestReport && pm.selfTestReport.grade === "protected") ? "#3df57f" : "#fbbf24"
@@ -575,6 +593,60 @@ Item {
                             }
                         }
                     }
+
+                    // Top Traffic Applications Card
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: topCol.implicitHeight + 24
+                        radius: 6; color: "#18191d"; border.color: "#272932"
+
+                        ColumnLayout {
+                            id: topCol
+                            anchors.fill: parent; anchors.margins: 12; spacing: 8
+                            Label {
+                                text: pm.isRu ? "Топ по трафику сейчас" : "Top Traffic Applications"
+                                color: "#dcdce4"; font.pixelSize: 12; font.bold: true
+                            }
+                            Label {
+                                visible: (pm.topTrafficApps || []).length === 0
+                                text: pm.isRu ? "Пока нет данных о трафике." : "No traffic recorded yet."
+                                color: "#686c78"; font.pixelSize: 11
+                            }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Repeater {
+                                    model: pm.topTrafficApps || []
+                                    delegate: Rectangle {
+                                        height: 34; radius: 5
+                                        color: topMa.containsMouse ? "#1e2a3c" : "#1c1e24"
+                                        border.color: topMa.containsMouse ? "#4e97fa" : "#2c303a"
+                                        implicitWidth: topRow.implicitWidth + 16
+                                        RowLayout {
+                                            id: topRow; anchors.centerIn: parent; spacing: 6
+                                            Rectangle {
+                                                width: 20; height: 20; radius: 5
+                                                property bool ready: topIcon.status === Image.Ready && topIcon.implicitWidth > 1
+                                                color: ready ? "transparent" : (modelData.avatarColor || "#383842")
+                                                Image {
+                                                    id: topIcon; anchors.fill: parent; fillMode: Image.PreserveAspectFit; smooth: true
+                                                    source: "image://appicon/" + modelData.iconKey + "?v=" + pm.iconVersion
+                                                    visible: parent.ready
+                                                }
+                                                Label { visible: !parent.ready; anchors.centerIn: parent; text: modelData.initials; color: "#fff"; font.pixelSize: 8; font.bold: true }
+                                            }
+                                            Label { text: modelData.name; color: "#e6e8f0"; font.pixelSize: 11 }
+                                            Label { text: modelData.totalStr || ""; color: "#60a5fa"; font.pixelSize: 10; font.family: "monospace"; font.bold: true }
+                                        }
+                                        MouseArea {
+                                            id: topMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.openApp(modelData.key)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Right: Connected Countries World Map (borderless unless hovered!)
@@ -680,5 +752,23 @@ Item {
     PmWheelHelper {
         anchors.fill: dashScroll
         flickable: dashScroll
+    }
+
+    QuickSetupModal {
+        id: quickSetupModal
+    }
+
+    Component.onCompleted: {
+        if (pm.quickSetupNeeded && pm.connected) {
+            quickSetupModal.openWizard()
+        }
+    }
+    Connections {
+        target: pm
+        function onConnectionChanged() {
+            if (pm.quickSetupNeeded && pm.connected && !quickSetupModal.visible) {
+                quickSetupModal.openWizard()
+            }
+        }
     }
 }

@@ -256,13 +256,7 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if flavor == ZapretFlavor::ByeDpi {
-                        "byebyedpi".to_string()
-                    } else {
-                        "presets".to_string()
-                    }
-                });
+                .unwrap_or_else(|| "fast".to_string());
             let youtube = body.get("youtube").and_then(Value::as_bool).unwrap_or(true);
             let discord = body.get("discord").and_then(Value::as_bool).unwrap_or(true);
             let auto_apply = body
@@ -373,6 +367,76 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 }
             }
             Ok(val)
+        }),
+    )?;
+
+    let chk_store = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/checks",
+            "Zapret Strategy Checks",
+            "Lists or clears persisted per-strategy verification results.",
+        )
+        .with_read(PERMIT_USER)
+        .with_write(PERMIT_ADMIN)
+        .with_struct(move |req| {
+            if req.effective_method.eq_ignore_ascii_case("DELETE") {
+                chk_store.store.clear_checks().map_err(crate::Error::api)?;
+                return Ok(json!({ "cleared": true }));
+            }
+            let checks = chk_store.store.list_checks().map_err(crate::Error::api)?;
+            serde_json::to_value(checks).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    let chk_one = Arc::clone(zapret);
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/check-one",
+            "Check Single Zapret Strategy",
+            "Benchmarks a single strategy profile against YouTube/Discord and persists the result.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            let body: Value = req.body_json()?;
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if id.is_empty() {
+                return Err(pm_api::ApiError::WithStatus {
+                    status: 400,
+                    message: "missing profile id".into(),
+                });
+            }
+            let flavor = body
+                .get("flavor")
+                .and_then(Value::as_str)
+                .map(ZapretFlavor::parse);
+            let youtube = body.get("youtube").and_then(Value::as_bool).unwrap_or(true);
+            let discord = body.get("discord").and_then(Value::as_bool).unwrap_or(true);
+            let quic = body.get("quic").and_then(Value::as_bool).unwrap_or(false);
+            let res = crate::autotune::check_single_profile(
+                &chk_one, id, flavor, youtube, discord, quic,
+            )
+            .map_err(crate::Error::api)?;
+            serde_json::to_value(res).map_err(pm_api::ApiError::Json)
+        }),
+    )?;
+
+    api.register_endpoint(
+        Endpoint::new(
+            "zapret/diagnose",
+            "Diagnose ISP DPI Blocking",
+            "Runs a quick direct probe to detect DNS/TLS/16KB-cap blocking without bypass.",
+        )
+        .with_write(PERMIT_USER)
+        .with_write_method("POST")
+        .with_struct(move |_| {
+            let report = crate::autotune::diagnose_network();
+            serde_json::to_value(report).map_err(pm_api::ApiError::Json)
         }),
     )?;
 

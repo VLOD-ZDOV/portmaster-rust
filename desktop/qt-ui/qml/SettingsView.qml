@@ -199,6 +199,13 @@ Item {
             }
 
             Rectangle {
+                height: 30; radius: 4; color: "#153d26"; border.color: "#1de966"
+                implicitWidth: updBtnLbl.implicitWidth + 16
+                Label { id: updBtnLbl; anchors.centerIn: parent; text: pm.isRu ? "↑ Обновить" : "↑ Update"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.checkUpdates() }
+            }
+
+            Rectangle {
                 height: 30; radius: 4; color: "#1f3557"; border.color: "#4e97fa"
                 implicitWidth: expAll.implicitWidth + 16
                 Label { id: expAll; anchors.centerIn: parent; text: pm.isRu ? "Бэкап (всё)" : "Full Backup"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }

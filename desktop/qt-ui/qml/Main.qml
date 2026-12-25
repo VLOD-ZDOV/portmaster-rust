@@ -345,11 +345,9 @@ ApplicationWindow {
                 Layout.alignment: Qt.AlignHCenter
                 width: 80
                 height: 80
-                property real angle: 0
-                NumberAnimation on angle {
+                RotationAnimation on rotation {
                     from: 0; to: 360; duration: 3500; loops: Animation.Infinite; running: !pm.connected && win.visible
                 }
-                onAngleChanged: requestPaint()
                 onPaint: {
                     var ctx = getContext("2d")
                     ctx.clearRect(0, 0, width, height)
@@ -357,15 +355,11 @@ ApplicationWindow {
                     ctx.strokeStyle = "#ffffff"
                     ctx.lineWidth = 5
                     ctx.beginPath(); ctx.arc(0, 0, 32, 0, Math.PI * 2); ctx.stroke()
-                    ctx.save(); ctx.rotate(-angle * Math.PI / 180)
                     ctx.globalAlpha = 0.8; ctx.strokeStyle = "#d12e2e"; ctx.lineWidth = 4
                     ctx.beginPath(); ctx.arc(0, 0, 22, 0.2, 2.2); ctx.stroke()
                     ctx.beginPath(); ctx.arc(0, 0, 22, 3.3, 5.3); ctx.stroke()
-                    ctx.restore()
-                    ctx.save(); ctx.rotate(angle * Math.PI / 180)
                     ctx.globalAlpha = 0.6; ctx.strokeStyle = "#d12e2e"; ctx.lineWidth = 3.5
                     ctx.beginPath(); ctx.arc(0, 0, 13, 0.4, 3.8); ctx.stroke()
-                    ctx.restore()
                     ctx.setTransform(1, 0, 0, 1, 0, 0)
                 }
             }

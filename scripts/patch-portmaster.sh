@@ -16,12 +16,17 @@ TAG="latest"
 ACTION="patch"
 PURGE="0"
 COMPACT=0
-KEEP_BACKUPS=2
+WITH_ANGULAR=0
+KEEP_BACKUPS=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --compact)
       COMPACT=1
+      shift
+      ;;
+    --with-angular)
+      WITH_ANGULAR=1
       shift
       ;;
     --keep-backups)
@@ -140,9 +145,12 @@ restore_cores() {
 want_ui() {
   local flavor=$1
   [[ ! -e "$DATA_DIR/ui-disabled/$flavor" ]] || return 1
-  if [[ "$flavor" == rust-wasm && "$COMPACT" == 1 ]]; then return 1; fi
+  if [[ "$flavor" == rust-wasm && "${COMPACT:-0}" == 1 ]]; then return 1; fi
+  if [[ "$flavor" == angular && "${WITH_ANGULAR:-0}" == 1 ]]; then return 0; fi
   if [[ ! -e "$INSTALL_DIR/portmaster-core" && ! -e "$INSTALL_DIR/portmaster-core-rs" ]]; then
-    return 0
+    # Fresh install: skip heavy Angular UI by default unless --with-angular was requested.
+    [[ "$flavor" != angular ]]
+    return $?
   fi
   case "$flavor" in
     angular) [[ -f "$INSTALL_DIR/portmaster.zip" ]] ;;
@@ -505,6 +513,10 @@ TARGET_BIN_PATH="${INSTALL_DIR}/${BIN_NAME}"
 install_binary "${TMP_DIR}/${BIN_NAME}" "${TARGET_BIN_PATH}"
 # Keep both launch paths without storing the selected core twice.
 link_core "$BIN_NAME"
+# Remove stale Go core binary when using Rust core to save disk space.
+if [[ "${TARGET_CORE}" == "rs" && -f "${INSTALL_DIR}/portmaster-core-go" ]]; then
+  rm -f "${INSTALL_DIR}/portmaster-core-go"
+fi
 
 # Install standalone systemd service & desktop integration if missing
 mkdir -p "${DATA_DIR}/log"

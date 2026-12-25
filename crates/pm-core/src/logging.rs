@@ -16,9 +16,9 @@ use pm_log::{Severity, StartConfig};
 use crate::cli::Options;
 
 /// Maximum size of a single log file before it is rotated.
-const LOG_MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+const LOG_MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
 /// Maximum total size of all log files in the log directory.
-const LOG_MAX_TOTAL_SIZE: u64 = 100 * 1024 * 1024;
+const LOG_MAX_TOTAL_SIZE: u64 = 24 * 1024 * 1024;
 
 /// Initializes logging, either to stdout or to a rotating log file, and routes
 /// existing `tracing` events into it.
@@ -31,7 +31,7 @@ pub fn init(options: &Options) {
         version: crate::cli::version(),
         rotation: pm_log::Rotation {
             max_size: Some(LOG_MAX_FILE_SIZE),
-            max_age: Duration::from_secs(30 * 24 * 60 * 60),
+            max_age: Duration::from_secs(14 * 24 * 60 * 60),
             max_total_size: Some(LOG_MAX_TOTAL_SIZE),
         },
     };

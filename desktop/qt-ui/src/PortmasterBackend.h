@@ -29,6 +29,7 @@ struct ConnRecord {
     QString profileName;
     QString domain;
     QString ip;
+    QString localIp;
     QString proto;
     QString direction;
     QString scope;
@@ -36,17 +37,28 @@ struct ConnRecord {
     QString asOwner;
     QString verdict;
     QString reason;
+    QString reasonOptionKey;
+    QString filterLists;
     QString connType;
+    QString processPath;
     QString bytesStr;
+    QString rxStr;
+    QString txStr;
     int port = 0;
+    int localPort = 0;
+    int asn = 0;
+    int ipVersion = 0;
+    int pid = 0;
     qint64 rx = 0;
     qint64 tx = 0;
     qint64 accountedLiveRx = 0;
     qint64 accountedLiveTx = 0;
     qint64 startedTs = 0;
+    qint64 endedTs = 0;
     bool tunneled = false;
     bool active = false;
     bool internal = false;
+    bool encrypted = false;
     bool session = false;
 };
 
@@ -89,6 +101,19 @@ public:
         ConnTypeRole,
         TimeRole,
         FullTimeRole,
+        EndedTimeRole,
+        DurationRole,
+        RxStrRole,
+        TxStrRole,
+        AsnRole,
+        LocalIpRole,
+        LocalPortRole,
+        IpVersionRole,
+        PidRole,
+        ProcessPathRole,
+        ReasonOptionKeyRole,
+        FilterListsRole,
+        EncryptedRole,
     };
 
     explicit ConnectionListModel(const std::deque<ConnRecord>* source, QObject* parent = nullptr);
@@ -150,6 +175,30 @@ private:
     int m_totalPages = 1;
 };
 
+class AppListModel : public QAbstractListModel {
+    Q_OBJECT
+    Q_PROPERTY(int count READ rowCount NOTIFY countChanged)
+
+public:
+    enum Roles {
+        AppDataRole = Qt::UserRole + 1,
+    };
+
+    explicit AppListModel(QObject* parent = nullptr);
+
+    int rowCount(const QModelIndex& parent = QModelIndex()) const override;
+    QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    void syncItems(const QVector<QVariantMap>& next);
+
+signals:
+    void countChanged();
+
+private:
+    QVector<QVariantMap> m_items;
+};
+
 struct PortmasterIconStore {
     QMutex mutex;
     QHash<QString, QImage> images;
@@ -192,6 +241,8 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QString pauseUntil READ pauseUntil NOTIFY notificationsChanged)
 
     Q_PROPERTY(QVariantList activeApps READ activeApps NOTIFY appsChanged)
+    Q_PROPERTY(QObject* activeAppsModel READ activeAppsModel CONSTANT)
+    Q_PROPERTY(QObject* mainAppsModel READ mainAppsModel CONSTANT)
     Q_PROPERTY(int sideXrayTotal READ sideXrayTotal NOTIFY appsChanged)
     Q_PROPERTY(int sideDirectTotal READ sideDirectTotal NOTIFY appsChanged)
     Q_PROPERTY(int sideBlockedTotal READ sideBlockedTotal NOTIFY appsChanged)
@@ -235,6 +286,10 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(bool zapretAutoUpdate READ zapretAutoUpdate NOTIFY settingsChanged)
     Q_PROPERTY(bool zapretAutoStart READ zapretAutoStart NOTIFY settingsChanged)
     Q_PROPERTY(bool zapretGameFilter READ zapretGameFilter NOTIFY settingsChanged)
+    Q_PROPERTY(bool zapretSmartScope READ zapretSmartScope NOTIFY settingsChanged)
+    Q_PROPERTY(QString zapretCheckingId READ zapretCheckingId NOTIFY zapretChanged)
+    Q_PROPERTY(QVariantMap dpiDiagnostic READ dpiDiagnostic NOTIFY zapretChanged)
+    Q_PROPERTY(bool quickSetupNeeded READ quickSetupNeeded NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList dnsTestResults READ dnsTestResults NOTIFY dnsTestChanged)
     Q_PROPERTY(bool dnsTestRunning READ dnsTestRunning NOTIFY dnsTestChanged)
     Q_PROPERTY(QVariantList worldPolygons READ worldPolygons NOTIFY worldMapReady)
@@ -266,6 +321,9 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QString connInetTxStr READ connInetTxStr NOTIFY connectionsChanged)
     Q_PROPERTY(QVariantList connCountriesSummary READ connCountriesSummary NOTIFY connectionsChanged)
     Q_PROPERTY(QVariantList blockedAppsSummary READ blockedAppsSummary NOTIFY connectionsChanged)
+    Q_PROPERTY(QVariantList topTrafficApps READ topTrafficApps NOTIFY appsChanged)
+    Q_PROPERTY(QString liveRxSpeedStr READ liveRxSpeedStr NOTIFY connectionsChanged)
+    Q_PROPERTY(QString liveTxSpeedStr READ liveTxSpeedStr NOTIFY connectionsChanged)
 
     Q_PROPERTY(QString modalTitle READ modalTitle NOTIFY modalChanged)
     Q_PROPERTY(QString modalBody READ modalBody NOTIFY modalChanged)
@@ -306,6 +364,9 @@ public:
     QString pauseUntil() const { return m_pauseUntil; }
 
     QVariantList activeApps() const { return m_activeAppsCache; }
+    QObject* activeAppsModel() const { return m_activeAppsModel; }
+    QObject* mainAppsModel() const { return m_mainAppsModel; }
+    Q_INVOKABLE void setAppsFilter(const QString& searchQuery, const QString& routingFilter, bool sortByFolder);
     int sideXrayTotal() const { return m_sideXrayTotal; }
     int sideDirectTotal() const { return m_sideDirectTotal; }
     int sideBlockedTotal() const { return m_sideBlockedTotal; }
@@ -356,6 +417,10 @@ public:
     bool zapretAutoUpdate() const;
     bool zapretAutoStart() const;
     bool zapretGameFilter() const;
+    bool zapretSmartScope() const;
+    QString zapretCheckingId() const { return m_zapretCheckingId; }
+    QVariantMap dpiDiagnostic() const { return m_dpiDiagnosticMap; }
+    bool quickSetupNeeded() const { return !m_demoMode && !m_quickSetupDone; }
     QVariantList dnsTestResults() const { return m_dnsTestResults; }
     bool dnsTestRunning() const { return m_dnsTestRunning; }
     Q_INVOKABLE void testDnsServers(const QString& domain);
@@ -391,6 +456,9 @@ public:
     QString connInetTxStr() const { return m_connInetTxStr; }
     QVariantList connCountriesSummary() const { return m_connCountriesSummary; }
     QVariantList blockedAppsSummary() const { return m_blockedAppsSummary; }
+    QVariantList topTrafficApps() const { return m_topTrafficApps; }
+    QString liveRxSpeedStr() const { return m_liveRxSpeedStr; }
+    QString liveTxSpeedStr() const { return m_liveTxSpeedStr; }
 
     QQuickImageProvider* createIconProvider() const;
 
@@ -408,6 +476,7 @@ public:
     Q_INVOKABLE void setAppSplitMode(const QString& scopedKey, const QString& mode); // default, on, off
     Q_INVOKABLE void setAppZapretMode(const QString& scopedKey, const QString& mode); // default, enabled, disabled
     Q_INVOKABLE void assignTestedStrategy(const QString& scopedKey, const QString& profileId, const QString& flavor);
+    Q_INVOKABLE void assignAppZapret(const QString& scopedKey, const QString& profileId, const QString& flavor = QString());
     Q_INVOKABLE void setAppZapretProfile(const QString& scopedKey, const QString& profileId);
     Q_INVOKABLE void setAppZapretCustomArgs(const QString& scopedKey, const QString& customArgs);
     Q_INVOKABLE void setAppBlockLan(const QString& scopedKey, bool blocked);
@@ -478,6 +547,11 @@ public:
     Q_INVOKABLE void deleteZapretProfile(const QString& id);
     Q_INVOKABLE void setWindowsMode(const QString& mode);
     Q_INVOKABLE void setZapretWatchdog(bool enabled, bool checkNow = false);
+    Q_INVOKABLE void checkZapretProfile(const QString& id, const QString& flavor, bool youtube = true, bool discord = true, bool quic = false);
+    Q_INVOKABLE void clearZapretChecks();
+    Q_INVOKABLE void runDpiDiagnostic();
+    Q_INVOKABLE void markQuickSetupDone();
+    Q_INVOKABLE void applyRoutingPreset(const QString& presetId, const QStringList& extraRules = QStringList());
     Q_INVOKABLE void refreshScenarios();
     Q_INVOKABLE void applyScenario(const QString& id);
     Q_INVOKABLE void runSelfTest();
@@ -571,6 +645,7 @@ private:
     void scheduleSettingsRebuild();
     void scheduleConnsRebuild();
     void rebuildAppsCache();
+    void syncAppsModels();
     void rebuildSelectedAppCache();
     void rebuildConnectionsCache();
     void rebuildChartBinsOnly();
@@ -623,6 +698,10 @@ private:
     QAction* m_trayThemeSysAct = nullptr;
     QAction* m_trayThemeLightAct = nullptr;
     QAction* m_trayThemeDarkAct = nullptr;
+    QAction* m_trayOpenAngularAct = nullptr;
+    QAction* m_trayOpenRustAct = nullptr;
+    QAction* m_trayOpenQtAct = nullptr;
+    QAction* m_trayOpenBrowserAct = nullptr;
     PortApiClient* m_api = nullptr;
     QSystemTrayIcon* m_tray = nullptr;
     QTimer* m_appsTimer = nullptr;
@@ -671,6 +750,11 @@ private:
     QString m_pauseUntil;
 
     QVariantList m_activeAppsCache;
+    AppListModel* m_activeAppsModel = nullptr;
+    AppListModel* m_mainAppsModel = nullptr;
+    QString m_appsSearchQuery;
+    QString m_appsRoutingFilter = QStringLiteral("all");
+    bool m_appsSortByFolder = false;
     int m_sideXrayTotal = 0;
     int m_sideDirectTotal = 0;
     int m_sideBlockedTotal = 0;
@@ -698,6 +782,12 @@ private:
     QString m_connInetTxStr = QStringLiteral("0 B");
     QVariantList m_connCountriesSummary;
     QVariantList m_blockedAppsSummary;
+    QVariantList m_topTrafficApps;
+    QString m_liveRxSpeedStr = QStringLiteral("0 B/s");
+    QString m_liveTxSpeedStr = QStringLiteral("0 B/s");
+    qint64 m_lastSpeedRxTotal = 0;
+    qint64 m_lastSpeedTxTotal = 0;
+    qint64 m_lastSpeedMs = 0;
     QHash<QString, QString> m_countryNames;
     QVariantList m_settingsCache;
     QVariantList m_alertsCache;
@@ -711,6 +801,9 @@ private:
     QVariantList m_zapretProfilesList;
     QVariantMap m_zapretUpdatesMap;
     QVariantMap m_zapretAutotuneMap;
+    QString m_zapretCheckingId;
+    QVariantMap m_dpiDiagnosticMap;
+    bool m_quickSetupDone = false;
     QVariantList m_scenariosList;
     QVariantMap m_selfTestReportMap;
     bool m_selfTestBusy = false;

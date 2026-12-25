@@ -98,11 +98,13 @@ pub struct SlotSpec {
     pub apps_count: usize,
     pub is_global: bool,
     pub process_names: Vec<String>,
+    pub app_ids: Vec<String>,
 }
 
 struct ManagerInner {
     running: bool,
     children: Vec<RunningChild>,
+    native_handles: Vec<crate::native_dpi::NativeDpiHandle>,
     slots: Vec<ActiveSlotInfo>,
     /// `(slot, tcp_ports, udp_ports)` of the applied Linux iptables rules.
     ipt_slots: Vec<(u8, String, String)>,
@@ -136,6 +138,7 @@ impl ZapretManager {
             inner: Mutex::new(ManagerInner {
                 running: false,
                 children: Vec::new(),
+                native_handles: Vec::new(),
                 slots: Vec::new(),
                 ipt_slots: Vec::new(),
                 error: None,
@@ -152,7 +155,7 @@ impl ZapretManager {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
             let bin = match flavor {
-                ZapretFlavor::ByeDpi => return false,
+                ZapretFlavor::Native | ZapretFlavor::ByeDpi => return false,
                 ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir),
                 ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir),
             };
@@ -258,6 +261,9 @@ impl ZapretManager {
     fn stop_locked(&self, guard: &mut ManagerInner) {
         for mut ch in guard.children.drain(..) {
             ch.kill_and_wait();
+        }
+        for mut h in guard.native_handles.drain(..) {
+            h.stop();
         }
         guard.running = false;
         self.running.store(false, Ordering::Release);
@@ -1061,6 +1067,7 @@ impl ZapretManager {
 
         let binary_for = |engine: ZapretFlavor| {
             match engine {
+                ZapretFlavor::Native => None,
                 ZapretFlavor::ByeDpi => byedpi_binary_path(&self.bin_dir),
                 ZapretFlavor::Zapret2 => zapret2_binary_path(&self.bin_dir),
                 ZapretFlavor::Flowseal => flowseal_binary_path(&self.bin_dir),
@@ -1073,16 +1080,51 @@ impl ZapretManager {
             })
         };
 
-        // Linux can mix NFQUEUE engines and SOCKS slots. On Windows only
-        // ByeDPI uses one child per slot; native profiles share WinDivert.
+        // Linux can mix NFQUEUE engines and SOCKS slots. On Windows, Native Rust
+        // and ByeDPI run in userspace per-slot without WinDivert conflicts.
         if cfg!(target_os = "linux") || flavor.uses_local_proxy() {
             let mut used_ports = HashSet::new();
             let mut children = Vec::with_capacity(slots.len());
+            let mut child_infos = Vec::with_capacity(slots.len());
+            let mut native_handles = Vec::new();
             let mut infos = Vec::with_capacity(slots.len());
             #[cfg(target_os = "linux")]
             let mut native = Vec::new();
             for spec in slots {
                 let engine = spec.profile.flavor;
+                if engine == ZapretFlavor::Native {
+                    let port = allocate_loopback_port(10810 + u16::from(spec.slot), &used_ports)?;
+                    used_ports.insert(port);
+                    let mut hosts = spec.profile.hostlist.clone();
+                    for h in custom_hostlist {
+                        if !hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                            hosts.push(h.clone());
+                        }
+                    }
+                    let cfg = crate::native_dpi::NativeDpiConfig::from_args(
+                        &spec.profile.args,
+                        hosts,
+                        exclude_hostlist.to_vec(),
+                    );
+                    let handle = crate::native_dpi::NativeDpiHandle::start(cfg, port)
+                        .inspect_err(|e| guard.error = Some(e.to_string()))?;
+                    let actual_port = handle.port;
+                    infos.push(ActiveSlotInfo {
+                        slot: spec.slot,
+                        qnum: 0,
+                        mark: 0,
+                        port: actual_port,
+                        flavor: engine.as_str().to_string(),
+                        is_global: spec.is_global,
+                        profile_id: spec.profile.id.clone(),
+                        profile_name: spec.profile.name.clone(),
+                        pid: Some(std::process::id()),
+                        apps_count: spec.apps_count,
+                        app_ids: spec.app_ids.clone(),
+                    });
+                    native_handles.push(handle);
+                    continue;
+                }
                 let binary =
                     binary_for(engine).inspect_err(|e| guard.error = Some(e.to_string()))?;
                 let (args, wd, port, mark) = if engine.uses_local_proxy() {
@@ -1120,16 +1162,21 @@ impl ZapretManager {
                 let child = self
                     .spawn_binary(&binary, wd.as_deref(), &args, &spec.profile.id)
                     .inspect_err(|e| guard.error = Some(e.to_string()))?;
-                infos.push(ActiveSlotInfo {
+                let info = ActiveSlotInfo {
                     slot: spec.slot,
                     qnum: mark as u16,
                     mark,
                     port,
+                    flavor: spec.profile.flavor.as_str().to_string(),
+                    is_global: spec.is_global,
                     profile_id: spec.profile.id.clone(),
                     profile_name: spec.profile.name.clone(),
                     pid: Some(child.pid),
                     apps_count: spec.apps_count,
-                });
+                    app_ids: spec.app_ids.clone(),
+                };
+                infos.push(info.clone());
+                child_infos.push(info);
                 children.push(child);
             }
             if let Ok(mut pids) = self.active_pids.write() {
@@ -1140,7 +1187,7 @@ impl ZapretManager {
                 if !native.is_empty() {
                     std::thread::sleep(std::time::Duration::from_millis(150));
                 }
-                for (child, info) in children.iter_mut().zip(&infos) {
+                for (child, info) in children.iter_mut().zip(&child_infos) {
                     if info.port != 0 {
                         wait_for_tcp_ready(
                             info.port,
@@ -1173,10 +1220,10 @@ impl ZapretManager {
                     cleanup_iptables();
                 }
                 guard.error = Some(error.to_string());
-                // RunningChild::drop tears down the whole partial batch.
                 return Err(error);
             }
             guard.children = children;
+            guard.native_handles = native_handles;
             guard.slots = infos;
             #[cfg(target_os = "linux")]
             {
@@ -1258,10 +1305,13 @@ impl ZapretManager {
                             qnum: 0,
                             mark: 0,
                             port: 0,
+                            flavor: s.profile.flavor.as_str().to_string(),
+                            is_global: s.is_global,
                             profile_id: s.profile.id.clone(),
                             profile_name: s.profile.name.clone(),
                             pid: Some(pid),
                             apps_count: s.apps_count,
+                            app_ids: s.app_ids.clone(),
                         })
                         .collect();
                     guard.running = true;
@@ -1274,6 +1324,27 @@ impl ZapretManager {
                 }
             }
         }
+    }
+
+    /// Spawns a temporary in-process Native Rust DPI proxy on an ephemeral loopback port.
+    pub fn spawn_native_autotune_candidate(
+        &self,
+        profile: &ZapretProfile,
+        custom_hostlist: &[String],
+        exclude_hostlist: &[String],
+    ) -> Result<crate::native_dpi::NativeDpiHandle> {
+        let mut hosts = profile.hostlist.clone();
+        for h in custom_hostlist {
+            if !hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                hosts.push(h.clone());
+            }
+        }
+        let cfg = crate::native_dpi::NativeDpiConfig::from_args(
+            &profile.args,
+            hosts,
+            exclude_hostlist.to_vec(),
+        );
+        crate::native_dpi::NativeDpiHandle::start(cfg, 0)
     }
 
     /// Spawns a temporary `ciadpi` instance on an ephemeral loopback port for SOCKS5 auto-tuning.
@@ -1325,6 +1396,11 @@ impl ZapretManager {
         excludes: &[String],
     ) -> Result<RunningChildHandle> {
         let binary = match flavor {
+            ZapretFlavor::Native => {
+                return Err(Error::InvalidRequest(
+                    "use spawn_native_autotune_candidate for Native Rust DPI".into(),
+                ))
+            }
             ZapretFlavor::ByeDpi => {
                 return Err(Error::InvalidRequest(
                     "use spawn_byedpi_autotune_candidate for ByeDPI".into(),
@@ -1410,7 +1486,8 @@ impl ZapretManager {
         if !exited.is_empty() {
             guard.error = last_exit_msg.clone();
         }
-        let need_cleanup = if guard.running && guard.children.is_empty() {
+        let need_cleanup =
+            if guard.running && guard.children.is_empty() && guard.native_handles.is_empty() {
             guard.running = false;
             self.running.store(false, Ordering::Release);
             guard.error = Some(
@@ -1474,7 +1551,7 @@ impl Drop for RunningChildHandle {
     }
 }
 
-fn sanitize_id(raw: &str) -> String {
+pub(crate) fn sanitize_id(raw: &str) -> String {
     raw.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -1988,15 +2065,7 @@ mod tests {
             root.clone(),
             Arc::new(RwLock::new(HashSet::new())),
         );
-        let mut profiles = crate::presets::builtin_zapret2_profiles();
-        let mut search = crate::search::Search::new(1234, &profiles);
-        let ranked = profiles
-            .iter()
-            .map(|p| crate::autotune::failed_candidate(p, p.flavor, String::new(), 8))
-            .collect::<Vec<_>>();
-        for generation in 1..=crate::search::GENERATIONS {
-            profiles.extend(search.generate(&ranked, generation));
-        }
+        let profiles = crate::presets::builtin_zapret2_profiles();
         for profile in &profiles {
             let args = mgr
                 .prepare_profile_args(profile, &["example.com".into()], &["skip.example".into()])
@@ -2059,6 +2128,7 @@ mod tests {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         };
         let args = mgr
             .prepare_profile_args(&discord_prof, &["example.com".into()], &[])
@@ -2085,6 +2155,7 @@ mod tests {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         };
         let args2 = mgr
             .prepare_profile_args(&ipset_prof, &["example.com".into()], &[])
@@ -2109,6 +2180,7 @@ mod tests {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         };
         let args3 = mgr
             .prepare_profile_args(
@@ -2150,6 +2222,7 @@ mod tests {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         };
         let args4 = mgr
             .prepare_profile_args(&flowseal_hl_prof, &["extra.example".into()], &[])
@@ -2185,6 +2258,7 @@ mod tests {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         }
     }
 
@@ -2226,6 +2300,7 @@ mod tests {
             apps_count: 3,
             is_global: true,
             process_names: Vec::new(),
+            app_ids: Vec::new(),
         };
         let slot1 = SlotSpec {
             slot: 1,
@@ -2246,6 +2321,7 @@ mod tests {
             apps_count: 1,
             is_global: false,
             process_names: vec!["discord.exe".into()],
+            app_ids: Vec::new(),
         };
         let slot2 = SlotSpec {
             slot: 2,
@@ -2262,6 +2338,7 @@ mod tests {
             apps_count: 1,
             is_global: false,
             process_names: vec!["firefox.exe".into()],
+            app_ids: Vec::new(),
         };
 
         let (args, active) = mgr
@@ -2387,6 +2464,7 @@ mod tests {
             apps_count: 1,
             is_global: global,
             process_names: procs,
+            app_ids: Vec::new(),
         };
         let (args, _) = mgr
             .build_windows_applist_args(
@@ -2448,6 +2526,7 @@ mod tests {
             apps_count: 0,
             is_global: true,
             process_names: Vec::new(),
+            app_ids: Vec::new(),
         };
         let (args, active) = mgr
             .build_windows_applist_args(&[global_slot], &[], &[], &[])
@@ -2485,6 +2564,7 @@ mod tests {
             apps_count: 1,
             is_global: false,
             process_names: vec!["vesktop.exe".into()],
+            app_ids: Vec::new(),
         };
         let empty_proc_slot = SlotSpec {
             slot: 2,
@@ -2492,6 +2572,7 @@ mod tests {
             apps_count: 1,
             is_global: false,
             process_names: Vec::new(),
+            app_ids: Vec::new(),
         };
         let (args, active) = mgr
             .build_windows_applist_args(&[slot1, empty_proc_slot], &["curl.exe".into()], &[], &[])
@@ -2584,6 +2665,7 @@ mod tests {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         };
         let args = mgr
             .prepare_byedpi_args(
@@ -2661,6 +2743,7 @@ mod tests {
             game_filter: false,
             builtin: true,
             source_file: None,
+            last_check: None,
         };
         let args = mgr
             .prepare_byedpi_args(&profile, 10810, 512, false, &[], &[])

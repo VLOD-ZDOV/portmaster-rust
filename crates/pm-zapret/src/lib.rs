@@ -6,11 +6,12 @@ pub mod autotune;
 pub mod downloader;
 pub mod error;
 pub mod flowseal_parser;
+pub mod generator;
 pub mod iptables_linux;
 pub mod manager;
 pub mod model;
+pub mod native_dpi;
 pub mod presets;
-mod search;
 pub mod store;
 mod udp_probe;
 
@@ -33,10 +34,13 @@ use crate::flowseal_parser::load_flowseal_profiles;
 pub use crate::iptables_linux::{cleanup_iptables, MAX_ZAPRET_SLOTS, ZAPRET_MARK_BASE};
 use crate::manager::{parse_port_ranges, port_matches_ranges, SlotSpec, ZapretManager};
 pub use crate::model::{
-    ActiveSlotInfo, AppZapretOverride, AutoTuneCandidateResult, AutoTuneStatus, ZapretFlavor,
-    ZapretProfile, ZapretStatus,
+    ActiveSlotInfo, AppZapretOverride, AutoTuneCandidateResult, AutoTuneStatus,
+    DpiDiagnosticReport, StrategyCheckResult, ZapretFlavor, ZapretProfile, ZapretStatus,
 };
-use crate::presets::{builtin_byedpi_profiles, builtin_zapret2_profiles};
+use crate::presets::{
+    builtin_byedpi_profiles, builtin_native_profiles, builtin_zapret2_profiles,
+    default_smart_hostlist,
+};
 use crate::store::ZapretStore;
 
 pub use error::{Error, Result};
@@ -50,6 +54,7 @@ pub const CFG_ZAPRET_GAME_FILTER: &str = "zapret/gameFilter";
 pub const CFG_ZAPRET_CUSTOM_HOSTLIST: &str = "zapret/customHostlist";
 pub const CFG_ZAPRET_EXCLUDE_HOSTLIST: &str = "zapret/excludeHostlist";
 pub const CFG_ZAPRET_WATCHDOG: &str = "zapret/watchdog";
+pub const CFG_ZAPRET_SMART_SCOPE: &str = "zapret/smartScope";
 
 /// Returns the platform-default DPI bypass engine (`byedpi` on Windows to avoid
 /// WinDivert conflicts with Portmaster's WFP driver, `zapret2` on Linux).
@@ -131,6 +136,11 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
         )
         .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
         .with_possible_values(vec![
+            PossibleValue {
+                name: "Portmaster DPI (Built-in Rust — No WinDivert)".to_string(),
+                description: "Built-in 100% Rust userspace DPI bypass (TLSRec, MultiSplit, FakeTTL, UDP Fake, Auto-Fallback); zero external binaries".to_string(),
+                value: Value::String("native".to_string()),
+            },
             PossibleValue {
                 name: "ByeDPI (Userspace — No WinDivert)".to_string(),
                 description: "Userspace SOCKS5 DPI bypass routed via Portmaster; keeps Windows firewall active".to_string(),
@@ -235,6 +245,18 @@ pub fn register_options(config: &Config) -> pm_config::Result<()> {
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(9))
         .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
     )?;
+    config.register(
+        ConfigOption::new(
+            "Zapret Smart Domain Scope",
+            CFG_ZAPRET_SMART_SCOPE,
+            "Apply DPI bypass only to curated blocked/throttled domains (YouTube, Discord, etc.) and custom hostlists so banking and unaffected websites stay untouched.",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(true),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_USER)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(10))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("General")),
+    )?;
     Ok(())
 }
 
@@ -256,6 +278,7 @@ struct AppliedState {
     active_profile_id: String,
     include_global: bool,
     game_filter: bool,
+    smart_scope: bool,
     custom_hostlist: Vec<String>,
     exclude_hostlist: Vec<String>,
     app_overrides: Vec<AppZapretOverride>,
@@ -522,6 +545,10 @@ impl Zapret {
         self.config.get_as_bool(CFG_ZAPRET_GAME_FILTER, false)()
     }
 
+    pub fn smart_scope_enabled(&self) -> bool {
+        self.config.get_as_bool(CFG_ZAPRET_SMART_SCOPE, true)()
+    }
+
     pub fn flavor(&self) -> ZapretFlavor {
         let raw = self
             .config
@@ -538,10 +565,20 @@ impl Zapret {
 
     pub fn list_profiles(&self) -> Vec<ZapretProfile> {
         let gf = self.game_filter_enabled();
-        let mut out = builtin_byedpi_profiles();
+        let smart = self.smart_scope_enabled();
+        let smart_hosts = if smart {
+            default_smart_hostlist()
+        } else {
+            Vec::new()
+        };
+        let mut out = builtin_native_profiles();
+        out.extend(builtin_byedpi_profiles());
         out.extend(builtin_zapret2_profiles());
-        if gf {
-            for p in &mut out {
+        for p in &mut out {
+            if smart && p.hostlist.is_empty() {
+                p.hostlist = smart_hosts.clone();
+            }
+            if gf {
                 p.game_filter = true;
                 if !p.tcp_ports.contains("1024-65535") {
                     if p.tcp_ports.trim().is_empty() {
@@ -568,6 +605,13 @@ impl Zapret {
                 }
             }
         }
+        if let Ok(checks) = self.store.list_checks() {
+            for p in &mut out {
+                if let Some(chk) = checks.get(&p.id) {
+                    p.last_check = Some(chk.clone());
+                }
+            }
+        }
         out
     }
 
@@ -580,7 +624,7 @@ impl Zapret {
     }
 
     pub fn supports_per_app_isolation(&self) -> bool {
-        if self.flavor() == ZapretFlavor::ByeDpi {
+        if self.flavor().uses_local_proxy() {
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -605,13 +649,13 @@ impl Zapret {
     }
 
     fn has_actionable_enabled_app_overrides(&self) -> bool {
-        let byedpi = self.flavor() == ZapretFlavor::ByeDpi;
+        let proxy_mode = self.flavor().uses_local_proxy();
         self.app_overrides
             .read()
             .map(|list| {
                 list.iter().any(|ov| {
                     Self::override_enables_zapret(ov)
-                        && (cfg!(target_os = "linux") || byedpi || !ov.process_names.is_empty())
+                        && (cfg!(target_os = "linux") || proxy_mode || !ov.process_names.is_empty())
                 })
             })
             .unwrap_or(false)
@@ -652,6 +696,7 @@ impl Zapret {
                 apps_count: 0,
                 is_global: true,
                 process_names: Vec::new(),
+                app_ids: Vec::new(),
             });
         }
 
@@ -673,8 +718,9 @@ impl Zapret {
             let pid_str = ov.profile_id.trim();
             let custom_str = ov.custom_args.trim();
             if include_global && pid_str.is_empty() && custom_str.is_empty() {
-                app_map.insert(ov.app_id, Some(0));
+                app_map.insert(ov.app_id.clone(), Some(0));
                 specs[0].apps_count += 1;
+                specs[0].app_ids.push(ov.app_id);
                 continue;
             }
 
@@ -690,8 +736,9 @@ impl Zapret {
             let key = (base_prof.id.clone(), custom_str.to_string());
             if let Some(&spec_idx) = key_to_slot.get(&key) {
                 let existing_slot = specs[spec_idx].slot;
-                app_map.insert(ov.app_id, Some(existing_slot));
+                app_map.insert(ov.app_id.clone(), Some(existing_slot));
                 specs[spec_idx].apps_count += 1;
+                specs[spec_idx].app_ids.push(ov.app_id);
                 merge_process_names(&mut specs[spec_idx].process_names, &ov.process_names);
                 continue;
             }
@@ -728,6 +775,7 @@ impl Zapret {
                     apps_count: 1,
                     is_global: false,
                     process_names: proc_names,
+                    app_ids: vec![ov.app_id.clone()],
                 });
                 app_map.insert(ov.app_id, Some(slot));
             } else {
@@ -900,6 +948,7 @@ impl Zapret {
             active_profile_id: self.active_profile_id(),
             include_global,
             game_filter: self.game_filter_enabled(),
+            smart_scope: self.smart_scope_enabled(),
             custom_hostlist: self
                 .config
                 .get_as_string_array(CFG_ZAPRET_CUSTOM_HOSTLIST, &[])(
@@ -940,7 +989,7 @@ impl Zapret {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         let has_effective_work =
-            if cfg!(target_os = "linux") || desired.flavor == ZapretFlavor::ByeDpi {
+            if cfg!(target_os = "linux") || desired.flavor.uses_local_proxy() {
                 !specs.is_empty()
             } else {
                 let applist_ok = self.manager.supports_applist(desired.flavor);
@@ -1283,7 +1332,7 @@ impl Zapret {
             .ok_or_else(|| Error::ProfileNotFound(id.into()))?;
         drop(st);
         if let Some(current) = self.list_profiles().into_iter().find(|p| p.id == id) {
-            if current != profile {
+            if !current.same_definition(&profile) {
                 return Err(Error::InvalidRequest(
                     "strategy changed since benchmarking".into(),
                 ));
@@ -1291,7 +1340,8 @@ impl Zapret {
             return Ok(current);
         }
         if profile.builtin
-            || !(id.starts_with("evolved-")
+            || !(id.starts_with("gen-")
+                || id.starts_with("evolved-")
                 || (profile.flavor == ZapretFlavor::ByeDpi && id.starts_with("byedpi-tune-")))
         {
             return Err(Error::ProfileNotFound(id.into()));
@@ -1430,6 +1480,7 @@ impl Zapret {
             self.notify_routing_changed();
         }
         let download_res = match flavor {
+            ZapretFlavor::Native => Ok("builtin".to_string()),
             ZapretFlavor::ByeDpi => download_byedpi(&self.bin_dir, &self.data_dir),
             ZapretFlavor::Zapret2 => download_zapret2(&self.bin_dir, &self.data_dir),
             ZapretFlavor::Flowseal => download_flowseal(&self.bin_dir, &self.data_dir),
@@ -1613,6 +1664,7 @@ impl Zapret {
             flavor: flavor.as_str().to_string(),
             active_profile_id: active_id,
             active_profile_name: active_name,
+            native_available: true,
             byedpi_installed: byedpi_binary_path(&self.bin_dir).is_some(),
             byedpi_version: installed_tag(&self.data_dir, ZapretFlavor::ByeDpi),
             zapret2_installed: zapret2_binary_path(&self.bin_dir).is_some(),
@@ -1622,7 +1674,9 @@ impl Zapret {
             windows: cfg!(windows),
             supports_flowseal: cfg!(any(windows, target_os = "linux")),
             uses_windivert: flavor.uses_windivert(),
-            per_app_isolation: if flavor == ZapretFlavor::ByeDpi {
+            per_app_isolation: if flavor == ZapretFlavor::Native {
+                "native-proxy".to_string()
+            } else if flavor == ZapretFlavor::ByeDpi {
                 "byedpi-proxy".to_string()
             } else if cfg!(target_os = "linux") {
                 "nfqueue".to_string()
@@ -1742,13 +1796,13 @@ impl Zapret {
                 .status
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if st.running || st.error.is_some() || st.targets.iter().any(|s| s == "voice") {
+            if st.running || st.targets.iter().any(|s| s == "voice") {
                 return None;
             }
             (st.results.clone(), st.targets.clone())
         };
-        let want_yt = targets.iter().any(|t| t == "youtube");
-        let want_dc = targets.iter().any(|t| t == "discord");
+        let want_yt = targets.is_empty() || targets.iter().any(|t| t == "youtube");
+        let want_dc = targets.is_empty() || targets.iter().any(|t| t == "discord");
         for cand in tuned {
             if cand.meets_targets(want_yt, want_dc)
                 && cand.flavor == flavor.as_str()
@@ -1756,6 +1810,24 @@ impl Zapret {
                 && !tried.contains(&cand.profile_id)
             {
                 return Some((cand.profile_id, cand.name));
+            }
+        }
+        // Fall back to persisted check results so Watchdog still works after a restart.
+        let checks = self.store.list_checks().unwrap_or_default();
+        let mut persisted: Vec<StrategyCheckResult> = checks
+            .into_values()
+            .filter(|c| {
+                c.meets_targets(want_yt, want_dc)
+                    && c.flavor == flavor.as_str()
+                    && c.profile_id != active_id
+                    && !tried.contains(&c.profile_id)
+            })
+            .collect();
+        persisted.sort_by_key(|c| std::cmp::Reverse(c.score));
+        let profiles = self.list_profiles();
+        for chk in persisted {
+            if let Some(p) = profiles.iter().find(|p| p.id == chk.profile_id) {
+                return Some((p.id.clone(), p.name.clone()));
             }
         }
         None
@@ -1805,6 +1877,13 @@ impl Zapret {
         };
         let now = now_unix();
         let healthy = health.meets(yt, dc);
+
+        if !healthy && !autotune::check_internet_online() {
+            let mut wd = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+            wd.last_check = now;
+            wd.status = "offline".to_string();
+            return None;
+        }
 
         let switch_target = {
             let mut wd = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());

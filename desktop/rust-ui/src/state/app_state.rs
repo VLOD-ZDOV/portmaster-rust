@@ -100,6 +100,78 @@ pub struct AppNotification {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct ActiveSlotInfo {
+    #[serde(default)]
+    pub slot: u8,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub is_global: bool,
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub apps_count: usize,
+    #[serde(default)]
+    pub app_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyCheckResult {
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub checked_at: i64,
+    #[serde(default)]
+    pub youtube_ok: bool,
+    #[serde(default)]
+    pub youtube_ms: Option<u64>,
+    #[serde(default)]
+    pub youtube_error: Option<String>,
+    #[serde(default)]
+    pub video_ok: bool,
+    #[serde(default)]
+    pub video_ms: Option<u64>,
+    #[serde(default)]
+    pub video_error: Option<String>,
+    #[serde(default)]
+    pub cap16k_ok: bool,
+    #[serde(default)]
+    pub discord_ok: bool,
+    #[serde(default)]
+    pub discord_ms: Option<u64>,
+    #[serde(default)]
+    pub discord_error: Option<String>,
+    #[serde(default)]
+    pub quic_ok: bool,
+    #[serde(default)]
+    pub quic_ms: Option<u64>,
+    #[serde(default)]
+    pub voice_ok: bool,
+    #[serde(default)]
+    pub voice_ms: Option<u64>,
+    #[serde(default)]
+    pub passed_checks: usize,
+    #[serde(default)]
+    pub total_checks: usize,
+    #[serde(default)]
+    pub success_percent: u8,
+    #[serde(default)]
+    pub median_ms: Option<u64>,
+    #[serde(default)]
+    pub score: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ZapretStatus {
     #[serde(default)]
     pub windows: bool,
@@ -132,6 +204,8 @@ pub struct ZapretStatus {
     #[serde(default)]
     pub per_app_isolation: String,
     #[serde(default)]
+    pub active_slots: Vec<ActiveSlotInfo>,
+    #[serde(default)]
     pub windows_mode: String,
     #[serde(default)]
     pub firewall_paused_by_zapret: bool,
@@ -161,11 +235,19 @@ pub struct ZapretProfile {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub hostlist: Vec<String>,
+    #[serde(default)]
     pub builtin: bool,
+    #[serde(default)]
+    pub source_file: Option<String>,
     #[serde(default)]
     pub tcp_ports: String,
     #[serde(default)]
     pub udp_ports: String,
+    #[serde(default)]
+    pub last_check: Option<StrategyCheckResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -180,7 +262,19 @@ pub struct AutoTuneCandidate {
     #[serde(default)]
     pub youtube_ok: bool,
     #[serde(default)]
+    pub youtube_ms: Option<u64>,
+    #[serde(default)]
+    pub youtube_error: Option<String>,
+    #[serde(default)]
+    pub video_ok: bool,
+    #[serde(default)]
+    pub video_ms: Option<u64>,
+    #[serde(default)]
     pub discord_ok: bool,
+    #[serde(default)]
+    pub discord_ms: Option<u64>,
+    #[serde(default)]
+    pub discord_error: Option<String>,
     #[serde(default)]
     pub quic_ms: Option<u64>,
     pub voice_ms: Option<u64>,
@@ -199,7 +293,7 @@ pub struct AutoTuneCandidate {
     #[serde(default)]
     pub p95_ms: Option<u64>,
     #[serde(default)]
-    pub score: i32,
+    pub score: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -410,6 +504,8 @@ pub struct AppState {
     pub set_zapret_profiles: WriteSignal<Vec<ZapretProfile>>,
     pub zapret_autotune: ReadSignal<AutoTuneStatus>,
     pub set_zapret_autotune: WriteSignal<AutoTuneStatus>,
+    pub zapret_checking_id: ReadSignal<String>,
+    pub set_zapret_checking_id: WriteSignal<String>,
     pub scenarios: ReadSignal<Vec<ScenarioInfo>>,
     pub set_scenarios: WriteSignal<Vec<ScenarioInfo>>,
     pub self_test_report: ReadSignal<Option<SelfTestReport>>,
@@ -450,6 +546,7 @@ impl AppState {
         let (zapret_status, set_zapret_status) = signal(ZapretStatus::default());
         let (zapret_profiles, set_zapret_profiles) = signal(Vec::<ZapretProfile>::new());
         let (zapret_autotune, set_zapret_autotune) = signal(AutoTuneStatus::default());
+        let (zapret_checking_id, set_zapret_checking_id) = signal(String::new());
         let (scenarios, set_scenarios) = signal(Vec::<ScenarioInfo>::new());
         let (self_test_report, set_self_test_report) = signal(None::<SelfTestReport>);
         let (self_test_busy, set_self_test_busy) = signal(false);
@@ -512,6 +609,8 @@ impl AppState {
             set_zapret_profiles,
             zapret_autotune,
             set_zapret_autotune,
+            zapret_checking_id,
+            set_zapret_checking_id,
             scenarios,
             set_scenarios,
             self_test_report,
@@ -2349,16 +2448,170 @@ impl AppState {
         });
     }
 
-    pub fn zapret_start_autotune(&self, mode: String, flavor: String, quic: bool, voice: bool) {
+    pub fn setting_bool(&self, key: &str, default: bool) -> bool {
+        self.settings
+            .get()
+            .iter()
+            .find(|s| s.key == key)
+            .and_then(|s| s.effective_value().as_bool())
+            .unwrap_or(default)
+    }
+
+    pub fn zapret_check_one(
+        &self,
+        id: String,
+        flavor: String,
+        youtube: bool,
+        discord: bool,
+        quic: bool,
+    ) {
+        if !self.zapret_checking_id.get_untracked().is_empty() {
+            return;
+        }
+        let url = format!("{}/api/v1/zapret/check-one", api_base_url());
+        let state = self.clone();
+        state.set_zapret_checking_id.set(id.clone());
+        let body = serde_json::json!({
+            "id": id,
+            "flavor": flavor,
+            "youtube": youtube,
+            "discord": discord,
+            "quic": quic,
+        })
+        .to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url)
+                .header("Content-Type", "application/json")
+                .body(body)
+            {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(res) = resp.json::<StrategyCheckResult>().await {
+                            let msg = format!(
+                                "YT {} · DC {} ({}%)",
+                                if res.youtube_ok { "✓" } else { "✗" },
+                                if res.discord_ok { "✓" } else { "✗" },
+                                res.success_percent
+                            );
+                            state.show_toast("DPI Check", &msg, !(res.youtube_ok || res.discord_ok));
+                        }
+                        state.refresh_zapret();
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("DPI Check", &msg, true);
+                    }
+                    Err(e) => state.show_toast("DPI Check", &e.to_string(), true),
+                }
+            }
+            state.set_zapret_checking_id.set(String::new());
+        });
+    }
+
+    pub fn zapret_clear_checks(&self) {
+        let url = format!("{}/api/v1/zapret/checks", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            match gloo_net::http::Request::delete(&url).send().await {
+                Ok(resp) if resp.ok() => {
+                    state.show_toast("DPI Bypass", "Check results cleared", false);
+                    state.refresh_zapret();
+                }
+                Ok(resp) => {
+                    let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                    state.show_toast("DPI Bypass", &msg, true);
+                }
+                Err(e) => state.show_toast("DPI Bypass", &e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn zapret_save_profile(&self, payload: serde_json::Value) {
+        let url = format!("{}/api/v1/zapret/profiles", api_base_url());
+        let state = self.clone();
+        let body = payload.to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url)
+                .header("Content-Type", "application/json")
+                .body(body)
+            {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        state.show_toast("DPI Bypass", "Strategy saved", false);
+                        state.refresh_zapret();
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("DPI Bypass", &msg, true);
+                    }
+                    Err(e) => state.show_toast("DPI Bypass", &e.to_string(), true),
+                }
+            }
+        });
+    }
+
+    pub fn zapret_delete_profile(&self, id: String) {
+        let url = format!("{}/api/v1/zapret/profiles/{id}", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            match gloo_net::http::Request::delete(&url).send().await {
+                Ok(resp) if resp.ok() => {
+                    state.show_toast("DPI Bypass", "Strategy deleted", false);
+                    state.refresh_zapret();
+                }
+                Ok(resp) => {
+                    let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                    state.show_toast("DPI Bypass", &msg, true);
+                }
+                Err(e) => state.show_toast("DPI Bypass", &e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn zapret_assign_app(&self, app_id: String, profile_id: String) {
+        self.save_profile_config(&app_id, "zapret/mode", Some(serde_json::json!("enabled")));
+        self.save_profile_config(&app_id, "zapret/customArgs", None);
+        self.save_profile_config(&app_id, "zapret/profileId", Some(serde_json::json!(profile_id)));
+        let s = self.clone();
+        spawn_local(async move {
+            crate::client::ws::sleep_ms(300).await;
+            s.refresh_zapret();
+        });
+        self.show_toast("DPI Bypass", "Per-app bypass assigned", false);
+    }
+
+    pub fn zapret_reset_app(&self, app_id: String) {
+        self.save_profile_config(&app_id, "zapret/mode", None);
+        self.save_profile_config(&app_id, "zapret/profileId", None);
+        self.save_profile_config(&app_id, "zapret/customArgs", None);
+        let s = self.clone();
+        spawn_local(async move {
+            crate::client::ws::sleep_ms(300).await;
+            s.refresh_zapret();
+        });
+        self.show_toast("DPI Bypass", "Per-app bypass reset", false);
+    }
+
+    pub fn zapret_start_autotune(
+        &self,
+        mode: String,
+        flavor: String,
+        youtube: bool,
+        discord: bool,
+        auto_apply: bool,
+        quic: bool,
+        voice: bool,
+    ) {
         let url = format!("{}/api/v1/zapret/autotune/start", api_base_url());
         let state = self.clone();
         let body = serde_json::json!({
             "mode": mode,
             "flavor": flavor,
-            "youtube": true,
-            "discord": true,
-            "autoApply": true,
-            "quic": quic, "voice": voice,
+            "youtube": youtube,
+            "discord": discord,
+            "autoApply": auto_apply,
+            "quic": quic,
+            "voice": voice,
         })
         .to_string();
         spawn_local(async move {
