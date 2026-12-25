@@ -422,11 +422,19 @@ pub struct NetState {
     udp6: UdpTable,
     tcp_dual_stack: bool,
     udp_dual_stack: bool,
+    #[cfg(target_os = "linux")]
+    sockdiag: Mutex<Option<crate::sockdiag::SockDiagLookup>>,
 }
 
 impl NetState {
     /// Creates a state cache for the given proc file system.
     pub fn new(procfs: ProcFs) -> NetState {
+        #[cfg(target_os = "linux")]
+        let sockdiag = if procfs.root() == std::path::Path::new("/proc") {
+            crate::sockdiag::SockDiagLookup::open().ok()
+        } else {
+            None
+        };
         NetState {
             procfs,
             tcp4: TcpTable::new(Stack::Tcp4),
@@ -435,6 +443,8 @@ impl NetState {
             udp6: UdpTable::new(Stack::Udp6),
             tcp_dual_stack: false,
             udp_dual_stack: false,
+            #[cfg(target_os = "linux")]
+            sockdiag: Mutex::new(sockdiag),
         }
     }
 
@@ -518,8 +528,55 @@ impl NetState {
         self.udp6.clean_states(now);
     }
 
+    #[cfg(target_os = "linux")]
+    fn lookup_tcp_sockdiag(
+        &self,
+        packet: &PacketInfo,
+        dual_stack: bool,
+    ) -> Option<LookupResult> {
+        let exact = {
+            let mut guard = self
+                .sockdiag
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let diag = guard.as_mut()?;
+            diag.lookup_tcp_with_dual_stack(
+                packet.local_ip().to_canonical(),
+                packet.local_port(),
+                packet.remote_ip().to_canonical(),
+                packet.remote_port(),
+                dual_stack,
+            )?
+        };
+        let pid = self.procfs.find_pid(exact.uid, exact.inode);
+        if pid == UNDEFINED_PROCESS_ID {
+            return None;
+        }
+        Some(LookupResult {
+            pid,
+            inbound: exact.listening,
+        })
+    }
+
     // Go only chains the IPv6 table to the IPv4 one, never the other way round.
     fn lookup_tcp_v6(&self, packet: &PacketInfo, fast: bool) -> Result<LookupResult> {
+        #[cfg(target_os = "linux")]
+        {
+            // Preserve listener-first semantics from cached listeners, then try O(1) SOCK_DIAG
+            // before falling back to the 10ms-throttled /proc/net/tcp6 table dump.
+            let (_, listeners) = self.tcp6.current();
+            if let Some((socket, inbound)) = find_tcp_socket(packet, &[], &listeners) {
+                return Ok(LookupResult {
+                    pid: self.check_pid(socket.as_ref()),
+                    inbound,
+                });
+            }
+            if !packet.inbound {
+                if let Some(res) = self.lookup_tcp_sockdiag(packet, false) {
+                    return Ok(res);
+                }
+            }
+        }
         for attempt in 1..=LOOKUP_TRIES {
             let (connections, listeners) = if attempt == 1 && self.tcp6.lookup_current(packet) {
                 self.tcp6.current()
@@ -564,6 +621,33 @@ impl NetState {
         packet: &PacketInfo,
         fast: bool,
     ) -> Result<LookupResult> {
+        #[cfg(target_os = "linux")]
+        {
+            // Check cached listeners first (preserves listener-first inbound detection),
+            // then query kernel inet_hashinfo in O(1) via NETLINK_SOCK_DIAG to avoid
+            // the 10ms /proc/net/tcp table-update sleep on new connections.
+            let (_, listeners) = table.current();
+            if let Some((socket, inbound)) = find_tcp_socket(packet, &[], &listeners) {
+                return Ok(LookupResult {
+                    pid: self.check_pid(socket.as_ref()),
+                    inbound,
+                });
+            }
+            if self.tcp_dual_stack {
+                let (_, dual_listeners) = dual_table.current();
+                if let Some((socket, inbound)) = find_tcp_socket(packet, &[], &dual_listeners) {
+                    return Ok(LookupResult {
+                        pid: self.check_pid(socket.as_ref()),
+                        inbound,
+                    });
+                }
+            }
+            if !packet.inbound {
+                if let Some(res) = self.lookup_tcp_sockdiag(packet, self.tcp_dual_stack) {
+                    return Ok(res);
+                }
+            }
+        }
         for attempt in 1..=LOOKUP_TRIES {
             let (connections, listeners) = if attempt == 1 && table.lookup_current(packet) {
                 table.current()

@@ -26,6 +26,7 @@ pub const TCP_LISTEN_STATE_HEX: &str = "0A";
 const MIN_DURATION_BETWEEN_PID_UPDATES: Duration = Duration::from_millis(10);
 const SOCKET_OWNER_GENERATION: Duration = Duration::from_secs(1);
 const SOCKET_OWNER_MAX_ENTRIES: usize = 20_000;
+const RECENT_PIDS_PER_USER_CAP: usize = 16;
 
 /// The four `/proc/net` tables this crate reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +218,9 @@ pub struct ProcFs {
     pids_by_user: RwLock<HashMap<i32, Vec<i32>>>,
     pids_updated_at: Mutex<Option<Instant>>,
     owners: Mutex<OwnerCache>,
+    /// MRU list of recently matched PIDs per UID so burst connections from
+    /// active apps resolve on the first `/proc/<pid>/fd` check.
+    recent_pids: Mutex<HashMap<i32, Vec<i32>>>,
     /// In-flight owner scans, keyed by inode, for single-flight deduplication.
     flights: Mutex<HashMap<i64, Arc<Flight>>>,
 }
@@ -235,6 +239,7 @@ impl ProcFs {
             pids_by_user: RwLock::new(HashMap::new()),
             pids_updated_at: Mutex::new(None),
             owners: Mutex::new(OwnerCache::new()),
+            recent_pids: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
         }
     }
@@ -284,6 +289,32 @@ impl ProcFs {
 
     /// Returns the PID that owns the socket with the given UID and inode.
     pub fn find_pid(&self, uid: i32, inode: i64) -> i32 {
+        // Fast path 1: check hot-PIDs for this UID BEFORE calling `update_pids()`
+        // so active apps resolve in ~30-80 us without scanning all of /proc.
+        let recent = self
+            .recent_pids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&uid)
+            .cloned()
+            .unwrap_or_default();
+        if !recent.is_empty() {
+            if let Some(pid) = self
+                .owners
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(uid, inode, &recent)
+            {
+                return pid;
+            }
+            for &pid in &recent {
+                if self.pid_has_socket(pid, inode) {
+                    self.record_owner(uid, inode, pid);
+                    return pid;
+                }
+            }
+        }
+
         self.update_pids();
 
         let pids = match self
@@ -333,22 +364,44 @@ impl ProcFs {
             resolved: false,
         };
 
-        // Higher PIDs are more likely to be the ones we are looking for.
+        // Scan remaining user PIDs in reverse order (higher PIDs first).
         let mut result = UNDEFINED_PROCESS_ID;
-        for pid in pids.iter().rev() {
-            if self.pid_has_socket(*pid, inode) {
-                self.owners
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(uid, inode, *pid);
-                result = *pid;
+        for &pid in pids.iter().rev() {
+            if recent.contains(&pid) {
+                continue;
+            }
+            if self.pid_has_socket(pid, inode) {
+                result = pid;
                 break;
             }
+        }
+
+        if result != UNDEFINED_PROCESS_ID {
+            self.record_owner(uid, inode, result);
         }
 
         flight.resolve(result);
         guard.resolved = true;
         result
+    }
+
+    fn record_owner(&self, uid: i32, inode: i64, pid: i32) {
+        self.owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(uid, inode, pid);
+        let mut rec_map = self
+            .recent_pids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = rec_map.entry(uid).or_default();
+        if entry.first().copied() != Some(pid) {
+            entry.retain(|&p| p != pid);
+            entry.insert(0, pid);
+            if entry.len() > RECENT_PIDS_PER_USER_CAP {
+                entry.truncate(RECENT_PIDS_PER_USER_CAP);
+            }
+        }
     }
 
     /// Refreshes the PID table at most every 10ms, like `proc.updatePids`.

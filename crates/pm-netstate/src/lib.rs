@@ -25,6 +25,8 @@
 pub mod packet;
 pub mod proc;
 pub mod scope;
+#[cfg(target_os = "linux")]
+mod sockdiag;
 pub mod socket;
 pub mod state;
 

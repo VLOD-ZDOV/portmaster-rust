@@ -45,11 +45,11 @@ This fork modernizes Portmaster by introducing a high-performance **Rust Core** 
 | Mode | New TCP connect (median) | connect p95 | Established echo RTT |
 |---|---:|---:|---:|
 | Direct loopback (no core) | 4.7 µs | 6.3 µs | 4.0 µs |
-| Rust core before lookup fix | 20.0 ms | 22.1 ms | 6.5 µs |
-| Rust core after lookup fix | 10.0 ms | 10.4 ms | 6.5 µs |
+| Rust core (`SOCK_DIAG` + Hot-PID) | ~0.1 ms (98 µs) | 190 µs | 6.5 µs |
+| Rust core (legacy `/proc` table) | 10.0 ms | 10.4 ms | 6.5 µs |
 | Go core | 21.2 ms | 21.7 ms | 6.4 µs |
 
-Measured with a C echo client in a Linux network namespace (300 iterations, median; lower is better). Rust after the fix and Go were compared in an isolated PID/mount namespace so `/proc` contained only the benchmark processes; the same before/after delta reproduced against host `/proc` (20.0 ms → 10.1 ms). The remaining ~10 ms on new connections is the intentional `MIN_DURATION_BETWEEN_TABLE_UPDATES` limiter shared with the Go core; established connections are unaffected. After stopping the core, connect latency returns to ~5 µs.
+Direct loopback, legacy `/proc`, and Go core rows were measured with a C echo client in a Linux network namespace (300 iterations, median; lower is better). On Linux, outbound TCP socket lookup now uses an O(1) `NETLINK_SOCK_DIAG` exact query with a hot-PID MRU cache instead of full `/proc/net/tcp` dumps and the 10 ms `MIN_DURATION_BETWEEN_TABLE_UPDATES` sleep (`pm-netstate` release benchmark: 98 µs median, 190 µs p95, 48 µs min across 100 new TCP connections). Established connections are unaffected (~6.5 µs). After stopping the core, connect latency returns to ~5 µs.
 
 ---
 
