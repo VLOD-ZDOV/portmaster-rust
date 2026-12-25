@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as B
 import QtQuick.Layouts
 
 Item {
@@ -14,6 +15,31 @@ Item {
     property string selectedCountry: "" // Clicking a country on map or sidebar opens its nodes + flag panel!
     property var cachedWorld: []
     property string lastWorldSig: ""
+
+    component PmMenu: B.Menu {
+        background: Rectangle {
+            implicitWidth: 210
+            color: "#1b1b1e"
+            border.color: "#2e2e36"
+            radius: 6
+        }
+        delegate: B.MenuItem {
+            id: mi
+            implicitWidth: 210
+            implicitHeight: 34
+            contentItem: Label {
+                text: mi.text
+                font.pixelSize: 12
+                color: mi.enabled ? (mi.highlighted ? "#ffffff" : "#d4d4dc") : "#5e5e66"
+                verticalAlignment: Text.AlignVCenter
+                leftPadding: 10
+            }
+            background: Rectangle {
+                radius: 4
+                color: mi.highlighted && mi.enabled ? "#2a2d38" : "transparent"
+            }
+        }
+    }
 
     Connections {
         target: pm
