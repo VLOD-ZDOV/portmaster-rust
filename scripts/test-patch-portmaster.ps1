@@ -19,7 +19,11 @@ $DataDir = Join-Path $root data
 try {
     New-Item -ItemType Directory -Path "$InstallDir\rust-ui", "$DataDir\ui-disabled" -Force | Out-Null
     $Compact = $false
-    if (-not (Test-UiWanted angular) -or -not (Test-UiWanted rust-wasm)) { throw "Fresh install" }
+    $WithAngular = $false
+    if ((Test-UiWanted angular) -or -not (Test-UiWanted rust-wasm)) { throw "Fresh install" }
+    $WithAngular = $true
+    if (-not (Test-UiWanted angular)) { throw "Fresh install WithAngular" }
+    $WithAngular = $false
     $Compact = $true
     if (Test-UiWanted rust-wasm) { throw "Compact install" }
     $Compact = $false
