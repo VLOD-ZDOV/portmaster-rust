@@ -855,7 +855,7 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
     let apply_cfg = Arc::clone(&deps.config);
     api.register_endpoint(
         Endpoint::new(
-            "updates/apply",
+            "updates/self-update",
             "Run Self-Update",
             "Downloads and runs the official fork patcher script in the background to update Portmaster.",
         )

@@ -5426,7 +5426,7 @@ void PortmasterBackend::runSelfUpdate() {
             true);
         return;
     }
-    m_api->httpPost(QStringLiteral("/api/v1/updates/apply"), "{}", QStringLiteral("application/json"),
+    m_api->httpPost(QStringLiteral("/api/v1/updates/self-update"), "{}", QStringLiteral("application/json"),
         [this](int code, const QByteArray& resp, const QString& netErr) {
             if (code == 200) {
                 emit toastMessage(QStringLiteral("Portmaster"),
