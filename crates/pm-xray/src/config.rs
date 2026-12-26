@@ -96,11 +96,16 @@ fn stream_settings(profile: &ParsedProfile) -> Value {
         }
         let alpn = if profile.protocol == Protocol::Hysteria2 {
             vec!["h3".to_string()]
+        } else if profile.protocol == Protocol::Tuic && profile.alpn.is_empty() {
+            vec!["h3".to_string()]
         } else {
             profile.alpn.clone()
         };
         if !alpn.is_empty() {
             tls.insert("alpn".into(), json!(alpn));
+        }
+        if profile.allow_insecure && matches!(profile.protocol, Protocol::Tuic | Protocol::AnyTls) {
+            tls.insert("allowInsecure".into(), json!(true));
         }
         if !profile.hy_pin.is_empty() {
             tls.insert("pinnedPeerCertSha256".into(), json!(profile.hy_pin));
@@ -325,6 +330,24 @@ fn outbound_settings(profile: &ParsedProfile) -> Result<Value> {
                 "port": profile.port,
             })
         }
+        Protocol::Tuic => {
+            let mut settings = Map::new();
+            settings.insert("address".into(), json!(profile.address));
+            settings.insert("port".into(), json!(profile.port));
+            settings.insert("uuid".into(), json!(profile.credential));
+            settings.insert("password".into(), json!(profile.password));
+            if !profile.tuic_udp_relay_mode.is_empty() {
+                settings.insert("udpRelayMode".into(), json!(profile.tuic_udp_relay_mode));
+            }
+            Value::Object(settings)
+        }
+        Protocol::AnyTls => {
+            json!({
+                "address": profile.address,
+                "port": profile.port,
+                "password": profile.password,
+            })
+        }
         Protocol::Wireguard => {
             let wg = profile.wireguard.as_ref().ok_or_else(|| {
                 Error::Config("WireGuard link has no decoded configuration".into())
@@ -419,7 +442,18 @@ pub fn parse_routing_rules(raw_rules: &[String]) -> Vec<Value> {
         if target.is_empty() {
             continue;
         }
-        if target.starts_with("geoip:") || target.contains('/') || target.parse::<std::net::IpAddr>().is_ok() {
+        if target.starts_with("srs:") || target.to_ascii_lowercase().ends_with(".srs") {
+            let outbound_tag = if action == "direct" && target.to_ascii_lowercase().contains("ads") {
+                "block"
+            } else {
+                action
+            };
+            rules.push(json!({
+                "type": "field",
+                "outboundTag": outbound_tag,
+                "ruleSet": [target]
+            }));
+        } else if target.starts_with("geoip:") || target.contains('/') || target.parse::<std::net::IpAddr>().is_ok() {
             rules.push(json!({
                 "type": "field",
                 "outboundTag": action,
@@ -1146,5 +1180,39 @@ mod tests {
             })
             .expect("direct LAN rule present");
         assert!(spec_pos < lan_pos, "specific WG subnet must precede `- LAN`");
+    }
+
+    #[test]
+    fn tuic_and_anytls_configs_and_srs_rules_generate_cleanly() {
+        let tuic_uri = "tuic://00000000-0000-0000-0000-000000000001:secret@example.com:8443?sni=sni.example.com&alpn=h3&udp_relay_mode=quic&allow_insecure=1#TUIC";
+        let rules = vec![
+            "- srs:geoip-private.srs".to_string(),
+            "+ https://example.com/geosite-youtube.srs".to_string(),
+            "- srs:geosite-category-ads.srs".to_string(),
+        ];
+        let cfg = generate_config_full(&node(tuic_uri), 1080, InboundProtocol::Socks, 0, Some(&rules)).unwrap();
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["protocol"], "tuic");
+        assert_eq!(ob["settings"]["address"], "example.com");
+        assert_eq!(ob["settings"]["port"], 8443);
+        assert_eq!(ob["settings"]["uuid"], "00000000-0000-0000-0000-000000000001");
+        assert_eq!(ob["settings"]["password"], "secret");
+        assert_eq!(ob["settings"]["udpRelayMode"], "quic");
+        assert_eq!(ob["streamSettings"]["tlsSettings"]["serverName"], "sni.example.com");
+        assert_eq!(ob["streamSettings"]["tlsSettings"]["allowInsecure"], true);
+
+        let routing_rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert!(routing_rules.iter().any(|r| r["ruleSet"] == json!(["srs:geoip-private.srs"]) && r["outboundTag"] == "direct"));
+        assert!(routing_rules.iter().any(|r| r["ruleSet"] == json!(["https://example.com/geosite-youtube.srs"]) && r["outboundTag"] == "proxy"));
+        assert!(routing_rules.iter().any(|r| r["ruleSet"] == json!(["srs:geosite-category-ads.srs"]) && r["outboundTag"] == "block"));
+
+        let anytls_uri = "anytls://mypass@any.example.com:9443?sni=any.example.com&fp=chrome#AnyTLS";
+        let cfg2 = generate_config_full(&node(anytls_uri), 1080, InboundProtocol::Socks, 0, None).unwrap();
+        let ob2 = &cfg2["outbounds"][0];
+        assert_eq!(ob2["protocol"], "anytls");
+        assert_eq!(ob2["settings"]["address"], "any.example.com");
+        assert_eq!(ob2["settings"]["port"], 9443);
+        assert_eq!(ob2["settings"]["password"], "mypass");
+        assert_eq!(ob2["streamSettings"]["tlsSettings"]["fingerprint"], "chrome");
     }
 }

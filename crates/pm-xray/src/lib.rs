@@ -2383,6 +2383,9 @@ impl Xray {
         let cred_override = req.credential.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string());
         if let Some(ref cred) = cred_override {
             parsed.credential = cred.clone();
+            if parsed.protocol == crate::model::Protocol::AnyTls {
+                parsed.password = cred.clone();
+            }
         }
         if let Some(pass) = req.password.filter(|s| !s.trim().is_empty()) {
             parsed.password = pass.trim().to_string();

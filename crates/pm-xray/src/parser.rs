@@ -145,6 +145,10 @@ pub struct ParsedProfile {
     pub hy_obfs_password: String,
     pub hy_pin: String,
     pub hy_mport: String,
+    /// TUIC v5 UDP relay mode (`"native"` or `"quic"`).
+    pub tuic_udp_relay_mode: String,
+    /// Allow insecure TLS certificate verification (used by TUIC/AnyTLS self-signed servers).
+    pub allow_insecure: bool,
     /// Reality parameters for VLESS / Trojan over Reality.
     pub reality_public_key: String,
     pub reality_short_id: String,
@@ -349,6 +353,8 @@ fn default_profile(protocol: Protocol, name: &str) -> ParsedProfile {
         hy_obfs_password: String::new(),
         hy_pin: String::new(),
         hy_mport: String::new(),
+        tuic_udp_relay_mode: String::new(),
+        allow_insecure: false,
         reality_public_key: String::new(),
         reality_short_id: String::new(),
         reality_spider_x: String::new(),
@@ -895,6 +901,93 @@ fn parse_hysteria(body: &str, name: Option<String>) -> Result<ParsedProfile, Par
     Ok(profile)
 }
 
+fn parse_tuic(body: &str, name: Option<String>) -> Result<ParsedProfile, ParseError> {
+    let (authority, query) = body.split_once('?').unwrap_or((body, ""));
+    let (userinfo, endpoint) = authority
+        .split_once('@')
+        .ok_or_else(|| ParseError::Syntax("TUIC link missing userinfo@host".into()))?;
+    let (uuid_raw, pass_raw) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let uuid = percent_decode(uuid_raw).trim().to_string();
+    let password = percent_decode(pass_raw);
+    if uuid.is_empty() {
+        return Err(ParseError::Syntax("TUIC link missing uuid".into()));
+    }
+    let endpoint = endpoint.trim_end_matches('/');
+    let (address, port) = split_endpoint(endpoint, 443)?;
+    let mut profile = default_profile(Protocol::Tuic, &name.unwrap_or_else(|| "TUIC".into()));
+    profile.address = address.clone();
+    profile.port = port;
+    profile.credential = uuid;
+    profile.password = password;
+    profile.network = "tcp".into();
+    profile.security = "tls".into();
+    profile.sni = address;
+    profile.alpn = vec!["h3".into()];
+    profile.tuic_udp_relay_mode = "native".into();
+
+    let params = query_params(query);
+    if let Some(sni) = params.get("sni").filter(|s| !s.is_empty()) {
+        profile.sni = sni.clone();
+    }
+    if let Some(alpn) = params.get("alpn").filter(|s| !s.is_empty()) {
+        let parsed: Vec<String> = alpn
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            profile.alpn = parsed;
+        }
+    }
+    if let Some(mode) = params
+        .get("udp_relay_mode")
+        .or_else(|| params.get("udprelaymode"))
+        .filter(|s| !s.is_empty())
+    {
+        profile.tuic_udp_relay_mode = mode.to_ascii_lowercase();
+    }
+    if let Some(ins) = params
+        .get("allow_insecure")
+        .or_else(|| params.get("allowinsecure"))
+        .or_else(|| params.get("insecure"))
+    {
+        profile.allow_insecure = matches!(ins.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+    }
+    Ok(profile)
+}
+
+fn parse_anytls(body: &str, name: Option<String>) -> Result<ParsedProfile, ParseError> {
+    let (authority, query) = body.split_once('?').unwrap_or((body, ""));
+    let (pass_raw, endpoint) = authority
+        .split_once('@')
+        .ok_or_else(|| ParseError::Syntax("AnyTLS link missing password@host".into()))?;
+    let password = percent_decode(pass_raw);
+    if password.is_empty() {
+        return Err(ParseError::Syntax("AnyTLS link missing password".into()));
+    }
+    let endpoint = endpoint.trim_end_matches('/');
+    let (address, port) = split_endpoint(endpoint, 443)?;
+    let mut profile = default_profile(Protocol::AnyTls, &name.unwrap_or_else(|| "AnyTLS".into()));
+    profile.address = address.clone();
+    profile.port = port;
+    profile.password = password;
+    profile.network = "tcp".into();
+    profile.security = "tls".into();
+    profile.sni = address;
+
+    let params = query_params(query);
+    apply_stream_params(&mut profile, &params);
+    if let Some(ins) = params
+        .get("insecure")
+        .or_else(|| params.get("allow_insecure"))
+        .or_else(|| params.get("allowinsecure"))
+    {
+        profile.allow_insecure = matches!(ins.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+    }
+    Ok(profile)
+}
+
 type WgFields = BTreeMap<String, Vec<String>>;
 
 /// Parses the key/value sections of a wg-quick configuration. Unknown keys
@@ -1202,6 +1295,8 @@ pub fn parse_link(raw: &str) -> Result<ParsedProfile, ParseError> {
         "http" => parse_http(body, name, false),
         "https" => parse_http(body, name, true),
         "hysteria" | "hysteria2" | "hy2" => parse_hysteria(body, name),
+        "tuic" | "tuic5" => parse_tuic(body, name),
+        "anytls" => parse_anytls(body, name),
         "wireguard" | "wg" | "awg" | "amneziawg" => parse_wireguard(body, name),
         other => Err(ParseError::Unsupported(other.to_string())),
     }
@@ -1676,6 +1771,53 @@ pub fn encode_share_link(p: &ParsedProfile) -> String {
             }
             let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
             format!("hysteria2://{}@{endpoint}{q}{frag}", percent_encode(&p.credential))
+        }
+        Protocol::Tuic => {
+            let mut params = Vec::new();
+            if !p.sni.is_empty() {
+                params.push(format!("sni={}", percent_encode(&p.sni)));
+            }
+            if !p.alpn.is_empty() {
+                params.push(format!("alpn={}", percent_encode(&p.alpn.join(","))));
+            }
+            if !p.tuic_udp_relay_mode.is_empty() {
+                params.push(format!("udp_relay_mode={}", percent_encode(&p.tuic_udp_relay_mode)));
+            }
+            if p.allow_insecure {
+                params.push("allow_insecure=1".to_string());
+            }
+            let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+            format!(
+                "tuic://{}:{}@{endpoint}{q}{frag}",
+                percent_encode(&p.credential),
+                percent_encode(&p.password)
+            )
+        }
+        Protocol::AnyTls => {
+            let mut params = Vec::new();
+            if !p.sni.is_empty() {
+                params.push(format!("sni={}", percent_encode(&p.sni)));
+            }
+            if !p.fingerprint.is_empty() {
+                params.push(format!("fp={}", percent_encode(&p.fingerprint)));
+            }
+            if !p.alpn.is_empty() {
+                params.push(format!("alpn={}", percent_encode(&p.alpn.join(","))));
+            }
+            if p.security == "reality" {
+                params.push("security=reality".to_string());
+                if !p.reality_public_key.is_empty() {
+                    params.push(format!("pbk={}", percent_encode(&p.reality_public_key)));
+                }
+                if !p.reality_short_id.is_empty() {
+                    params.push(format!("sid={}", percent_encode(&p.reality_short_id)));
+                }
+            }
+            if p.allow_insecure {
+                params.push("insecure=1".to_string());
+            }
+            let q = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+            format!("anytls://{}@{endpoint}{q}{frag}", percent_encode(&p.password))
         }
         Protocol::Wireguard => {
             let wg = p.wireguard.clone().unwrap_or_default();

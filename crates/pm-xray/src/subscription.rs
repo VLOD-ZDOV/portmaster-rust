@@ -49,6 +49,7 @@ const KNOWN_SCHEMES: &[&str] = &[
     "socks5://",
     "socks://",
     "tuic://",
+    "anytls://",
     "https://",
     "http://",
 ];
@@ -486,6 +487,40 @@ fn parse_outbound_object(
                     out.push(link);
                 }
             }
+            "tuic" => {
+                let uuid = ob_map.get("uuid").and_then(|v| v.as_str()).unwrap_or_default();
+                let password = ob_map.get("password").and_then(|v| v.as_str()).unwrap_or_default();
+                if uuid.is_empty() { return; }
+                let tls = ob_map.get("tls");
+                let sni = tls.and_then(|t| t.get("server_name")).and_then(|v| v.as_str()).unwrap_or(server);
+                let mut q = vec![format!("sni={sni}")];
+                if let Some(mode) = ob_map.get("udp_relay_mode").and_then(|v| v.as_str()) {
+                    q.push(format!("udp_relay_mode={mode}"));
+                }
+                if tls.and_then(|t| t.get("insecure")).and_then(|v| v.as_bool()).unwrap_or(false) {
+                    q.push("allow_insecure=1".to_string());
+                }
+                let link = format!("tuic://{uuid}:{password}@{server}:{port}?{}#{}", q.join("&"), url_encode(final_tag));
+                if !seen.contains(&link) {
+                    seen.insert(link.clone());
+                    out.push(link);
+                }
+            }
+            "anytls" => {
+                let password = ob_map.get("password").and_then(|v| v.as_str()).unwrap_or_default();
+                if password.is_empty() { return; }
+                let tls = ob_map.get("tls");
+                let sni = tls.and_then(|t| t.get("server_name")).and_then(|v| v.as_str()).unwrap_or(server);
+                let mut q = vec![format!("sni={sni}")];
+                if tls.and_then(|t| t.get("insecure")).and_then(|v| v.as_bool()).unwrap_or(false) {
+                    q.push("insecure=1".to_string());
+                }
+                let link = format!("anytls://{password}@{server}:{port}?{}#{}", q.join("&"), url_encode(final_tag));
+                if !seen.contains(&link) {
+                    seen.insert(link.clone());
+                    out.push(link);
+                }
+            }
             "trojan" => {
                 let password = ob_map.get("password").and_then(|v| v.as_str()).unwrap_or_default();
                 let sni = ob_map
@@ -719,6 +754,41 @@ fn parse_outbound_object(
                 let final_tag = if tag.is_empty() { address } else { tag };
                 let auth_prefix = if auth.is_empty() { String::new() } else { format!("{auth}@") };
                 let link = format!("hysteria2://{auth_prefix}{address}:{port}/?sni={sni}#{}", url_encode(final_tag));
+                if !seen.contains(&link) {
+                    seen.insert(link.clone());
+                    out.push(link);
+                }
+            }
+            "tuic" => {
+                let address = settings.and_then(|s| s.get("address")).and_then(|v| v.as_str()).unwrap_or_default();
+                let port = settings.and_then(|s| s.get("port")).and_then(|v| v.as_u64()).unwrap_or(443);
+                let uuid = settings.and_then(|s| s.get("uuid")).and_then(|v| v.as_str()).unwrap_or_default();
+                let password = settings.and_then(|s| s.get("password")).and_then(|v| v.as_str()).unwrap_or_default();
+                if address.is_empty() || uuid.is_empty() { return; }
+                let sni = ss
+                    .and_then(|s| s.get("tlsSettings"))
+                    .and_then(|t| t.get("serverName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(address);
+                let final_tag = if tag.is_empty() { address } else { tag };
+                let link = format!("tuic://{uuid}:{password}@{address}:{port}?sni={sni}#{}", url_encode(final_tag));
+                if !seen.contains(&link) {
+                    seen.insert(link.clone());
+                    out.push(link);
+                }
+            }
+            "anytls" => {
+                let address = settings.and_then(|s| s.get("address")).and_then(|v| v.as_str()).unwrap_or_default();
+                let port = settings.and_then(|s| s.get("port")).and_then(|v| v.as_u64()).unwrap_or(443);
+                let password = settings.and_then(|s| s.get("password")).and_then(|v| v.as_str()).unwrap_or_default();
+                if address.is_empty() || password.is_empty() { return; }
+                let sni = ss
+                    .and_then(|s| s.get("tlsSettings"))
+                    .and_then(|t| t.get("serverName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(address);
+                let final_tag = if tag.is_empty() { address } else { tag };
+                let link = format!("anytls://{password}@{address}:{port}?sni={sni}#{}", url_encode(final_tag));
                 if !seen.contains(&link) {
                     seen.insert(link.clone());
                     out.push(link);

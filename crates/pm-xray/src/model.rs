@@ -25,6 +25,10 @@ pub enum Protocol {
     /// protocol name is `hysteria`, version 2.
     #[serde(rename = "hysteria", alias = "hysteria2", alias = "hy2")]
     Hysteria2,
+    #[serde(rename = "tuic", alias = "tuic5")]
+    Tuic,
+    #[serde(rename = "anytls")]
+    AnyTls,
     Wireguard,
     #[default]
     Unknown,
@@ -41,6 +45,8 @@ impl Protocol {
             Protocol::Socks => "socks",
             Protocol::Http => "http",
             Protocol::Hysteria2 => "hysteria",
+            Protocol::Tuic => "tuic",
+            Protocol::AnyTls => "anytls",
             Protocol::Wireguard => "wireguard",
             Protocol::Unknown => "unknown",
         }
@@ -56,6 +62,8 @@ impl Protocol {
             "socks" | "socks5" | "socks5h" => Protocol::Socks,
             "http" | "https" => Protocol::Http,
             "hysteria" | "hysteria2" | "hy2" => Protocol::Hysteria2,
+            "tuic" | "tuic5" => Protocol::Tuic,
+            "anytls" => Protocol::AnyTls,
             "wireguard" | "wg" => Protocol::Wireguard,
             _ => Protocol::Unknown,
         }

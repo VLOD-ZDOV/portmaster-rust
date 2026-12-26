@@ -239,7 +239,7 @@ Rectangle {
                             Flow {
                                 Layout.fillWidth: true; spacing: 4
                                 Repeater {
-                                    model: ["vless", "trojan", "vmess", "shadowsocks", "hysteria", "wireguard", "socks", "http"]
+                                    model: ["vless", "trojan", "vmess", "shadowsocks", "hysteria", "tuic", "anytls", "wireguard", "socks", "http"]
                                     delegate: Rectangle {
                                         height: 26; radius: 4; implicitWidth: pL.implicitWidth + 10
                                         color: modal.protoVal === modelData ? "#1c3354" : "#222329"
@@ -279,9 +279,11 @@ Rectangle {
                             Label {
                                 text: (modal.protoVal === "socks" || modal.protoVal === "http")
                                       ? (pm.isRu ? "Логин (пусто = без изменений)" : "Username (blank = keep)")
-                                      : (modal.protoVal === "wireguard"
-                                         ? (pm.isRu ? "Новый PrivateKey (пусто = сохранить)" : "New PrivateKey (blank = keep)")
-                                         : (pm.isRu ? "Новый UUID / Пароль (оставьте пустым, чтобы сохранить текущий)" : "New UUID / Password (leave blank to keep current)"))
+                                      : (modal.protoVal === "tuic"
+                                         ? (pm.isRu ? "UUID (пусто = без изменений)" : "UUID (blank = keep)")
+                                         : (modal.protoVal === "wireguard"
+                                            ? (pm.isRu ? "Новый PrivateKey (пусто = сохранить)" : "New PrivateKey (blank = keep)")
+                                            : (pm.isRu ? "Новый UUID / Пароль (оставьте пустым, чтобы сохранить текущий)" : "New UUID / Password (leave blank to keep current)")))
                                 color: "#9e9ea6"; font.pixelSize: 10
                             }
                             TextField {
@@ -293,7 +295,7 @@ Rectangle {
                             }
                         }
                         ColumnLayout {
-                            visible: modal.protoVal === "socks" || modal.protoVal === "http"
+                            visible: modal.protoVal === "socks" || modal.protoVal === "http" || modal.protoVal === "tuic"
                             Layout.fillWidth: true; spacing: 3
                             Label {
                                 text: pm.isRu ? "Пароль (пусто = без изменений)" : "Password (blank = keep)"
@@ -1199,7 +1201,7 @@ Rectangle {
                         TextField {
                             Layout.fillWidth: true; height: 30
                             text: modal.newRuleInput; onTextChanged: modal.newRuleInput = text
-                            placeholderText: "- geoip:ru  /  + geosite:youtube  /  + example.com"
+                            placeholderText: "- geoip:ru  /  + geosite:youtube  /  + srs:geosite-ru.srs  /  + example.com"
                             placeholderTextColor: "#60606a"; color: "#ffffff"; font.pixelSize: 11; font.family: "monospace"
                             background: Rectangle { color: "#121214"; radius: 4; border.color: "#2c2e38" }
                             onAccepted: { modal.appendNodeRule(modal.newRuleInput); modal.newRuleInput = "" }
