@@ -489,7 +489,7 @@ Rectangle {
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scoutFilter = (root.scoutFilter === "blocked" ? "all" : "blocked") }
             }
             Label {
-                text: (root.scoutFilter !== "all" || root.scoutSearch !== "") ? (scoutAppsModel.count + "/" + pm.activeApps.length) : scoutAppsModel.count
+                text: (root.scoutFilter !== "all" || root.scoutSearch !== "") ? (scoutAppsModel.count + "/" + pm.activeAppsCount) : scoutAppsModel.count
                 color: "#cacad4"; font.pixelSize: 10; font.bold: true
             }
         }

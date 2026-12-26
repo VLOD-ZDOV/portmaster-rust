@@ -1034,6 +1034,7 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
         m_hideGraphs = qs.value(QStringLiteral("hideGraphs"), false).toBool();
         m_entriesPerPage = qs.value(QStringLiteral("entriesPerPage"), 50).toInt();
         m_sidebarWidth = qBound(250, qs.value(QStringLiteral("sidebarWidth"), 320).toInt(), 560);
+        m_sideDashOpen = qs.value(QStringLiteral("sideDashOpen"), false).toBool();
     }
     m_connModel->setPageSize(m_entriesPerPage);
     loadI18nCatalog();
@@ -1542,8 +1543,11 @@ QIcon PortmasterBackend::loadTrayShieldIcon(const QString& colorName) const {
 #endif
     }
     const QString variant = useDarkGlyph ? QStringLiteral("dark") : QStringLiteral("light");
-    const QString resPath = QStringLiteral(":/qt/qml/Portmaster/icons/pm_%1_%2_64.png").arg(variant, colorName);
-    QIcon icon(resPath);
+    QIcon icon;
+    const QString res64 = QStringLiteral(":/qt/qml/Portmaster/icons/pm_%1_%2_64.png").arg(variant, colorName);
+    const QString res128 = QStringLiteral(":/qt/qml/Portmaster/icons/pm_%1_%2_128.png").arg(variant, colorName);
+    if (QFile::exists(res64)) icon.addFile(res64, QSize(64, 64));
+    if (QFile::exists(res128)) icon.addFile(res128, QSize(128, 128));
     if (!icon.isNull()) return icon;
     if (colorName == QLatin1String("blue")) return buildShieldIcon(QColor(0x4e, 0x97, 0xfa));
     if (colorName == QLatin1String("green")) return buildShieldIcon(QColor(0x1d, 0xe9, 0x66));
@@ -2490,15 +2494,10 @@ void PortmasterBackend::rebuildAppsCache() {
     bool gSplit = globalSplit();
     bool blockedViaVpn = effectiveValue(QStringLiteral("xray/blockedAppsViaVpn")).toBool(false);
     bool spnEnabled = effectiveValue(QStringLiteral("spn/enable")).toBool(false);
-    const QVariantList prevActive = m_activeAppsCache;
-    const QVariantList prevOffline = m_offlineAppsCache;
-    const QVariantList prevAll = m_allAppsCache;
-    const int prevSideXray = m_sideXrayTotal;
-    const int prevSideDirect = m_sideDirectTotal;
-    const int prevSideBlocked = m_sideBlockedTotal;
     m_activeAppsCache.clear();
     m_offlineAppsCache.clear();
     m_allAppsCache.clear();
+    m_allAppsCache.reserve(m_profiles.size());
 
     // Single linear pass over connections so we avoid O(profiles * connections) scans.
     struct ConnAgg {
@@ -2743,10 +2742,9 @@ void PortmasterBackend::rebuildAppsCache() {
         if (sa != sb) return sa > sb;
         return ma.value(QStringLiteral("name")).toString().toLower() < mb.value(QStringLiteral("name")).toString().toLower();
     });
-    if (m_allAppsCache != prevAll || m_activeAppsCache != prevActive || m_offlineAppsCache != prevOffline
-        || m_sideXrayTotal != prevSideXray || m_sideDirectTotal != prevSideDirect || m_sideBlockedTotal != prevSideBlocked) {
+    {
         QVector<QVariantMap> byTraffic;
-        byTraffic.reserve(m_allAppsCache.size());
+        byTraffic.reserve(64);
         for (const QVariant& v : m_allAppsCache) {
             const QVariantMap m = v.toMap();
             const qint64 tot = m.value(QStringLiteral("rxBytes")).toLongLong() + m.value(QStringLiteral("txBytes")).toLongLong();
@@ -3806,6 +3804,13 @@ void PortmasterBackend::setSidebarWidth(int width) {
     if (m_sidebarWidth == clamped) return;
     m_sidebarWidth = clamped;
     if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("sidebarWidth"), m_sidebarWidth);
+    emit uiPrefsChanged();
+}
+
+void PortmasterBackend::setSideDashOpen(bool open) {
+    if (m_sideDashOpen == open) return;
+    m_sideDashOpen = open;
+    if (!m_demoMode) QSettings(QStringLiteral("portmaster"), QStringLiteral("qt-ui")).setValue(QStringLiteral("sideDashOpen"), m_sideDashOpen);
     emit uiPrefsChanged();
 }
 
@@ -5393,6 +5398,107 @@ void PortmasterBackend::checkUpdates() {
                     msg.isEmpty() ? (m_ru ? QStringLiteral("Не удалось проверить обновления.") : QStringLiteral("Update check failed.")) : msg,
                     true);
             }
+        });
+}
+
+QString PortmasterBackend::updateCommand() const {
+#ifdef Q_OS_WIN
+    return QStringLiteral("irm https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/patch-portmaster.ps1 | iex");
+#else
+    return QStringLiteral("curl -fsSL https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/patch-portmaster.sh | sudo bash");
+#endif
+}
+
+void PortmasterBackend::copyUpdateCommand() {
+    if (auto* cb = QGuiApplication::clipboard()) {
+        cb->setText(updateCommand());
+    }
+    emit toastMessage(QStringLiteral("Portmaster"),
+        m_ru ? QStringLiteral("Команда обновления скопирована в буфер обмена.")
+             : QStringLiteral("Update command copied to clipboard."),
+        false);
+}
+
+void PortmasterBackend::runSelfUpdate() {
+    if (m_demoMode) {
+        emit toastMessage(QStringLiteral("Portmaster"),
+            m_ru ? QStringLiteral("Самообновление недоступно в демо-режиме.") : QStringLiteral("Self-update is unavailable in demo mode."),
+            true);
+        return;
+    }
+    m_api->httpPost(QStringLiteral("/api/v1/updates/apply"), "{}", QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            if (code == 200) {
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    m_ru ? QStringLiteral("Обновление запущено в фоне! Сервис перезапустится автоматически.")
+                         : QStringLiteral("Update started in background! Service will restart automatically."),
+                    false);
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    msg.isEmpty() ? (m_ru ? QStringLiteral("Не удалось запустить обновление.") : QStringLiteral("Failed to start update.")) : msg,
+                    true);
+            }
+        });
+}
+
+void PortmasterBackend::previewStaleProfiles(int staleDays, bool missingExe, bool keepCustom) {
+    if (m_demoMode || m_cleanupBusy) return;
+    m_cleanupBusy = true;
+    emit cleanupChanged();
+    const QJsonObject payload{
+        {QStringLiteral("dryRun"), true},
+        {QStringLiteral("staleDays"), qMax(0, staleDays)},
+        {QStringLiteral("missingExecutable"), missingExe},
+        {QStringLiteral("keepWithCustomRules"), keepCustom},
+    };
+    m_api->httpPost(QStringLiteral("/api/v1/profiles/cleanup"),
+        QJsonDocument(payload).toJson(QJsonDocument::Compact),
+        QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            m_cleanupBusy = false;
+            if (code == 200) {
+                m_cleanupPreview = QJsonDocument::fromJson(resp).object().toVariantMap();
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    msg.isEmpty() ? (m_ru ? QStringLiteral("Ошибка сканирования профилей.") : QStringLiteral("Profile scan failed.")) : msg,
+                    true);
+            }
+            emit cleanupChanged();
+        });
+}
+
+void PortmasterBackend::cleanupStaleProfiles(int staleDays, bool missingExe, bool keepCustom) {
+    if (m_demoMode || m_cleanupBusy) return;
+    m_cleanupBusy = true;
+    emit cleanupChanged();
+    const QJsonObject payload{
+        {QStringLiteral("dryRun"), false},
+        {QStringLiteral("staleDays"), qMax(0, staleDays)},
+        {QStringLiteral("missingExecutable"), missingExe},
+        {QStringLiteral("keepWithCustomRules"), keepCustom},
+    };
+    m_api->httpPost(QStringLiteral("/api/v1/profiles/cleanup"),
+        QJsonDocument(payload).toJson(QJsonDocument::Compact),
+        QStringLiteral("application/json"),
+        [this](int code, const QByteArray& resp, const QString& netErr) {
+            m_cleanupBusy = false;
+            if (code == 200) {
+                const QVariantMap res = QJsonDocument::fromJson(resp).object().toVariantMap();
+                m_cleanupPreview = res;
+                const int delCount = res.value(QStringLiteral("deleted")).toInt();
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    m_ru ? QStringLiteral("Удалено устаревших профилей: %1").arg(delCount)
+                         : QStringLiteral("Deleted %1 stale profiles").arg(delCount),
+                    false);
+            } else {
+                const QString msg = extractApiErrorMsg(resp, netErr);
+                emit toastMessage(QStringLiteral("Portmaster"),
+                    msg.isEmpty() ? (m_ru ? QStringLiteral("Ошибка очистки профилей.") : QStringLiteral("Profile cleanup failed.")) : msg,
+                    true);
+            }
+            emit cleanupChanged();
         });
 }
 

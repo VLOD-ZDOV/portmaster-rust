@@ -658,9 +658,18 @@ impl Updater {
     }
 
     fn notify_github_update(&self, latest: &str, current: &str, html_url: &str) {
+        let repo = self
+            .config()
+            .github_repo
+            .unwrap_or_else(|| "VLOD-ZDOV/portmaster-rust".to_string());
+        let cmd = if cfg!(windows) {
+            format!("irm https://raw.githubusercontent.com/{repo}/main/scripts/patch-portmaster.ps1 | iex")
+        } else {
+            format!("curl -fsSL https://raw.githubusercontent.com/{repo}/main/scripts/patch-portmaster.sh | sudo bash")
+        };
         let msg = format!(
-            "Portmaster-Rust {} доступен на GitHub (текущая: {}). Нажмите «Открыть релиз» для просмотра и установки.",
-            latest, current
+            "Доступно обновление Portmaster-Rust {} (текущая: {}). Команда обновления: {}",
+            latest, current, cmd
         );
         let notif = Notification::info(
             UPDATE_AVAILABLE_NOTIFICATION_ID,

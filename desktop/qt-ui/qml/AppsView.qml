@@ -16,6 +16,10 @@ Item {
     property bool showCreateDrawer: false
     property bool showImportDrawer: false
     property bool showMergeDrawer: false
+    property bool showCleanupDrawer: false
+    property int cleanupDays: 90
+    property bool cleanupMissingExe: true
+    property bool cleanupKeepCustom: false
 
     function toggleSelected(k) {
         var next = Object.assign({}, selectedKeys)
@@ -252,7 +256,7 @@ Item {
                 implicitWidth: totalLbl.implicitWidth + 16
                 Label {
                     id: totalLbl; anchors.centerIn: parent
-                    text: (pm.allApps || []).length
+                    text: pm.allAppsCount
                     color: "#9e9ea6"; font.pixelSize: 11
                 }
             }
@@ -343,6 +347,30 @@ Item {
                         var keys = root.selectedKeyList()
                         for (var i = 0; i < keys.length; i++) pm.deleteProfile(keys[i])
                         root.clearSelection()
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 30; radius: 4
+                color: root.showCleanupDrawer ? "#3b2714" : (pm.theme.card || "#1e1e22")
+                border.color: root.showCleanupDrawer ? "#f59e0b" : (pm.theme.border || "#323238")
+                implicitWidth: clnLbl.implicitWidth + 14
+                Label {
+                    id: clnLbl; anchors.centerIn: parent
+                    text: pm.isRu ? "Очистить старые" : "Clean Stale"
+                    color: root.showCleanupDrawer ? "#ffd180" : "#f5b864"; font.pixelSize: 10; font.bold: true
+                }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        root.showCleanupDrawer = !root.showCleanupDrawer
+                        root.showCreateDrawer = false
+                        root.showImportDrawer = false
+                        root.showMergeDrawer = false
+                        if (root.showCleanupDrawer) {
+                            pm.previewStaleProfiles(root.cleanupDays, root.cleanupMissingExe, root.cleanupKeepCustom)
+                        }
                     }
                 }
             }
@@ -450,6 +478,134 @@ Item {
                         color: "#89b7ff"; font.pixelSize: 10; font.bold: true
                     }
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openNetworkSettings() }
+                }
+            }
+        }
+
+        // Inline Stale Profiles Cleanup Drawer
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: cleanupCol.implicitHeight + 20
+            radius: 6
+            color: pm.theme.surface || "#1b1c22"
+            border.color: "#f59e0b"
+            visible: root.showCleanupDrawer
+            ColumnLayout {
+                id: cleanupCol
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Label {
+                        text: pm.isRu ? "Очистка устаревших профилей:" : "Clean stale profiles:"
+                        color: "#ffffff"; font.pixelSize: 11; font.bold: true
+                    }
+                    Label {
+                        text: pm.isRu ? "Старше (дней):" : "Older than (days):"
+                        color: "#bdbdc6"; font.pixelSize: 11
+                    }
+                    TextField {
+                        id: clnDaysField
+                        Layout.preferredWidth: 58
+                        height: 26
+                        text: "" + root.cleanupDays
+                        inputMethodHints: Qt.ImhDigitsOnly
+                        color: "#ffffff"; font.pixelSize: 11
+                        horizontalAlignment: Text.AlignHCenter
+                        background: Rectangle { color: "#121213"; border.color: "#32323a"; radius: 4 }
+                        onEditingFinished: {
+                            var v = parseInt(text)
+                            if (isNaN(v) || v < 0) v = 0
+                            root.cleanupDays = v
+                            text = "" + v
+                            pm.previewStaleProfiles(root.cleanupDays, root.cleanupMissingExe, root.cleanupKeepCustom)
+                        }
+                    }
+                    Repeater {
+                        model: [ 30, 60, 90, 180 ]
+                        delegate: Rectangle {
+                            height: 24; radius: 4
+                            color: root.cleanupDays === modelData ? "#3b2714" : "#202025"
+                            border.color: root.cleanupDays === modelData ? "#f59e0b" : "#32323a"
+                            implicitWidth: pDayLbl.implicitWidth + 12
+                            Label { id: pDayLbl; anchors.centerIn: parent; text: modelData + (pm.isRu ? "д" : "d"); color: "#ffffff"; font.pixelSize: 10 }
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    root.cleanupDays = modelData
+                                    clnDaysField.text = "" + modelData
+                                    pm.previewStaleProfiles(root.cleanupDays, root.cleanupMissingExe, root.cleanupKeepCustom)
+                                }
+                            }
+                        }
+                    }
+                    PmCheckBox {
+                        text: pm.isRu ? "Нет файла на диске" : "Missing executable"
+                        checked: root.cleanupMissingExe
+                        onToggled: {
+                            root.cleanupMissingExe = checked
+                            pm.previewStaleProfiles(root.cleanupDays, root.cleanupMissingExe, root.cleanupKeepCustom)
+                        }
+                    }
+                    PmCheckBox {
+                        text: pm.isRu ? "Хранить со своими правилами" : "Keep custom rules"
+                        checked: root.cleanupKeepCustom
+                        onToggled: {
+                            root.cleanupKeepCustom = checked
+                            pm.previewStaleProfiles(root.cleanupDays, root.cleanupMissingExe, root.cleanupKeepCustom)
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Label {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        color: "#d4d4dc"; font.pixelSize: 11
+                        text: {
+                            if (pm.cleanupBusy) return pm.isRu ? "Сканирование профилей..." : "Scanning profiles..."
+                            var r = pm.cleanupPreview || {}
+                            if (r.matched === undefined) return pm.isRu ? "Нажмите «Проверить» для подсчёта." : "Click Preview to scan."
+                            if (pm.isRu) {
+                                return "Найдено к удалению: " + r.matched + " из " + r.totalLocal
+                                    + " (нет файла: " + r.missingExecutable + ", неактивных > " + r.staleDays + " дн.: " + r.staleInactive + ")"
+                            }
+                            return "Matched: " + r.matched + " of " + r.totalLocal
+                                + " (missing exe: " + r.missingExecutable + ", inactive > " + r.staleDays + "d: " + r.staleInactive + ")"
+                        }
+                    }
+                    Rectangle {
+                        height: 28; radius: 4; color: "#1c2a3f"; border.color: "#4e97fa"
+                        implicitWidth: scanLbl.implicitWidth + 16
+                        Label { id: scanLbl; anchors.centerIn: parent; text: pm.isRu ? "Проверить" : "Preview"; color: "#ffffff"; font.pixelSize: 11 }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: pm.previewStaleProfiles(root.cleanupDays, root.cleanupMissingExe, root.cleanupKeepCustom)
+                        }
+                    }
+                    Rectangle {
+                        height: 28; radius: 4
+                        property int mCount: (pm.cleanupPreview && pm.cleanupPreview.matched) ? pm.cleanupPreview.matched : 0
+                        color: mCount > 0 && !pm.cleanupBusy ? "#7a1c1c" : "#2a2020"
+                        border.color: mCount > 0 ? "#e01d1d" : "#443232"
+                        implicitWidth: doClnLbl.implicitWidth + 18
+                        Label {
+                            id: doClnLbl; anchors.centerIn: parent
+                            text: pm.isRu ? ("Удалить (" + parent.mCount + ")") : ("Delete (" + parent.mCount + ")")
+                            color: parent.mCount > 0 ? "#ffffff" : "#888890"; font.pixelSize: 11; font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            enabled: parent.mCount > 0 && !pm.cleanupBusy
+                            onClicked: pm.cleanupStaleProfiles(root.cleanupDays, root.cleanupMissingExe, root.cleanupKeepCustom)
+                        }
+                    }
                 }
             }
         }

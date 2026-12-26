@@ -249,6 +249,11 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(bool onlyNowApps READ onlyNowApps WRITE setOnlyNowApps NOTIFY appsChanged)
     Q_PROPERTY(QVariantList offlineApps READ offlineApps NOTIFY appsChanged)
     Q_PROPERTY(QVariantList allApps READ allApps NOTIFY appsChanged)
+    Q_PROPERTY(int allAppsCount READ allAppsCount NOTIFY appsChanged)
+    Q_PROPERTY(int activeAppsCount READ activeAppsCount NOTIFY appsChanged)
+    Q_PROPERTY(QVariantMap cleanupPreview READ cleanupPreview NOTIFY cleanupChanged)
+    Q_PROPERTY(bool cleanupBusy READ cleanupBusy NOTIFY cleanupChanged)
+    Q_PROPERTY(QString updateCommand READ updateCommand CONSTANT)
     Q_PROPERTY(QVariantMap selectedApp READ selectedApp NOTIFY selectedAppChanged)
     Q_PROPERTY(QVariantList selectedAppConnections READ selectedAppConnections NOTIFY selectedAppChanged)
     Q_PROPERTY(QVariantList selectedAppSettings READ selectedAppSettings NOTIFY selectedAppChanged)
@@ -332,6 +337,7 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(bool hideGraphs READ hideGraphs WRITE setHideGraphs NOTIFY uiPrefsChanged)
     Q_PROPERTY(int entriesPerPage READ entriesPerPage WRITE setEntriesPerPage NOTIFY uiPrefsChanged)
     Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY uiPrefsChanged)
+    Q_PROPERTY(bool sideDashOpen READ sideDashOpen WRITE setSideDashOpen NOTIFY uiPrefsChanged)
 
 public:
     explicit PortmasterBackend(bool startBackground = false, bool withTray = true, bool demoMode = false, QObject* parent = nullptr);
@@ -374,6 +380,11 @@ public:
     Q_INVOKABLE void setOnlyNowApps(bool onlyNow);
     QVariantList offlineApps() const { return m_offlineAppsCache; }
     QVariantList allApps() const { return m_allAppsCache; }
+    int allAppsCount() const { return m_allAppsCache.size(); }
+    int activeAppsCount() const { return m_activeAppsCache.size(); }
+    QVariantMap cleanupPreview() const { return m_cleanupPreview; }
+    bool cleanupBusy() const { return m_cleanupBusy; }
+    QString updateCommand() const;
     QVariantMap selectedApp() const { return m_selectedAppMap; }
     QVariantList selectedAppConnections() const { return m_selectedAppConns; }
     QVariantList selectedAppSettings() const { return m_selectedAppSettings; }
@@ -508,6 +519,8 @@ public:
     Q_INVOKABLE void setEntriesPerPage(int size);
     int sidebarWidth() const { return m_sidebarWidth; }
     Q_INVOKABLE void setSidebarWidth(int width);
+    bool sideDashOpen() const { return m_sideDashOpen; }
+    Q_INVOKABLE void setSideDashOpen(bool open);
     Q_INVOKABLE void clearHistory();
     Q_INVOKABLE void setHistoryLimit(int limit);
     Q_INVOKABLE void refreshHistory();
@@ -588,6 +601,10 @@ public:
     Q_INVOKABLE void resumeProtection();
     Q_INVOKABLE void clearDnsCache();
     Q_INVOKABLE void checkUpdates();
+    Q_INVOKABLE void copyUpdateCommand();
+    Q_INVOKABLE void runSelfUpdate();
+    Q_INVOKABLE void previewStaleProfiles(int staleDays, bool missingExe, bool keepCustom);
+    Q_INVOKABLE void cleanupStaleProfiles(int staleDays, bool missingExe, bool keepCustom);
     Q_INVOKABLE void restartCore();
     Q_INVOKABLE void shutdownCore();
     Q_INVOKABLE void quitApp();
@@ -623,6 +640,7 @@ signals:
     void modalChanged();
     void themeChanged();
     void uiPrefsChanged();
+    void cleanupChanged();
     void showWindowRequested();
     void toastMessage(const QString& title, const QString& body, bool isError);
 
@@ -840,4 +858,7 @@ private:
     bool m_hideGraphs = false;
     int m_entriesPerPage = 50;
     int m_sidebarWidth = 320;
+    bool m_sideDashOpen = false;
+    QVariantMap m_cleanupPreview;
+    bool m_cleanupBusy = false;
 };

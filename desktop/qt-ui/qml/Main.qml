@@ -14,7 +14,7 @@ ApplicationWindow {
 
     property string currentPage: "apps" // "apps" | "appDetail" | "monitor" | "xray" | "settings"
     property string returnPage: "apps"
-    property bool sideDashOpen: false
+    property bool sideDashOpen: pm.sideDashOpen
     property string toastBanner: ""
     property bool toastErr: false
     property string rbTargetType: "" // "node" | "globalXray" | "appEndpoints" | "appSetting" | "globalSetting"
@@ -71,7 +71,7 @@ ApplicationWindow {
                 if (page !== "appDetail") pm.selectApp("")
                 win.currentPage = page
             }
-            onToggleSideDash: win.sideDashOpen = !win.sideDashOpen
+            onToggleSideDash: pm.setSideDashOpen(!pm.sideDashOpen)
         }
 
         SideDash {

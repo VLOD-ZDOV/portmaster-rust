@@ -397,7 +397,7 @@ Item {
 
                 MiniStatCard {
                     label: pm.isRu ? "Активные приложения" : "Active Apps"
-                    val: "" + pm.activeApps.length
+                    val: "" + pm.activeAppsCount
                     hint: pm.isRu ? "Фильтр активных программ" : "View active apps"
                     accent: "#4e97fa"
                     onStatClicked: root.openAppsActive()

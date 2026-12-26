@@ -277,16 +277,19 @@ pub fn build_flavors_report(
     );
 
     let webkit_runs_rust = active_flavor == "rust-wasm";
-    let (angular_live_pss, angular_live_rss, angular_procs) = if !webkit_runs_rust && webkit_live.count > 0 {
-        (webkit_live.effective_mb(), webkit_live.rss_mb(), webkit_live.count)
-    } else {
-        (None, None, 0)
-    };
-    let (rust_live_pss, rust_live_rss, rust_procs) = if webkit_runs_rust && webkit_live.count > 0 {
-        (webkit_live.effective_mb(), webkit_live.rss_mb(), webkit_live.count)
-    } else {
-        (None, None, 0)
-    };
+    // Do not attribute Tauri tray / WebKit memory to Angular when Angular is uninstalled.
+    let (angular_live_pss, angular_live_rss, angular_procs) =
+        if angular_installed && !webkit_runs_rust && webkit_live.count > 0 {
+            (webkit_live.effective_mb(), webkit_live.rss_mb(), webkit_live.count)
+        } else {
+            (None, None, 0)
+        };
+    let (rust_live_pss, rust_live_rss, rust_procs) =
+        if rust_installed && webkit_runs_rust && webkit_live.count > 0 {
+            (webkit_live.effective_mb(), webkit_live.rss_mb(), webkit_live.count)
+        } else {
+            (None, None, 0)
+        };
 
     UiFlavorsReport {
         active_flavor: active_flavor.clone(),

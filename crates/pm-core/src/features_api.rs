@@ -651,5 +651,265 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
         }),
     )?;
 
+    // ------------------------------------------------------------------
+    // 5. Stale / missing-executable application profiles cleanup
+    // ------------------------------------------------------------------
+    let cl_db = Arc::clone(&deps.databases);
+    let cl_profs = Arc::clone(&deps.profiles);
+    api.register_endpoint(
+        Endpoint::new(
+            "profiles/cleanup",
+            "Cleanup Stale Profiles",
+            "Previews or deletes local application profiles whose executable no longer exists or that have been inactive for longer than staleDays.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |req| {
+            let body: Value = req.body_json().unwrap_or_else(|_| json!({}));
+            let dry_run = body.get("dryRun").and_then(Value::as_bool).unwrap_or(true);
+            let missing_executable = body
+                .get("missingExecutable")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let stale_days = body
+                .get("staleDays")
+                .and_then(Value::as_u64)
+                .unwrap_or(90);
+            let keep_custom = body
+                .get("keepWithCustomRules")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let stale_cutoff = if stale_days > 0 {
+                now.saturating_sub((stale_days as i64).saturating_mul(86_400))
+            } else {
+                0
+            };
+
+            // Collect last activity timestamps and active profile IDs from connection history.
+            let mut last_seen: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            let mut active_profiles: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let net_db = cl_db.interface(Options::default());
+            if let Ok(records) = net_db.query(&Query::new("network:tree/")) {
+                for rec in records {
+                    let Ok(val) = serde_json::from_slice::<Value>(&rec.data) else {
+                        continue;
+                    };
+                    let raw_prof = val
+                        .get("Profile")
+                        .or_else(|| val.get("profile"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if raw_prof.is_empty() {
+                        continue;
+                    }
+                    let id = raw_prof
+                        .strip_prefix("core:profiles/local/")
+                        .or_else(|| raw_prof.strip_prefix("local/"))
+                        .unwrap_or(raw_prof)
+                        .to_string();
+                    let started = val
+                        .get("Started")
+                        .or_else(|| val.get("started"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let ended = val
+                        .get("Ended")
+                        .or_else(|| val.get("ended"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    if ended == 0 {
+                        active_profiles.insert(id.clone());
+                    }
+                    let ts = ended.max(started);
+                    let entry = last_seen.entry(id).or_insert(0);
+                    if ts > *entry {
+                        *entry = ts;
+                    }
+                }
+            }
+
+            let all_local = cl_profs
+                .store()
+                .all("local")
+                .map_err(|e| ApiError::Message(format!("list local profiles: {e}")))?;
+            let total_local = all_local.len();
+
+            let mut missing_count = 0usize;
+            let mut stale_count = 0usize;
+            let mut matched = 0usize;
+            let mut deleted = 0usize;
+            let mut errors = 0usize;
+
+            for prof in &all_local {
+                if prof.internal || prof.source != "local" {
+                    continue;
+                }
+                if active_profiles.contains(&prof.id) {
+                    continue;
+                }
+                if keep_custom && !prof.config.is_empty() {
+                    continue;
+                }
+
+                let exe_path = if !prof.linked_path.trim().is_empty() {
+                    Some(prof.linked_path.trim())
+                } else if !prof.presentation_path.trim().is_empty() {
+                    Some(prof.presentation_path.trim())
+                } else {
+                    None
+                };
+                let is_missing_exe = missing_executable
+                    && exe_path.is_some_and(|p| {
+                        let path = std::path::Path::new(p);
+                        path.is_absolute() && !path.exists()
+                    });
+
+                let seen_ts = last_seen.get(&prof.id).copied().unwrap_or(0);
+                let last_activity = seen_ts.max(prof.last_edited).max(prof.created);
+                let is_stale =
+                    stale_days > 0 && last_activity > 0 && last_activity < stale_cutoff;
+
+                if !is_missing_exe && !is_stale {
+                    continue;
+                }
+                matched += 1;
+                if is_missing_exe {
+                    missing_count += 1;
+                } else if is_stale {
+                    stale_count += 1;
+                }
+
+                if !dry_run {
+                    match cl_profs.store().delete(prof) {
+                        Ok(()) => deleted += 1,
+                        Err(e) => {
+                            errors += 1;
+                            tracing::warn!(profile = %prof.id, %e, "cleanup: failed to delete profile");
+                        }
+                    }
+                }
+            }
+
+            if !dry_run && deleted > 0 {
+                if let Err(e) = cl_profs.refresh() {
+                    tracing::warn!(%e, "cleanup: failed to refresh profiles cache");
+                }
+            }
+
+            serde_json::to_value(json!({
+                "dryRun": dry_run,
+                "totalLocal": total_local,
+                "matched": matched,
+                "missingExecutable": missing_count,
+                "staleInactive": stale_count,
+                "deleted": deleted,
+                "errors": errors,
+                "staleDays": stale_days,
+            }))
+            .map_err(ApiError::Json)
+        }),
+    )?;
+
+    // ------------------------------------------------------------------
+    // 6. Self-update command info and background patcher execution
+    // ------------------------------------------------------------------
+    let upd_cfg = Arc::clone(&deps.config);
+    api.register_endpoint(
+        Endpoint::new(
+            "updates/info",
+            "Update Command Info",
+            "Returns the current version, GitHub repository, and one-line self-update command.",
+        )
+        .with_read(PERMIT_USER)
+        .with_struct(move |_| {
+            let repo = upd_cfg.get_as_string(
+                crate::service::CFG_GITHUB_RELEASE_REPO,
+                "VLOD-ZDOV/portmaster-rust",
+            )();
+            let command = if cfg!(windows) {
+                format!(
+                    "irm https://raw.githubusercontent.com/{repo}/main/scripts/patch-portmaster.ps1 | iex"
+                )
+            } else {
+                format!(
+                    "curl -fsSL https://raw.githubusercontent.com/{repo}/main/scripts/patch-portmaster.sh | sudo bash"
+                )
+            };
+            serde_json::to_value(json!({
+                "currentVersion": crate::service::PORTMASTER_VERSION,
+                "repo": repo,
+                "updateCommand": command,
+                "releaseUrl": format!("https://github.com/{repo}/releases/latest"),
+            }))
+            .map_err(ApiError::Json)
+        }),
+    )?;
+
+    let apply_cfg = Arc::clone(&deps.config);
+    api.register_endpoint(
+        Endpoint::new(
+            "updates/apply",
+            "Run Self-Update",
+            "Downloads and runs the official fork patcher script in the background to update Portmaster.",
+        )
+        .with_write(PERMIT_ADMIN)
+        .with_write_method("POST")
+        .with_struct(move |_| {
+            let repo = apply_cfg.get_as_string(
+                crate::service::CFG_GITHUB_RELEASE_REPO,
+                "VLOD-ZDOV/portmaster-rust",
+            )();
+            // Allow only valid owner/repo characters so the URL cannot inject shell tokens.
+            let valid_repo = !repo.is_empty()
+                && repo.contains('/')
+                && repo
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'));
+            if !valid_repo {
+                return Err(ApiError::Message(format!("invalid github repo: {repo}")));
+            }
+
+            #[cfg(unix)]
+            {
+                let url = format!(
+                    "https://raw.githubusercontent.com/{repo}/main/scripts/patch-portmaster.sh"
+                );
+                let cmd_str = format!(
+                    "nohup bash -c 'curl -fsSL \"{url}\" | bash' >/tmp/portmaster-self-update.log 2>&1 &"
+                );
+                std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&cmd_str)
+                    .spawn()
+                    .map_err(|e| ApiError::Message(format!("spawn updater: {e}")))?;
+            }
+            #[cfg(windows)]
+            {
+                let url = format!(
+                    "https://raw.githubusercontent.com/{repo}/main/scripts/patch-portmaster.ps1"
+                );
+                let ps_cmd = format!("irm '{url}' | iex");
+                std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
+                    .spawn()
+                    .map_err(|e| ApiError::Message(format!("spawn updater: {e}")))?;
+            }
+
+            serde_json::to_value(json!({
+                "started": true,
+                "repo": repo,
+                "log": if cfg!(windows) { "" } else { "/tmp/portmaster-self-update.log" },
+            }))
+            .map_err(ApiError::Json)
+        }),
+    )?;
+
     Ok(())
 }

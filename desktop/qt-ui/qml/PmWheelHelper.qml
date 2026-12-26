@@ -8,8 +8,8 @@ Item {
                             : ((parent && parent.contentItem && parent.contentItem.contentY !== undefined)
                                ? parent.contentItem
                                : ((parent && parent.parent && parent.parent.contentY !== undefined) ? parent.parent : null))
-    property real stepSize: 168.0
-    property int animDuration: 95
+    property real stepSize: 185.0
+    property int animDuration: 110
     property real targetY: 0
     property real lastWheelMs: 0
     property int lastDir: 0
@@ -32,7 +32,7 @@ Item {
         target: helper.flickable
         property: "contentY"
         duration: helper.animDuration
-        easing.type: Easing.OutCubic
+        easing.type: Easing.OutQuint
     }
 
     WheelHandler {
@@ -75,15 +75,19 @@ Item {
 
             var dir = e.angleDelta.y > 0 ? -1 : 1
             var nowMs = Date.now()
-            if (nowMs - helper.lastWheelMs < 140 && dir === helper.lastDir) {
-                helper.streak = Math.min(4, helper.streak + 1)
+            var dt = nowMs - helper.lastWheelMs
+            if (dt < 180 && dir === helper.lastDir) {
+                // Rapid consecutive notches ramp acceleration smoothly up to 5x.
+                var ramp = dt < 65 ? 1.5 : (dt < 120 ? 1.0 : 0.6)
+                helper.streak = Math.min(10.0, helper.streak + ramp)
             } else {
                 helper.streak = 0
             }
             helper.lastWheelMs = nowMs
             helper.lastDir = dir
 
-            var boost = 1.0 + helper.streak * 0.25
+            var modBoost = (e.modifiers & Qt.ShiftModifier) ? 3.0 : 1.0
+            var boost = (1.0 + helper.streak * 0.4) * modBoost
             var step = (e.angleDelta.y / 120.0) * -helper.stepSize * boost
             var baseY = wheelAnim.running ? helper.targetY : f.contentY
             var nextY = Math.max(originY, Math.min(maxY, baseY + step))
@@ -94,6 +98,8 @@ Item {
             e.accepted = true
             if (f.cancelFlick) f.cancelFlick()
             helper.targetY = nextY
+            // Shorter duration during fast streaks keeps high-Hz scrolling snappy.
+            wheelAnim.duration = Math.round(Math.max(70, helper.animDuration - helper.streak * 3.5))
             wheelAnim.from = f.contentY
             wheelAnim.to = nextY
             wheelAnim.restart()

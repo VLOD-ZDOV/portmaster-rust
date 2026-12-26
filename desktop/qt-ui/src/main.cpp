@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QIcon>
 #include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -57,15 +58,28 @@ int main(int argc, char* argv[]) {
     if (!hwAccel || !screenshotDir.isEmpty()) {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     } else {
-        // Request native display VSync pacing (e.g. 165 Hz) when using GPU SceneGraph.
+        // Use threaded render loop and native display VSync pacing (e.g. 144/165 Hz) for smooth scrolling.
+        if (qEnvironmentVariableIsEmpty("QSG_RENDER_LOOP")) {
+            qputenv("QSG_RENDER_LOOP", "threaded");
+        }
         QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
         fmt.setSwapInterval(1);
+        fmt.setSwapBehavior(QSurfaceFormat::TripleBuffer);
         QSurfaceFormat::setDefaultFormat(fmt);
     }
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("portmaster-qt"));
     app.setOrganizationName(QStringLiteral("Portmaster"));
     app.setQuitOnLastWindowClosed(false);
+    {
+        QIcon appIcon;
+        appIcon.addFile(QStringLiteral(":/qt/qml/Portmaster/icons/pm_light_blue_64.png"), QSize(64, 64));
+        appIcon.addFile(QStringLiteral(":/qt/qml/Portmaster/icons/pm_light_blue_128.png"), QSize(128, 128));
+        appIcon.addFile(QStringLiteral(":/qt/qml/Portmaster/icons/pm_light_256.png"), QSize(256, 256));
+        if (!appIcon.isNull()) {
+            app.setWindowIcon(appIcon);
+        }
+    }
 
     const bool isolatedMode = selfcheck || demo || !screenshotDir.isEmpty();
 #ifdef Q_OS_WIN

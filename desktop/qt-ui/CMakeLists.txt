@@ -27,7 +27,11 @@ find_package(Qt6 REQUIRED COMPONENTS
 )
 
 file(GLOB FLAG_PNG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/../angular/src/assets/img/flags/*.png")
-file(GLOB TRAY_PNG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/data/icons/pm_*_64.png")
+file(GLOB TRAY_PNG_FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/data/icons/pm_*_64.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/data/icons/pm_*_128.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/data/icons/pm_light_256.png"
+)
 set(FLAGS_QRC "${CMAKE_CURRENT_BINARY_DIR}/flags.qrc")
 set(FLAGS_QRC_CONTENT "<RCC>\n    <qresource prefix=\"/qt/qml/Portmaster/flags\">\n")
 foreach(FLAG_FILE ${FLAG_PNG_FILES})

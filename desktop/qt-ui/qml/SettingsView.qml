@@ -11,6 +11,7 @@ Item {
     property int maxExpertise: pm.settingsExpertise // 0=Simple, 1=Advanced, 2=Developer
     property bool appendDns: true
     property bool showImportDrawer: false
+    property bool showUpdateDrawer: false
     property var settingsByKey: ({})
     property int settingsRev: 0
     property bool initialSyncDone: false
@@ -199,10 +200,16 @@ Item {
             }
 
             Rectangle {
-                height: 30; radius: 4; color: "#153d26"; border.color: "#1de966"
+                height: 30; radius: 4; color: root.showUpdateDrawer ? "#1d5c37" : "#153d26"; border.color: "#1de966"
                 implicitWidth: updBtnLbl.implicitWidth + 16
                 Label { id: updBtnLbl; anchors.centerIn: parent; text: pm.isRu ? "↑ Обновить" : "↑ Update"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.checkUpdates() }
+                MouseArea {
+                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        root.showUpdateDrawer = !root.showUpdateDrawer
+                        if (root.showUpdateDrawer) pm.checkUpdates()
+                    }
+                }
             }
 
             Rectangle {
@@ -217,6 +224,36 @@ Item {
                 implicitWidth: impS.implicitWidth + 16
                 Label { id: impS; anchors.centerIn: parent; text: pm.t("set.import", pm.lang); color: "#ffffff"; font.pixelSize: 11 }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.showImportDrawer = !root.showImportDrawer }
+            }
+        }
+
+        // Optional Self-Update Command Drawer
+        Rectangle {
+            visible: root.showUpdateDrawer
+            Layout.fillWidth: true
+            height: 62; radius: 6; color: "#14241a"; border.color: "#1de966"
+            RowLayout {
+                anchors.fill: parent; anchors.margins: 12; spacing: 8
+                TextField {
+                    Layout.fillWidth: true
+                    readOnly: true
+                    selectByMouse: true
+                    text: pm.updateCommand
+                    color: "#c8f7d6"; font.pixelSize: 11; font.family: "monospace"
+                    background: Rectangle { color: "#0f1712"; radius: 4; border.color: "#224a31" }
+                }
+                Rectangle {
+                    height: 32; radius: 4; color: "#1c2d22"; border.color: "#2f7a4b"
+                    implicitWidth: cpCmdLbl.implicitWidth + 16
+                    Label { id: cpCmdLbl; anchors.centerIn: parent; text: pm.isRu ? "Копировать" : "Copy"; color: "#ffffff"; font.pixelSize: 11 }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.copyUpdateCommand() }
+                }
+                Rectangle {
+                    height: 32; radius: 4; color: "#1de966"
+                    implicitWidth: runUpdLbl.implicitWidth + 18
+                    Label { id: runUpdLbl; anchors.centerIn: parent; text: pm.isRu ? "Обновить сейчас" : "Update Now"; color: "#0b1a10"; font.pixelSize: 11; font.bold: true }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.runSelfUpdate() }
+                }
             }
         }
 
