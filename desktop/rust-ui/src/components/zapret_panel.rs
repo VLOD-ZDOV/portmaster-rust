@@ -238,7 +238,7 @@ pub fn ZapretPanel() -> impl IntoView {
                             "inline-block w-2.5 h-2.5 rounded-full bg-[#6b6b76]"
                         }></span>
                         <h1 class="text-base font-bold text-white">
-                            {move || if is_ru() { "Обход DPI" } else { "DPI Bypass" }}
+                            "Anti-DPI"
                         </h1>
                         {move || {
                             let st = state.zapret_status.get();
@@ -724,7 +724,10 @@ pub fn ZapretPanel() -> impl IntoView {
                                                                         <span class=if r.youtube_ok { "text-[#1de966] font-bold" } else { "text-[#ef5350]" }>
                                                                             {if r.youtube_ok { "YT ✓" } else { "YT ✗" }}
                                                                         </span>
-                                                                        <span class=if r.video_ok { "text-[#1de966]" } else { "text-[#7e7e8a]" }>
+                                                                        <span
+                                                                            class=if r.video_ok { "text-[#1de966]" } else { "text-[#7e7e8a]" }
+                                                                            title="YouTube Video CDN (redirector.googlevideo.com)"
+                                                                        >
                                                                             {if r.video_ok { "Vid ✓" } else { "Vid ✗" }}
                                                                         </span>
                                                                         <span class=if r.discord_ok { "text-[#1de966] font-bold" } else { "text-[#ef5350]" }>
@@ -1026,7 +1029,7 @@ pub fn ZapretPanel() -> impl IntoView {
                                         {match &chk {
                                             None => view! {
                                                 <span class="pm-badge pm-badge-muted">"YT —"</span>
-                                                <span class="pm-badge pm-badge-muted">"Vid —"</span>
+                                                <span class="pm-badge pm-badge-muted" title="YouTube Video CDN (redirector.googlevideo.com)">"Vid —"</span>
                                                 <span class="pm-badge pm-badge-muted">"DC —"</span>
                                             }.into_any(),
                                             Some(c) => {
@@ -1042,7 +1045,7 @@ pub fn ZapretPanel() -> impl IntoView {
                                                 };
                                                 view! {
                                                     <span class=if c.youtube_ok { "pm-badge pm-badge-ok" } else { "pm-badge pm-badge-err" }>{yt_txt}</span>
-                                                    <span class=if c.video_ok { "pm-badge pm-badge-ok" } else { "pm-badge pm-badge-muted" }>{if c.video_ok { "Vid ✓" } else { "Vid ✗" }}</span>
+                                                    <span class=if c.video_ok { "pm-badge pm-badge-ok" } else { "pm-badge pm-badge-muted" } title="YouTube Video CDN (redirector.googlevideo.com)">{if c.video_ok { "Vid ✓" } else { "Vid ✗" }}</span>
                                                     <span class=if c.discord_ok { "pm-badge pm-badge-ok" } else { "pm-badge pm-badge-err" }>{dc_txt}</span>
                                                     {c.cap16k_ok.then(|| view! { <span class="pm-badge pm-badge-ok">"16K ✓"</span> })}
                                                     {c.quic_ok.then(|| view! { <span class="pm-badge pm-badge-ok">"QUIC ✓"</span> })}

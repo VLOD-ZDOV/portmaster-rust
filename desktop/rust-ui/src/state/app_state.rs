@@ -252,6 +252,46 @@ pub struct ZapretProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct CleanupPreview {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub total_local: usize,
+    #[serde(default)]
+    pub matched: usize,
+    #[serde(default)]
+    pub missing_executable: usize,
+    #[serde(default)]
+    pub stale_inactive: usize,
+    #[serde(default)]
+    pub deleted: usize,
+    #[serde(default)]
+    pub stale_days: u64,
+}
+
+fn load_storage_str(key: &str) -> Option<String> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(key).ok().flatten())
+}
+
+fn save_storage_str(key: &str, val: &str) {
+    if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = s.set_item(key, val);
+    }
+}
+
+pub fn apply_dom_theme(theme_id: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+    {
+        let _ = el.set_attribute("data-theme", theme_id);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct AutoTuneCandidate {
     #[serde(default)]
     pub profile_id: String,
@@ -514,6 +554,16 @@ pub struct AppState {
     pub set_self_test_busy: WriteSignal<bool>,
     pub toast: ReadSignal<Option<ToastBanner>>,
     pub set_toast: WriteSignal<Option<ToastBanner>>,
+    pub theme_id: ReadSignal<String>,
+    pub set_theme_id: WriteSignal<String>,
+    pub cleanup_preview: ReadSignal<Option<CleanupPreview>>,
+    pub set_cleanup_preview: WriteSignal<Option<CleanupPreview>>,
+    pub cleanup_busy: ReadSignal<bool>,
+    pub set_cleanup_busy: WriteSignal<bool>,
+    pub update_command: ReadSignal<String>,
+    pub set_update_command: WriteSignal<String>,
+    pub editing_node: ReadSignal<Option<serde_json::Value>>,
+    pub set_editing_node: WriteSignal<Option<serde_json::Value>>,
 }
 
 impl AppState {
@@ -525,7 +575,19 @@ impl AppState {
         let (current_page, set_current_page) = signal(Page::Apps);
         let (active_view, set_active_view) = signal(ViewTab::Apps);
         let (selected_app, set_selected_app) = signal(None);
-        let (is_side_dash_open, set_side_dash_open) = signal(false);
+        let saved_side_open = load_storage_str("pm_side_dash_open")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false);
+        let (is_side_dash_open, set_side_dash_open) = signal(saved_side_open);
+        let saved_theme = load_storage_str("pm_theme").unwrap_or_else(|| "default-dark".to_string());
+        apply_dom_theme(&saved_theme);
+        let (theme_id, set_theme_id) = signal(saved_theme);
+        let (cleanup_preview, set_cleanup_preview) = signal(None::<CleanupPreview>);
+        let (cleanup_busy, set_cleanup_busy) = signal(false);
+        let (update_command, set_update_command) = signal(
+            "curl -fsSL https://raw.githubusercontent.com/VLOD-ZDOV/portmaster-rust/main/scripts/patch-portmaster.sh | sudo bash".to_string()
+        );
+        let (editing_node, set_editing_node) = signal(None::<serde_json::Value>);
         let (route_by_default, set_route_by_default) = signal(false);
         let (expertise_level, set_expertise_level) = signal(ExpertiseLevel::User);
         let (security_level, set_security_level) = signal("Standard (Balanced)".to_string());
@@ -619,12 +681,23 @@ impl AppState {
             set_self_test_busy,
             toast,
             set_toast,
+            theme_id,
+            set_theme_id,
+            cleanup_preview,
+            set_cleanup_preview,
+            cleanup_busy,
+            set_cleanup_busy,
+            update_command,
+            set_update_command,
+            editing_node,
+            set_editing_node,
         };
 
         // Subscribe to live database streams
         state.init_subscriptions();
         state.refresh_zapret();
         state.refresh_scenarios();
+        state.fetch_update_info();
 
         state
     }
@@ -1071,9 +1144,150 @@ impl AppState {
         }
     }
 
-    /// Toggles SideDash drawer.
+    /// Toggles SideDash drawer and persists the open state in localStorage.
     pub fn toggle_side_dash(&self) {
-        self.set_side_dash_open.update(|v| *v = !*v);
+        let next = !self.is_side_dash_open.get_untracked();
+        save_storage_str("pm_side_dash_open", if next { "1" } else { "0" });
+        self.set_side_dash_open.set(next);
+    }
+
+    pub fn set_theme(&self, id: &str) {
+        let norm = id.trim().to_string();
+        save_storage_str("pm_theme", &norm);
+        apply_dom_theme(&norm);
+        self.set_theme_id.set(norm);
+    }
+
+    pub fn copy_text(&self, text: String, toast_msg: &'static str) {
+        if let Some(w) = web_sys::window() {
+            let clip = w.navigator().clipboard();
+            let _ = clip.write_text(&text);
+        }
+        self.show_toast("Portmaster", toast_msg, false);
+    }
+
+    pub fn fetch_update_info(&self) {
+        let url = format!("{}/api/v1/updates/info", api_base_url());
+        let set_cmd = self.set_update_command;
+        spawn_local(async move {
+            if let Ok(resp) = gloo_net::http::Request::get(&url).send().await {
+                if resp.ok() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(cmd) = val.get("updateCommand").and_then(|v| v.as_str()) {
+                            if !cmd.is_empty() {
+                                set_cmd.set(cmd.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn run_self_update(&self) {
+        let url = format!("{}/api/v1/updates/self-update", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            match gloo_net::http::Request::post(&url).send().await {
+                Ok(resp) if resp.ok() => {
+                    state.show_toast(
+                        "Portmaster",
+                        "Self-update started in background! Service will restart automatically.",
+                        false,
+                    );
+                }
+                Ok(resp) => {
+                    let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                    state.show_toast("Portmaster", &msg, true);
+                }
+                Err(e) => state.show_toast("Portmaster", &e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn preview_stale_profiles(&self, stale_days: u64, missing_exe: bool, keep_custom: bool) {
+        self.run_profiles_cleanup(true, stale_days, missing_exe, keep_custom);
+    }
+
+    pub fn cleanup_stale_profiles(&self, stale_days: u64, missing_exe: bool, keep_custom: bool) {
+        self.run_profiles_cleanup(false, stale_days, missing_exe, keep_custom);
+    }
+
+    fn run_profiles_cleanup(&self, dry_run: bool, stale_days: u64, missing_exe: bool, keep_custom: bool) {
+        if self.cleanup_busy.get_untracked() {
+            return;
+        }
+        self.set_cleanup_busy.set(true);
+        let url = format!("{}/api/v1/profiles/cleanup", api_base_url());
+        let payload = serde_json::json!({
+            "dryRun": dry_run,
+            "staleDays": stale_days,
+            "missingExecutable": missing_exe,
+            "keepWithCustomRules": keep_custom,
+        });
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url).json(&payload) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(res) = resp.json::<CleanupPreview>().await {
+                            let del = res.deleted;
+                            state.set_cleanup_preview.set(Some(res));
+                            if !dry_run {
+                                state.show_toast(
+                                    "Portmaster",
+                                    &format!("Deleted {del} stale profiles"),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Cleanup Error", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Cleanup Error", &e.to_string(), true),
+                }
+            }
+            state.set_cleanup_busy.set(false);
+        });
+    }
+
+    pub fn open_node_editor(&self, node_id: String) {
+        let url = format!("{}/api/v1/xray/nodes/{}", api_base_url(), node_id);
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(resp) = gloo_net::http::Request::get(&url).send().await {
+                if resp.ok() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        state.set_editing_node.set(Some(val));
+                        return;
+                    }
+                }
+            }
+            state.show_toast("Xray", "Failed to load node settings", true);
+        });
+    }
+
+    pub fn save_node_edit(&self, node_id: String, payload: serde_json::Value) {
+        let url = format!("{}/api/v1/xray/nodes/{}", api_base_url(), node_id);
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::put(&url).json(&payload) {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        state.set_editing_node.set(None);
+                        state.refresh_xray_nodes();
+                        state.show_toast("Xray", "Node updated", false);
+                    }
+                    Ok(resp) => {
+                        let msg = resp.text().await.unwrap_or_else(|_| format!("HTTP {}", resp.status()));
+                        state.show_toast("Xray", &msg, true);
+                    }
+                    Err(e) => state.show_toast("Xray", &e.to_string(), true),
+                }
+            }
+        });
     }
 
     /// Adds a local UI notification (e.g. a failed action) to the drawer.
@@ -1869,14 +2083,22 @@ impl AppState {
         });
     }
 
-    /// Adds a subscription URL and refreshes nodes and subscriptions on success.
-    pub fn add_xray_subscription(&self, url: String) {
+    /// Adds a subscription URL (with optional custom/random HWID) and refreshes nodes and subscriptions.
+    pub fn add_xray_subscription_with_hwid(&self, url: String, hwid: String, random_hwid: bool) {
         let set_xray_nodes = self.set_xray_nodes;
         let set_subs = self.set_xray_subscriptions;
         let base_url = api_base_url();
         let sub_url = format!("{}/api/v1/xray/subscriptions", base_url);
         let nodes_url = format!("{}/api/v1/xray/nodes", base_url);
-        let payload = serde_json::json!({ "url": url });
+        let mut obj = serde_json::Map::new();
+        obj.insert("url".into(), serde_json::Value::String(url));
+        let trimmed_hwid = hwid.trim();
+        if !trimmed_hwid.is_empty() {
+            obj.insert("hwid".into(), serde_json::Value::String(trimmed_hwid.to_string()));
+        } else if random_hwid {
+            obj.insert("randomHwid".into(), serde_json::Value::Bool(true));
+        }
+        let payload = serde_json::Value::Object(obj);
         let state = self.clone();
 
         spawn_local(async move {
@@ -1905,6 +2127,42 @@ impl AppState {
                     "error",
                 );
             }
+        });
+    }
+
+    pub fn update_xray_subscription_hwid(&self, id: String, hwid: String, random_hwid: bool) {
+        let set_xray_nodes = self.set_xray_nodes;
+        let set_subs = self.set_xray_subscriptions;
+        let base_url = api_base_url();
+        let sub_url = format!("{}/api/v1/xray/subscriptions", base_url);
+        let nodes_url = format!("{}/api/v1/xray/nodes", base_url);
+        let payload = if random_hwid {
+            serde_json::json!({ "id": id, "randomHwid": true })
+        } else {
+            serde_json::json!({ "id": id, "hwid": hwid.trim() })
+        };
+        let state = self.clone();
+
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::put(&sub_url).json(&payload) {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        if let Ok(s_resp) = gloo_net::http::Request::get(&sub_url).send().await {
+                            if let Ok(subs) = s_resp.json::<Vec<XraySubscription>>().await {
+                                set_subs.set(subs);
+                            }
+                        }
+                        if let Ok(nodes_resp) = gloo_net::http::Request::get(&nodes_url).send().await {
+                            if let Ok(nodes) = nodes_resp.json::<Vec<XrayNode>>().await {
+                                set_xray_nodes.set(nodes);
+                            }
+                        }
+                        state.show_toast("Xray", "HWID updated and subscription refreshed", false);
+                        return;
+                    }
+                }
+            }
+            state.show_toast("Xray", "Failed to update subscription HWID", true);
         });
     }
 

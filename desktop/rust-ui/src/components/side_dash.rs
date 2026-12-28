@@ -85,9 +85,9 @@ pub fn SideDash() -> impl IntoView {
         <aside
             class=move || {
                 if is_open.get() {
-                    "fixed top-0 bottom-0 left-16 w-80 bg-[#121213] border-r border-[#2c2c2c] z-30 flex flex-col p-3 space-y-4 overflow-y-auto transition-transform duration-200 translate-x-0 shadow-2xl"
+                    "ml-16 w-80 flex-shrink-0 h-screen pm-sidebar-bg border-r z-20 flex flex-col p-3 space-y-3 overflow-y-auto transition-all duration-150"
                 } else {
-                    "fixed top-0 bottom-0 left-16 w-80 bg-[#121213] border-r border-[#2c2c2c] z-30 flex flex-col p-3 space-y-4 overflow-y-auto transition-transform duration-200 -translate-x-full shadow-none pointer-events-none"
+                    "hidden"
                 }
             }
         >

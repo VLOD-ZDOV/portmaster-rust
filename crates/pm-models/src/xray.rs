@@ -139,6 +139,8 @@ pub struct XraySubscription {
     pub last_updated: i64,
     #[serde(default)]
     pub node_count: usize,
+    #[serde(default)]
+    pub hwid: String,
 }
 
 /// Request payload to connect to a specific Xray VPN node.

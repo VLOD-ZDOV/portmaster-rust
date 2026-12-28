@@ -49,6 +49,7 @@ pub fn SettingsView() -> impl IntoView {
     let (search_term, set_search_term) = signal(String::new());
     let (show_import, set_show_import) = signal(false);
     let (import_raw, set_import_raw) = signal(String::new());
+    let (show_update, set_show_update) = signal(false);
 
     let s_refresh = state.clone();
     Effect::new(move |_| {
@@ -92,6 +93,27 @@ pub fn SettingsView() -> impl IntoView {
                             }
                         >"EN"</button>
                     </div>
+
+                    // Self-Update Command Drawer Toggle (Qt6 SettingsView.qml parity)
+                    <button
+                        on:click={
+                            let s = state.clone();
+                            move |_| {
+                                let next = !show_update.get_untracked();
+                                set_show_update.set(next);
+                                if next {
+                                    s.check_updates();
+                                }
+                            }
+                        }
+                        class=move || if show_update.get() {
+                            "pm-btn !bg-[#1d5c37] !border-[#1de966] text-white font-semibold text-[11px]"
+                        } else {
+                            "pm-btn !bg-[#153d26] !border-[#1de966] text-white font-semibold text-[11px]"
+                        }
+                    >
+                        {move || if lang.get() == Lang::Ru { "↑ Обновить" } else { "↑ Update" }}
+                    </button>
 
                     // Export / Import Settings (#388) + Full Backup
                     <button
@@ -140,6 +162,76 @@ pub fn SettingsView() -> impl IntoView {
                             }
                         >"Dev"</button>
                     </div>
+                </div>
+            </div>
+
+            // Self-Update Command Drawer (Qt6 SettingsView.qml parity)
+            {
+                let s_upd = state.clone();
+                move || if show_update.get() {
+                    let s_cp = s_upd.clone();
+                    let s_run = s_upd.clone();
+                    let is_ru = move || lang.get() == Lang::Ru;
+                    view! {
+                        <div class="rounded-md bg-[#14241a] border border-[#1de966] p-3 flex flex-wrap items-center gap-2">
+                            <input
+                                type="text"
+                                readonly=true
+                                prop:value=move || s_upd.update_command.get()
+                                class="input-pm !bg-[#0f1712] !border-[#224a31] text-[#c8f7d6] font-mono text-[11px] flex-1 min-w-[260px]"
+                            />
+                            <button
+                                on:click=move |_| s_cp.copy_text(s_cp.update_command.get_untracked(), "Update command copied")
+                                class="pm-btn !bg-[#1c2d22] !border-[#2f7a4b] text-white text-[11px]"
+                            >
+                                {move || if is_ru() { "Копировать" } else { "Copy" }}
+                            </button>
+                            <button
+                                on:click=move |_| s_run.run_self_update()
+                                class="pm-btn !bg-[#1de966] !border-[#1de966] !text-[#0b1a10] font-bold text-[11px]"
+                            >
+                                {move || if is_ru() { "Обновить сейчас" } else { "Update Now" }}
+                            </button>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! { <span/> }.into_any()
+                }
+            }
+
+            // Qt6-parity Dark Theme Switcher
+            <div class="pm-card flex flex-wrap items-center justify-between gap-2 !py-2.5">
+                <span class="text-xs font-semibold text-white">
+                    {move || if lang.get() == Lang::Ru { "Тема оформления" } else { "Appearance Theme" }}
+                </span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                    {
+                        let themes: [(&'static str, &'static str, &'static str); 5] = [
+                            ("default-dark", "Default Dark", "#4e97fa"),
+                            ("midnight-blue", "Midnight Blue", "#5aa5ff"),
+                            ("obsidian-oled", "Obsidian OLED", "#2a2a32"),
+                            ("nord-dark", "Nord Dark", "#88c0d0"),
+                            ("emerald-cyber", "Emerald Cyber", "#1de966"),
+                        ];
+                        themes.into_iter().map(|(id, label, swatch)| {
+                            let s_th = state.clone();
+                            let id_s = id.to_string();
+                            let id_cmp = id_s.clone();
+                            view! {
+                                <button
+                                    on:click=move |_| s_th.set_theme(&id_s)
+                                    class=move || if state.theme_id.get() == id_cmp {
+                                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1c3354] border border-[#4e97fa] text-white text-[11px] font-semibold cursor-pointer"
+                                    } else {
+                                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#15161b] border border-[#2c2c34] text-[#bdbdc6] hover:text-white text-[11px] cursor-pointer"
+                                    }
+                                >
+                                    <span class="w-2.5 h-2.5 rounded-full inline-block" style=format!("background:{swatch};")></span>
+                                    <span>{label}</span>
+                                </button>
+                            }
+                        }).collect_view()
+                    }
                 </div>
             </div>
 

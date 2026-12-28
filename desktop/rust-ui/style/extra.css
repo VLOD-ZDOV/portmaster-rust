@@ -1,11 +1,82 @@
-/* Portmaster Rust WASM UI — Qt6-parity visual tokens & components */
+/* Portmaster Rust WASM UI — Qt6-parity visual tokens & themes */
+
+:root,
+[data-theme="default-dark"] {
+  --pm-bg: #121213;
+  --pm-sidebar: #16171a;
+  --pm-surface: #1b1c22;
+  --pm-card: #1b1b1d;
+  --pm-border: #25262e;
+  --pm-accent: #4e97fa;
+  --pm-text: #ffffff;
+  --pm-muted: #9e9ea6;
+}
+
+[data-theme="midnight-blue"] {
+  --pm-bg: #0c1220;
+  --pm-sidebar: #10192b;
+  --pm-surface: #152138;
+  --pm-card: #131d31;
+  --pm-border: #223352;
+  --pm-accent: #5aa5ff;
+  --pm-text: #eef4ff;
+  --pm-muted: #8ea4c8;
+}
+
+[data-theme="obsidian-oled"] {
+  --pm-bg: #050506;
+  --pm-sidebar: #0a0a0c;
+  --pm-surface: #101114;
+  --pm-card: #0e0e11;
+  --pm-border: #1e2028;
+  --pm-accent: #4e97fa;
+  --pm-text: #ffffff;
+  --pm-muted: #8c8c96;
+}
+
+[data-theme="nord-dark"] {
+  --pm-bg: #1c2028;
+  --pm-sidebar: #222731;
+  --pm-surface: #282e3a;
+  --pm-card: #242a35;
+  --pm-border: #363e4f;
+  --pm-accent: #88c0d0;
+  --pm-text: #eceff4;
+  --pm-muted: #9aa7bd;
+}
+
+[data-theme="emerald-cyber"] {
+  --pm-bg: #0c1412;
+  --pm-sidebar: #101c18;
+  --pm-surface: #15241f;
+  --pm-card: #121f1b;
+  --pm-border: #213b33;
+  --pm-accent: #1de966;
+  --pm-text: #ecfdf5;
+  --pm-muted: #86b3a3;
+}
+
+html, body {
+  background: var(--pm-bg) !important;
+  color: var(--pm-text);
+  scrollbar-width: thin;
+  scrollbar-color: #343640 transparent;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #343640; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #4a4d5c; }
+
+.pm-shell-bg { background: var(--pm-bg); }
+.pm-sidebar-bg { background: var(--pm-sidebar); border-color: var(--pm-border); }
 
 .pm-card {
-  background: #1b1b1b;
-  border: 1px solid #2c2c2c;
-  border-radius: 10px;
-  padding: 16px;
-  transition: border-color 160ms ease, background 160ms ease;
+  background: var(--pm-card);
+  border: 1px solid var(--pm-border);
+  border-radius: 6px;
+  padding: 14px;
+  transition: border-color 140ms ease, background 140ms ease;
 }
 
 .pm-card:hover {

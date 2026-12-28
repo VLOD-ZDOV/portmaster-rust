@@ -131,6 +131,38 @@ pub fn XrayPanel() -> impl IntoView {
     let state = expect_context::<AppState>();
     let xray_status = state.xray_status;
     let xray_nodes = state.xray_nodes;
+    let (hwid_mode, set_hwid_mode) = signal("auto".to_string()); // "auto" | "random" | "custom"
+    let (sub_hwid, set_sub_hwid) = signal(String::new());
+    let (ne_name, set_ne_name) = signal(String::new());
+    let (ne_proto, set_ne_proto) = signal("vless".to_string());
+    let (ne_addr, set_ne_addr) = signal(String::new());
+    let (ne_port, set_ne_port) = signal("443".to_string());
+    let (ne_cred, set_ne_cred) = signal(String::new());
+    let (ne_pass, set_ne_pass) = signal(String::new());
+    let (ne_sni, set_ne_sni) = signal(String::new());
+    let (ne_fp, set_ne_fp) = signal(String::new());
+    let (ne_rules, set_ne_rules) = signal(String::new());
+
+    let s_ne_sync = state.clone();
+    Effect::new(move |_| {
+        if let Some(n) = s_ne_sync.editing_node.get() {
+            set_ne_name.set(n.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            set_ne_proto.set(n.get("protocol").and_then(|v| v.as_str()).unwrap_or("vless").to_string());
+            set_ne_addr.set(n.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            set_ne_port.set(n.get("port").and_then(|v| v.as_u64()).unwrap_or(443).to_string());
+            set_ne_cred.set(String::new());
+            set_ne_pass.set(String::new());
+            set_ne_sni.set(n.get("sni").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            set_ne_fp.set(n.get("fingerprint").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            let rules_txt = n
+                .get("routingRules")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n"))
+                .unwrap_or_default();
+            set_ne_rules.set(rules_txt);
+        }
+    });
+
     let xray_subs = state.xray_subscriptions;
     let is_busy = state.is_busy;
     let route_by_default = state.route_by_default;
@@ -486,10 +518,10 @@ pub fn XrayPanel() -> impl IntoView {
             </div>
 
             // 4. SUBSCRIPTIONS + MANUAL PROXY LINKS
-            <div class="bg-[#1b1b1b] border border-[#2c2c2c] rounded p-3.5 space-y-3">
-                <div class="flex items-center justify-between">
+            <div class="pm-card space-y-3">
+                <div class="flex items-center justify-between flex-wrap gap-2">
                     <h3 class="text-xs font-semibold text-white">{move || t(lang.get(), "xray.subs")}</h3>
-                    <span class="text-[11px] text-[#888888]">"VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard"</span>
+                    <span class="text-[11px] text-[#888888]">"VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC v5, AnyTLS, WireGuard"</span>
                 </div>
 
                 <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -506,8 +538,12 @@ pub fn XrayPanel() -> impl IntoView {
                             move |_| {
                                 let url = new_sub_url.get().trim().to_string();
                                 if !url.is_empty() {
-                                    s.add_xray_subscription(url);
+                                    let mode = hwid_mode.get_untracked();
+                                    let is_rand = mode == "random";
+                                    let custom = if mode == "custom" { sub_hwid.get_untracked().trim().to_string() } else { String::new() };
+                                    s.add_xray_subscription_with_hwid(url, custom, is_rand);
                                     set_new_sub_url.set(String::new());
+                                    set_sub_hwid.set(String::new());
                                 }
                             }
                         }
@@ -517,13 +553,82 @@ pub fn XrayPanel() -> impl IntoView {
                     </button>
                 </div>
 
+                // HWID Selector Row (Auto / Random / Custom — Qt6 XrayView.qml parity)
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span class="text-[#9e9ea6] font-semibold">"HWID:"</span>
+                    {
+                        let gen_hex = || -> String {
+                            let chars = b"0123456789abcdef";
+                            let mut s = String::with_capacity(32);
+                            for _ in 0..32 {
+                                let idx = (js_sys::Math::random() * 16.0) as usize % 16;
+                                s.push(chars[idx] as char);
+                            }
+                            s
+                        };
+                        let modes: [(&'static str, &'static str, &'static str); 3] = [
+                            ("auto", "Авто", "Auto"),
+                            ("random", "Случайный", "Random"),
+                            ("custom", "Свой HWID", "Custom"),
+                        ];
+                        modes.into_iter().map(move |(id, ru, en)| {
+                            let id_s = id.to_string();
+                            let id_cmp = id_s.clone();
+                            view! {
+                                <button
+                                    on:click=move |_| {
+                                        set_hwid_mode.set(id_s.clone());
+                                        if id_s == "custom" && sub_hwid.get_untracked().trim().is_empty() {
+                                            set_sub_hwid.set(gen_hex());
+                                        }
+                                    }
+                                    class=move || if hwid_mode.get() == id_cmp {
+                                        "px-2 py-0.5 rounded bg-[#1c3354] border border-[#4e97fa] text-white cursor-pointer"
+                                    } else {
+                                        "px-2 py-0.5 rounded bg-[#15161b] border border-[#2e2e38] text-[#ababab] hover:text-white cursor-pointer"
+                                    }
+                                >
+                                    {move || if lang.get() == crate::i18n::Lang::Ru { ru } else { en }}
+                                </button>
+                            }
+                        }).collect_view()
+                    }
+                    {move || if hwid_mode.get() == "custom" {
+                        view! {
+                            <input
+                                type="text"
+                                placeholder="x-hwid..."
+                                prop:value=move || sub_hwid.get()
+                                on:input=move |ev| set_sub_hwid.set(event_target_value(&ev))
+                                class="input-pm !py-0.5 text-[11px] font-mono text-[#89b7ff] flex-1 min-w-[180px]"
+                            />
+                            <button
+                                on:click=move |_| {
+                                    let chars = b"0123456789abcdef";
+                                    let mut s = String::with_capacity(32);
+                                    for _ in 0..32 {
+                                        let idx = (js_sys::Math::random() * 16.0) as usize % 16;
+                                        s.push(chars[idx] as char);
+                                    }
+                                    set_sub_hwid.set(s);
+                                }
+                                class="px-2 py-0.5 rounded bg-[#222430] border border-[#383c50] text-[#dcdce4] hover:text-white cursor-pointer"
+                            >
+                                {move || if lang.get() == crate::i18n::Lang::Ru { "🎲 Сгенерировать" } else { "🎲 Roll" }}
+                            </button>
+                        }.into_any()
+                    } else {
+                        view! { <span/> }.into_any()
+                    }}
+                </div>
+
                 <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                     <input
                         type="text"
-                        placeholder="vless://... | trojan://... | wg://... | awg://... | .conf"
+                        placeholder="vless://... | tuic://... | anytls://... | hysteria2://... | wg://... | .conf"
                         prop:value=move || manual_links.get()
                         on:input=move |ev| set_manual_links.set(event_target_value(&ev))
-                        class="input-pm text-xs flex-1"
+                        class="input-pm text-xs flex-1 font-mono"
                     />
                     <button
                         on:click={
@@ -557,15 +662,31 @@ pub fn XrayPanel() -> impl IntoView {
                                 {subs.into_iter().map(|sub| {
                                     let id_ref = sub.id.clone();
                                     let id_del = sub.id.clone();
+                                    let id_hwid = sub.id.clone();
+                                    let has_hwid = !sub.hwid.is_empty();
+                                    let hwid_tip = format!("x-hwid: {}", sub.hwid);
                                     let sr2 = sr.clone();
                                     let sd2 = sd.clone();
+                                    let sh2 = sr.clone();
                                     view! {
                                         <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#121213] border border-[#2c2c2c] text-xs">
                                             <div class="min-w-0">
-                                                <div class="text-white font-medium truncate">{sub.name}</div>
+                                                <div class="flex items-center gap-1.5">
+                                                    <span class="text-white font-medium truncate">{sub.name}</span>
+                                                    {has_hwid.then(|| view! {
+                                                        <span class="px-1.5 py-0.2 rounded bg-[#1c3354] text-[#89b7ff] text-[9px] font-bold" title=hwid_tip>"HWID"</span>
+                                                    })}
+                                                </div>
                                                 <div class="text-[10px] text-[#888888] font-mono truncate">{format!("{} ({} nodes)", sub.url, sub.node_count)}</div>
                                             </div>
                                             <div class="flex items-center gap-1.5 flex-shrink-0">
+                                                <button
+                                                    on:click=move |_| sh2.update_xray_subscription_hwid(id_hwid.clone(), String::new(), true)
+                                                    class="px-2 py-0.5 rounded bg-[#222222] text-[#dcdce4] hover:bg-[#2c2c2c] cursor-pointer text-[11px]"
+                                                    title="Assign new random HWID and refresh"
+                                                >
+                                                    "🎲"
+                                                </button>
                                                 <button
                                                     on:click=move |_| sr2.refresh_xray_subscription(id_ref.clone())
                                                     class="px-2 py-0.5 rounded bg-[#222222] text-[#4e97fa] hover:bg-[#2c2c2c] cursor-pointer text-[11px]"
@@ -600,7 +721,9 @@ pub fn XrayPanel() -> impl IntoView {
                 </div>
 
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    {move || {
+                    {
+                        let s_nodes = state.clone();
+                        move || {
                         let current_status = xray_status.get();
                         let current_id = current_status.node_id.clone();
                         let country_filter = selected_country.get();
@@ -618,7 +741,7 @@ pub fn XrayPanel() -> impl IntoView {
                         nodes.into_iter().map(|node| {
                             let node_id = node.id.clone();
                             let is_active = current_id.as_deref() == Some(&node_id) && current_status.connected;
-                            let state_clone = state.clone();
+                            let state_clone = s_nodes.clone();
                             let node_id_connect = node.id.clone();
                             let ping_color = match node.ping_ms {
                                 Some(ms) if ms < 100 => "text-[#1de966]",
@@ -649,6 +772,19 @@ pub fn XrayPanel() -> impl IntoView {
                                         {node.ping_ms.map(|ms| view! {
                                             <span class=format!("text-xs font-mono {}", ping_color)>{format!("{}ms", ms)}</span>
                                         })}
+                                        {
+                                            let s_ed = state_clone.clone();
+                                            let nid_ed = node_id.clone();
+                                            view! {
+                                                <button
+                                                    on:click=move |_| s_ed.open_node_editor(nid_ed.clone())
+                                                    class="px-2 py-1 rounded bg-[#222222] text-[#9e9ea6] hover:text-white border border-[#2c2c2c] text-[11px] cursor-pointer"
+                                                    title="Edit node"
+                                                >
+                                                    "✎"
+                                                </button>
+                                            }
+                                        }
                                         <button
                                             on:click=move |_| state_clone.select_node(node_id_connect.clone())
                                             class=if is_active {
@@ -706,6 +842,150 @@ pub fn XrayPanel() -> impl IntoView {
                     }}
                 </div>
             </div>
+            // 7. NODE EDITOR MODAL (Qt6 NodeEditorModal.qml parity incl. TUIC v5, AnyTLS, SRS)
+            {
+                let s_mod = state.clone();
+                move || {
+                    let Some(cur) = s_mod.editing_node.get() else {
+                        return view! { <span/> }.into_any();
+                    };
+                    let node_id = cur.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let s_close = s_mod.clone();
+                    let s_save = s_mod.clone();
+                    let is_ru = move || lang.get() == crate::i18n::Lang::Ru;
+                    let protos = ["vless", "trojan", "vmess", "shadowsocks", "hysteria", "tuic", "anytls", "wireguard", "socks", "http"];
+                    view! {
+                        <div class="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+                            <div class="pm-card max-w-2xl w-full max-h-[85vh] overflow-y-auto space-y-3 shadow-2xl">
+                                <div class="flex items-center justify-between border-b border-[#25262e] pb-2">
+                                    <h3 class="text-sm font-bold text-white">
+                                        {move || if is_ru() { "Редактор узла Xray" } else { "Xray Node Editor" }}
+                                    </h3>
+                                    <button on:click=move |_| s_close.set_editing_node.set(None) class="pm-btn !py-0.5 text-xs">"✕"</button>
+                                </div>
+
+                                <div class="space-y-1">
+                                    <label class="text-[10px] text-[#9e9ea6]">{move || if is_ru() { "Протокол" } else { "Protocol" }}</label>
+                                    <div class="flex flex-wrap gap-1">
+                                        {protos.into_iter().map(|p| {
+                                            let ps = p.to_string();
+                                            let pcmp = ps.clone();
+                                            view! {
+                                                <button
+                                                    on:click=move |_| set_ne_proto.set(ps.clone())
+                                                    class=move || if ne_proto.get() == pcmp {
+                                                        "px-2 py-1 rounded bg-[#1c3354] border border-[#4e97fa] text-white text-[10px] font-bold uppercase cursor-pointer"
+                                                    } else {
+                                                        "px-2 py-1 rounded bg-[#222329] border border-[#343640] text-[#bdbdc6] text-[10px] uppercase cursor-pointer"
+                                                    }
+                                                >
+                                                    {p}
+                                                </button>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                </div>
+
+                                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                    <div class="space-y-1">
+                                        <label class="text-[10px] text-[#9e9ea6]">{move || if is_ru() { "Название" } else { "Name" }}</label>
+                                        <input type="text" prop:value=move || ne_name.get() on:input=move |ev| set_ne_name.set(event_target_value(&ev)) class="input-pm text-xs w-full" />
+                                    </div>
+                                    <div class="space-y-1">
+                                        <label class="text-[10px] text-[#9e9ea6]">{move || if is_ru() { "Сервер" } else { "Server" }}</label>
+                                        <input type="text" prop:value=move || ne_addr.get() on:input=move |ev| set_ne_addr.set(event_target_value(&ev)) class="input-pm text-xs font-mono w-full" />
+                                    </div>
+                                    <div class="space-y-1">
+                                        <label class="text-[10px] text-[#9e9ea6]">{move || if is_ru() { "Порт" } else { "Port" }}</label>
+                                        <input type="number" prop:value=move || ne_port.get() on:input=move |ev| set_ne_port.set(event_target_value(&ev)) class="input-pm text-xs font-mono w-full" />
+                                    </div>
+                                </div>
+
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <div class="space-y-1">
+                                        <label class="text-[10px] text-[#9e9ea6]">
+                                            {move || match ne_proto.get().as_str() {
+                                                "tuic" => "UUID (blank = keep)",
+                                                "socks" | "http" => "Username (blank = keep)",
+                                                "wireguard" => "PrivateKey (blank = keep)",
+                                                _ => "UUID / Password (blank = keep)",
+                                            }}
+                                        </label>
+                                        <input type="password" placeholder="••••••••" prop:value=move || ne_cred.get() on:input=move |ev| set_ne_cred.set(event_target_value(&ev)) class="input-pm text-xs font-mono w-full" />
+                                    </div>
+                                    {move || if matches!(ne_proto.get().as_str(), "tuic" | "socks" | "http") {
+                                        view! {
+                                            <div class="space-y-1">
+                                                <label class="text-[10px] text-[#9e9ea6]">"Password (blank = keep)"</label>
+                                                <input type="password" placeholder="••••••••" prop:value=move || ne_pass.get() on:input=move |ev| set_ne_pass.set(event_target_value(&ev)) class="input-pm text-xs font-mono w-full" />
+                                            </div>
+                                        }.into_any()
+                                    } else {
+                                        view! { <div/> }.into_any()
+                                    }}
+                                </div>
+
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <div class="space-y-1">
+                                        <label class="text-[10px] text-[#9e9ea6]">"SNI / ServerName"</label>
+                                        <input type="text" prop:value=move || ne_sni.get() on:input=move |ev| set_ne_sni.set(event_target_value(&ev)) class="input-pm text-xs font-mono w-full" />
+                                    </div>
+                                    <div class="space-y-1">
+                                        <label class="text-[10px] text-[#9e9ea6]">"uTLS Fingerprint"</label>
+                                        <input type="text" placeholder="chrome / firefox / randomized" prop:value=move || ne_fp.get() on:input=move |ev| set_ne_fp.set(event_target_value(&ev)) class="input-pm text-xs font-mono w-full" />
+                                    </div>
+                                </div>
+
+                                <div class="space-y-1">
+                                    <label class="text-[10px] text-[#9e9ea6]">
+                                        {move || if is_ru() { "Правила маршрутизации (по одному на строку: + geosite:youtube / + srs:geosite-ru.srs / - geoip:ru)" } else { "Routing rules (one per line: + geosite:youtube / + srs:geosite-ru.srs / - geoip:ru)" }}
+                                    </label>
+                                    <textarea rows="4" prop:value=move || ne_rules.get() on:input=move |ev| set_ne_rules.set(event_target_value(&ev)) class="input-pm text-xs font-mono w-full" />
+                                </div>
+
+                                <div class="flex justify-end gap-2 pt-2 border-t border-[#25262e]">
+                                    <button on:click=move |_| s_mod.set_editing_node.set(None) class="pm-btn text-xs">
+                                        {move || if is_ru() { "Отмена" } else { "Cancel" }}
+                                    </button>
+                                    <button
+                                        on:click=move |_| {
+                                            let port_num = ne_port.get_untracked().trim().parse::<u16>().unwrap_or(443);
+                                            let rules_vec: Vec<String> = ne_rules
+                                                .get_untracked()
+                                                .lines()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .collect();
+                                            let mut body = serde_json::json!({
+                                                "name": ne_name.get_untracked().trim(),
+                                                "protocol": ne_proto.get_untracked(),
+                                                "address": ne_addr.get_untracked().trim(),
+                                                "port": port_num,
+                                                "sni": ne_sni.get_untracked().trim(),
+                                                "fingerprint": ne_fp.get_untracked().trim(),
+                                                "routingRules": rules_vec,
+                                            });
+                                            let c = ne_cred.get_untracked();
+                                            if !c.trim().is_empty() {
+                                                body["credential"] = serde_json::json!(c.trim());
+                                            }
+                                            let p = ne_pass.get_untracked();
+                                            if !p.trim().is_empty() {
+                                                body["password"] = serde_json::json!(p.trim());
+                                            }
+                                            s_save.save_node_edit(node_id.clone(), body);
+                                        }
+                                        class="pm-btn pm-btn-primary text-xs"
+                                    >
+                                        {move || if is_ru() { "Сохранить" } else { "Save" }}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    }.into_any()
+                }
+            }
         </div>
     }
 }

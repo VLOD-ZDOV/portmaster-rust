@@ -23,38 +23,26 @@ pub fn App() -> impl IntoView {
     let is_side_dash_open = state.is_side_dash_open;
 
     view! {
-        <div class="min-h-screen bg-[#121213] text-[#ffffff] flex flex-col font-sans select-none">
-            // Left Fixed Icon Navigation (Portmaster 1:1)
+        <div class="h-screen w-screen overflow-hidden pm-shell-bg text-[#ffffff] flex flex-row font-sans select-none">
+            // Left Fixed Icon Navigation (64px, matching Qt NavigationBar.qml)
             <Navigation/>
 
-            // Slide-Out Dashboard Drawer
+            // Docked SideDash Column (320px when open, persisted in localStorage like Qt Main.qml)
             <SideDash/>
 
-            // SideDash Backdrop Overlay (click to dismiss)
-            {
-                let s_backdrop = state.clone();
-                move || {
-                    if is_side_dash_open.get() {
-                        let state = s_backdrop.clone();
-                        view! {
-                            <div
-                                on:click=move |_| state.set_side_dash_open.set(false)
-                                class="fixed inset-0 bg-black/50 z-20 left-16 transition-opacity"
-                            ></div>
-                        }.into_any()
-                    } else {
-                        view! { <span/> }.into_any()
-                    }
+            // Main Content Workspace (full width, matching Qt Main.qml RowLayout)
+            <div class=move || {
+                if is_side_dash_open.get() {
+                    "flex-1 min-w-0 flex flex-col h-screen pm-shell-bg transition-all duration-150"
+                } else {
+                    "pl-16 flex-1 min-w-0 flex flex-col h-screen pm-shell-bg transition-all duration-150"
                 }
-            }
-
-            // Main Content Area offset by fixed left navigation (64px / pl-16)
-            <div class="pl-16 flex-1 flex flex-col min-h-screen bg-[#121213]">
-                // Global Header
+            }>
+                // Global Compact Header
                 <Header/>
 
-                // Router / Main View Container
-                <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+                // Router / Main View Container (full-width Qt layout)
+                <main class="flex-1 overflow-y-auto w-full px-6 py-5">
                     {move || {
                         match current_page.get() {
                             Page::Dashboard => view! {

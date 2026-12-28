@@ -317,7 +317,7 @@ pub fn Navigation() -> impl IntoView {
                     view! {
                         <div
                             on:click=move |_| state.navigate(Page::Zapret)
-                            title="DPI Bypass (ByeDPI / Zapret)"
+                            title="Anti-DPI"
                             class=move || {
                                 if current_page.get() == Page::Zapret {
                                     "w-8 h-8 my-2 rounded-[10px] flex items-center justify-center cursor-pointer bg-[#2c2c2c] text-white transition-all scale-105"

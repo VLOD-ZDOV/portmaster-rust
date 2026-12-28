@@ -37,6 +37,10 @@ pub fn AppSwitcher() -> impl IntoView {
     let (new_path, set_new_path) = signal(String::new());
     let (show_import, set_show_import) = signal(false);
     let (import_raw, set_import_raw) = signal(String::new());
+    let (show_cleanup, set_show_cleanup) = signal(false);
+    let (cleanup_days, set_cleanup_days) = signal(90u64);
+    let (cleanup_missing_exe, set_cleanup_missing_exe) = signal(true);
+    let (cleanup_keep_custom, set_cleanup_keep_custom) = signal(true);
 
     let global_split = move || {
         state
@@ -118,6 +122,31 @@ pub fn AppSwitcher() -> impl IntoView {
                     <button
                         on:click={
                             let s = state.clone();
+                            move |_| {
+                                let next = !show_cleanup.get_untracked();
+                                set_show_cleanup.set(next);
+                                set_show_new_modal.set(false);
+                                set_show_import.set(false);
+                                if next {
+                                    s.preview_stale_profiles(
+                                        cleanup_days.get_untracked(),
+                                        cleanup_missing_exe.get_untracked(),
+                                        cleanup_keep_custom.get_untracked(),
+                                    );
+                                }
+                            }
+                        }
+                        class=move || if show_cleanup.get() {
+                            "btn-pm !bg-[#3b2714] text-[#ffd180] border border-[#f59e0b]"
+                        } else {
+                            "btn-pm !bg-[#222222] text-[#f5b864] border border-[#2c2c2c] hover:text-[#ffd180]"
+                        }
+                    >
+                        {move || if lang.get() == crate::i18n::Lang::Ru { "Очистить старые" } else { "Clean Stale" }}
+                    </button>
+                    <button
+                        on:click={
+                            let s = state.clone();
                             move |_| s.toggle_route_by_default()
                         }
                         class=move || {
@@ -133,6 +162,122 @@ pub fn AppSwitcher() -> impl IntoView {
                     </button>
                 </div>
             </div>
+
+            // STALE PROFILES CLEANUP DRAWER (Qt6 AppsView.qml parity)
+            {
+                let s_cln = state.clone();
+                move || if show_cleanup.get() {
+                    let s_prev = s_cln.clone();
+                    let s_del = s_cln.clone();
+                    let s_chk1 = s_cln.clone();
+                    let s_chk2 = s_cln.clone();
+                    let s_inp = s_cln.clone();
+                    let is_ru = move || lang.get() == crate::i18n::Lang::Ru;
+                    let presets: [u64; 4] = [30, 60, 90, 180];
+                    view! {
+                        <div class="pm-card !border-[#f59e0b]/70 space-y-2.5 text-xs">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="font-semibold text-white">
+                                    {move || if is_ru() { "Очистка устаревших профилей:" } else { "Clean stale profiles:" }}
+                                </span>
+                                <span class="text-[#bdbdc6]">
+                                    {move || if is_ru() { "Старше (дней):" } else { "Older than (days):" }}
+                                </span>
+                                <input
+                                    type="number"
+                                    min="0"
+                                    prop:value=move || cleanup_days.get().to_string()
+                                    on:change=move |ev| {
+                                        let v = event_target_value(&ev).trim().parse::<u64>().unwrap_or(90);
+                                        set_cleanup_days.set(v);
+                                        s_inp.preview_stale_profiles(v, cleanup_missing_exe.get_untracked(), cleanup_keep_custom.get_untracked());
+                                    }
+                                    class="input-pm !w-16 !py-1 text-center text-xs"
+                                />
+                                {presets.into_iter().map(|d| {
+                                    let s_p = s_cln.clone();
+                                    view! {
+                                        <button
+                                            on:click=move |_| {
+                                                set_cleanup_days.set(d);
+                                                s_p.preview_stale_profiles(d, cleanup_missing_exe.get_untracked(), cleanup_keep_custom.get_untracked());
+                                            }
+                                            class=move || if cleanup_days.get() == d {
+                                                "px-2 py-0.5 rounded bg-[#3b2714] border border-[#f59e0b] text-white text-[11px] cursor-pointer"
+                                            } else {
+                                                "px-2 py-0.5 rounded bg-[#202025] border border-[#32323a] text-[#bdbdc6] hover:text-white text-[11px] cursor-pointer"
+                                            }
+                                        >
+                                            {move || format!("{d}{}", if is_ru() { "д" } else { "d" })}
+                                        </button>
+                                    }
+                                }).collect_view()}
+                                <label class="inline-flex items-center gap-1.5 text-[#d4d4dc] cursor-pointer ml-2">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || cleanup_missing_exe.get()
+                                        on:change=move |ev| {
+                                            let checked = event_target_checked(&ev);
+                                            set_cleanup_missing_exe.set(checked);
+                                            s_chk1.preview_stale_profiles(cleanup_days.get_untracked(), checked, cleanup_keep_custom.get_untracked());
+                                        }
+                                    />
+                                    <span>{move || if is_ru() { "Нет файла на диске" } else { "Missing executable" }}</span>
+                                </label>
+                                <label class="inline-flex items-center gap-1.5 text-[#d4d4dc] cursor-pointer">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || cleanup_keep_custom.get()
+                                        on:change=move |ev| {
+                                            let checked = event_target_checked(&ev);
+                                            set_cleanup_keep_custom.set(checked);
+                                            s_chk2.preview_stale_profiles(cleanup_days.get_untracked(), cleanup_missing_exe.get_untracked(), checked);
+                                        }
+                                    />
+                                    <span>{move || if is_ru() { "Хранить со своими правилами" } else { "Keep custom rules" }}</span>
+                                </label>
+                            </div>
+                            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <span class="text-[#d4d4dc] text-[11px]">
+                                    {move || {
+                                        if s_cln.cleanup_busy.get() {
+                                            return if is_ru() { "Сканирование профилей...".to_string() } else { "Scanning profiles...".to_string() };
+                                        }
+                                        match s_cln.cleanup_preview.get() {
+                                            Some(r) => if is_ru() {
+                                                format!("Найдено к удалению: {} из {} (нет файла: {}, неактивных > {} дн.: {})", r.matched, r.total_local, r.missing_executable, r.stale_days, r.stale_inactive)
+                                            } else {
+                                                format!("Matched: {} of {} (missing exe: {}, inactive > {}d: {})", r.matched, r.total_local, r.missing_executable, r.stale_days, r.stale_inactive)
+                                            },
+                                            None => if is_ru() { "Нажмите «Проверить» для подсчёта.".to_string() } else { "Click Preview to scan.".to_string() },
+                                        }
+                                    }}
+                                </span>
+                                <div class="flex items-center gap-2">
+                                    <button
+                                        on:click=move |_| s_prev.preview_stale_profiles(cleanup_days.get_untracked(), cleanup_missing_exe.get_untracked(), cleanup_keep_custom.get_untracked())
+                                        class="pm-btn text-[11px]"
+                                    >
+                                        {move || if is_ru() { "Проверить" } else { "Preview" }}
+                                    </button>
+                                    <button
+                                        disabled=move || s_del.cleanup_busy.get() || s_del.cleanup_preview.get().map(|r| r.matched).unwrap_or(0) == 0
+                                        on:click=move |_| s_del.cleanup_stale_profiles(cleanup_days.get_untracked(), cleanup_missing_exe.get_untracked(), cleanup_keep_custom.get_untracked())
+                                        class="pm-btn pm-btn-danger text-[11px] font-semibold"
+                                    >
+                                        {move || {
+                                            let n = s_del.cleanup_preview.get().map(|r| r.matched).unwrap_or(0);
+                                            if is_ru() { format!("Удалить ({n})") } else { format!("Delete ({n})") }
+                                        }}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! { <span/> }.into_any()
+                }
+            }
 
             // CREATE NEW PROFILE DRAWER
             {
