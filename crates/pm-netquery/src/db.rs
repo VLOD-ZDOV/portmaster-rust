@@ -310,6 +310,52 @@ impl Database {
         )?)
     }
 
+    /// Returns `(last_activity_unix, has_active_connection)` for every profile
+    /// present in either live (`main.connections`) or persisted (`history.connections`).
+    pub fn profile_last_activity(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (i64, bool)>, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT profile, MAX(COALESCE(ended, started)) AS last_ts, \
+                    MAX(CASE WHEN active = 1 THEN 1 ELSE 0 END) AS is_active \
+             FROM ( \
+                 SELECT profile, started, ended, active FROM main.connections \
+                 UNION ALL \
+                 SELECT profile, started, ended, active FROM history.connections \
+             ) \
+             WHERE profile IS NOT NULL AND profile != '' \
+             GROUP BY profile",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let prof: String = r.get(0)?;
+            let ts_str: Option<String> = r.get(1)?;
+            let active: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+            Ok((prof, ts_str, active != 0))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (raw_prof, ts_str, is_active) = row?;
+            let id = raw_prof
+                .strip_prefix("core:profiles/local/")
+                .or_else(|| raw_prof.strip_prefix("local/"))
+                .unwrap_or(&raw_prof)
+                .to_string();
+            let ts = ts_str
+                .as_deref()
+                .and_then(|s| crate::timefmt::parse_sqlite(s).or_else(|| crate::timefmt::parse_rfc3339(s)))
+                .unwrap_or(0);
+            let entry = out.entry(id).or_insert((0, false));
+            if ts > entry.0 {
+                entry.0 = ts;
+            }
+            if is_active {
+                entry.1 = true;
+            }
+        }
+        Ok(out)
+    }
+
     /// Go `RemoveAllHistoryData`.
     pub fn remove_all_history(&self) -> Result<(), DbError> {
         self.lock().execute("DELETE FROM history.connections", [])?;

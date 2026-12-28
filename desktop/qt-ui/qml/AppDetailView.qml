@@ -546,7 +546,7 @@ Item {
                 spacing: 12
 
                 Label {
-                    text: "Zapret DPI:"
+                    text: "Anti-DPI:"
                     color: "#9e9ea6"; font.pixelSize: 11; font.bold: true
                 }
 

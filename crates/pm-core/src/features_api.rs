@@ -654,8 +654,8 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
     // ------------------------------------------------------------------
     // 5. Stale / missing-executable application profiles cleanup
     // ------------------------------------------------------------------
-    let cl_db = Arc::clone(&deps.databases);
     let cl_profs = Arc::clone(&deps.profiles);
+    let cl_fw = Arc::clone(&deps.firewall);
     api.register_endpoint(
         Endpoint::new(
             "profiles/cleanup",
@@ -675,10 +675,11 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
                 .get("staleDays")
                 .and_then(Value::as_u64)
                 .unwrap_or(90);
+            // Preserve profiles with custom rules by default so user rules are never wiped accidentally.
             let keep_custom = body
                 .get("keepWithCustomRules")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(true);
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -690,50 +691,8 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
                 0
             };
 
-            // Collect last activity timestamps and active profile IDs from connection history.
-            let mut last_seen: std::collections::HashMap<String, i64> =
-                std::collections::HashMap::new();
-            let mut active_profiles: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let net_db = cl_db.interface(Options::default());
-            if let Ok(records) = net_db.query(&Query::new("network:tree/")) {
-                for rec in records {
-                    let Ok(val) = serde_json::from_slice::<Value>(&rec.data) else {
-                        continue;
-                    };
-                    let raw_prof = val
-                        .get("Profile")
-                        .or_else(|| val.get("profile"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if raw_prof.is_empty() {
-                        continue;
-                    }
-                    let id = raw_prof
-                        .strip_prefix("core:profiles/local/")
-                        .or_else(|| raw_prof.strip_prefix("local/"))
-                        .unwrap_or(raw_prof)
-                        .to_string();
-                    let started = val
-                        .get("Started")
-                        .or_else(|| val.get("started"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    let ended = val
-                        .get("Ended")
-                        .or_else(|| val.get("ended"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    if ended == 0 {
-                        active_profiles.insert(id.clone());
-                    }
-                    let ts = ended.max(started);
-                    let entry = last_seen.entry(id).or_insert(0);
-                    if ts > *entry {
-                        *entry = ts;
-                    }
-                }
-            }
+            // Read real connection activity from netquery SQLite (live + history).
+            let activity = cl_fw.netquery_db.profile_last_activity().unwrap_or_default();
 
             let all_local = cl_profs
                 .store()
@@ -751,7 +710,8 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
                 if prof.internal || prof.source != "local" {
                     continue;
                 }
-                if active_profiles.contains(&prof.id) {
+                let (seen_ts, is_active) = activity.get(&prof.id).copied().unwrap_or((0, false));
+                if is_active {
                     continue;
                 }
                 if keep_custom && !prof.config.is_empty() {
@@ -771,7 +731,6 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
                         path.is_absolute() && !path.exists()
                     });
 
-                let seen_ts = last_seen.get(&prof.id).copied().unwrap_or(0);
                 let last_activity = seen_ts.max(prof.last_edited).max(prof.created);
                 let is_stale =
                     stale_days > 0 && last_activity > 0 && last_activity < stale_cutoff;
@@ -801,6 +760,7 @@ pub fn register_api(api: &Api, deps: FeaturesApiDeps) -> pm_api::Result<()> {
                 if let Err(e) = cl_profs.refresh() {
                     tracing::warn!(%e, "cleanup: failed to refresh profiles cache");
                 }
+                cl_fw.reset_routing_flows(false);
             }
 
             serde_json::to_value(json!({

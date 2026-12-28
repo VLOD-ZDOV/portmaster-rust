@@ -1934,6 +1934,13 @@ impl Firewall {
     /// Refreshes verdicts and OS interception state for a single local profile.
     pub fn reset_profile_verdicts(&self, source: &str, id: &str) {
         self.handler.reset_profile_connection_verdict(source, id);
+        #[cfg(target_os = "linux")]
+        {
+            let ipv6 = self.env.ipv6_enabled();
+            if let Err(error) = self.conntrack.delete_all_marked(ipv6) {
+                tracing::warn!(%error, "filter: failed to flush marked conntrack on profile update");
+            }
+        }
         self.clear_winkext_cache();
     }
 

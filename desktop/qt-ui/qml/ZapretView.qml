@@ -961,6 +961,9 @@ Item {
                                         visible: (pm.zapretAutotune.targets || []).indexOf("youtube") >= 0
                                         text: "Vid " + (modelData.videoOk ? "✓" : "✗")
                                         color: modelData.videoOk ? "#1de966" : "#8e8e98"; font.pixelSize: 10
+                                        ToolTip.visible: vidRowMa.containsMouse
+                                        ToolTip.text: pm.isRu ? "Видео-CDN YouTube (redirector.googlevideo.com)" : "YouTube Video CDN (redirector.googlevideo.com)"
+                                        MouseArea { id: vidRowMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                                     }
                                     Label {
                                         visible: (pm.zapretAutotune.targets || []).indexOf("discord") >= 0
@@ -1256,6 +1259,9 @@ Item {
                                             text: !chk ? "Vid —" : (chk.videoOk ? "Vid ✓" : "Vid ✗")
                                             color: !chk ? "#7e7e8a" : (chk.videoOk ? "#1de966" : "#9e9ea6")
                                         }
+                                        ToolTip.visible: vidBadgeMa.containsMouse
+                                        ToolTip.text: pm.isRu ? "Видео-CDN YouTube (redirector.googlevideo.com)" : "YouTube Video CDN (redirector.googlevideo.com)"
+                                        MouseArea { id: vidBadgeMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                                     }
                                     Rectangle {
                                         height: 22; radius: 4; width: dcBadge.implicitWidth + 10

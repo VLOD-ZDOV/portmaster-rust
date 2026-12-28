@@ -282,29 +282,92 @@ Item {
         Rectangle {
             visible: root.showSubDrawer
             Layout.fillWidth: true
-            height: 50; radius: 6; color: "#1d1e24"; border.color: "#4e97fa"
-            RowLayout {
-                anchors.fill: parent; anchors.margins: 10; spacing: 10
-                TextField {
-                    id: subUrlField
-                    Layout.fillWidth: true
-                    placeholderText: "https://example.com/subscription"
-                    placeholderTextColor: "#66666e"; color: "#ffffff"; font.pixelSize: 12
-                    background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
-                }
-                Rectangle {
-                    height: 28; radius: 4; color: "#4e97fa"
-                    implicitWidth: saveSubLbl.implicitWidth + 18
-                    Label { id: saveSubLbl; anchors.centerIn: parent; text: pm.isRu ? "Добавить" : "Import"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
-                    MouseArea {
-                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (subUrlField.text.trim() !== "") {
-                                pm.addSubscription(subUrlField.text.trim())
-                                subUrlField.text = ""; root.showSubDrawer = false
+            implicitHeight: subDrawerCol.implicitHeight + 20
+            radius: 6; color: "#1d1e24"; border.color: "#4e97fa"
+            property string hwidMode: "auto" // "auto" | "random" | "custom"
+            function genHexHwid() {
+                var chars = "0123456789abcdef"
+                var s = ""
+                for (var i = 0; i < 32; i++) s += chars[Math.floor(Math.random() * 16)]
+                return s
+            }
+            ColumnLayout {
+                id: subDrawerCol
+                anchors.fill: parent; anchors.margins: 10; spacing: 8
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 10
+                    TextField {
+                        id: subUrlField
+                        Layout.fillWidth: true
+                        placeholderText: "https://example.com/subscription"
+                        placeholderTextColor: "#66666e"; color: "#ffffff"; font.pixelSize: 12
+                        background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
+                    }
+                    Rectangle {
+                        height: 28; radius: 4; color: "#4e97fa"
+                        implicitWidth: saveSubLbl.implicitWidth + 18
+                        Label { id: saveSubLbl; anchors.centerIn: parent; text: pm.isRu ? "Добавить" : "Import"; color: "#ffffff"; font.pixelSize: 11; font.bold: true }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (subUrlField.text.trim() !== "") {
+                                    var box = subDrawerCol.parent
+                                    var isRand = (box.hwidMode === "random")
+                                    var hwidVal = (box.hwidMode === "custom") ? subHwidField.text.trim() : ""
+                                    pm.addSubscription(subUrlField.text.trim(), hwidVal, isRand)
+                                    subUrlField.text = ""; subHwidField.text = ""; root.showSubDrawer = false
+                                }
                             }
                         }
                     }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 6
+                    Label { text: "HWID:"; color: "#9e9ea6"; font.pixelSize: 10; font.bold: true }
+                    Repeater {
+                        model: [
+                            { id: "auto",   ru: "Авто",       en: "Auto" },
+                            { id: "random", ru: "Случайный",  en: "Random" },
+                            { id: "custom", ru: "Свой HWID",  en: "Custom" }
+                        ]
+                        delegate: Rectangle {
+                            height: 24; radius: 4
+                            property var box: subDrawerCol.parent
+                            color: box.hwidMode === modelData.id ? "#1c3354" : "#15161b"
+                            border.color: box.hwidMode === modelData.id ? "#4e97fa" : "#2e2e38"
+                            implicitWidth: hmLbl.implicitWidth + 12
+                            Label { id: hmLbl; anchors.centerIn: parent; text: pm.isRu ? modelData.ru : modelData.en; color: "#ffffff"; font.pixelSize: 10 }
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    box.hwidMode = modelData.id
+                                    if (modelData.id === "custom" && subHwidField.text.trim() === "") {
+                                        subHwidField.text = box.genHexHwid()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TextField {
+                        id: subHwidField
+                        visible: subDrawerCol.parent.hwidMode === "custom"
+                        Layout.fillWidth: true
+                        height: 26
+                        placeholderText: pm.isRu ? "Введите свой x-hwid или сгенерируйте..." : "Enter custom x-hwid or generate..."
+                        placeholderTextColor: "#66666e"; color: "#89b7ff"; font.pixelSize: 11; font.family: "monospace"
+                        background: Rectangle { color: "#121213"; radius: 4; border.color: "#2e2e32" }
+                    }
+                    Rectangle {
+                        visible: subDrawerCol.parent.hwidMode === "custom"
+                        height: 26; radius: 4; color: "#222430"; border.color: "#383c50"
+                        implicitWidth: rollLbl.implicitWidth + 12
+                        Label { id: rollLbl; anchors.centerIn: parent; text: pm.isRu ? "🎲 Сгенерировать" : "🎲 Roll"; color: "#dcdce4"; font.pixelSize: 10 }
+                        MouseArea {
+                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: subHwidField.text = subDrawerCol.parent.genHexHwid()
+                        }
+                    }
+                    Item { visible: subDrawerCol.parent.hwidMode !== "custom"; Layout.fillWidth: true }
                 }
             }
         }
@@ -989,6 +1052,20 @@ Item {
                                 RowLayout {
                                     anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 6
                                     Label { text: (modelData.name || "Sub") + " (" + (modelData.node_count || 0) + ")"; color: "#d4d4dc"; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Label {
+                                        visible: !!(modelData.hwid && modelData.hwid.length > 0)
+                                        text: "HWID"
+                                        color: "#89b7ff"; font.pixelSize: 9; font.bold: true
+                                        ToolTip.visible: hwidBadgeMa.containsMouse
+                                        ToolTip.text: "x-hwid: " + (modelData.hwid || "")
+                                        MouseArea { id: hwidBadgeMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                                    }
+                                    Label {
+                                        text: "🎲"; font.pixelSize: 11
+                                        ToolTip.visible: diceMa.containsMouse
+                                        ToolTip.text: pm.isRu ? "Сменить HWID на случайный и обновить" : "Assign new random HWID and refresh"
+                                        MouseArea { id: diceMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: pm.updateSubscriptionHwid(modelData.id, "", true) }
+                                    }
                                     Label { text: "↻"; color: "#4e97fa"; font.pixelSize: 13; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.refreshSubscription(modelData.id) } }
                                     Label { text: "✕"; color: "#e01d1d"; font.pixelSize: 11; MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: pm.deleteSubscription(modelData.id) } }
                                 }

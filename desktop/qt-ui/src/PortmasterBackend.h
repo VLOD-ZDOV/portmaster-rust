@@ -531,7 +531,8 @@ public:
     Q_INVOKABLE void resetAllAppOverrides();
     Q_INVOKABLE void toggleXrayConnect();
     Q_INVOKABLE void connectNode(const QString& nodeId);
-    Q_INVOKABLE void addSubscription(const QString& url);
+    Q_INVOKABLE void addSubscription(const QString& url, const QString& hwid = QString(), bool randomHwid = false);
+    Q_INVOKABLE void updateSubscriptionHwid(const QString& id, const QString& hwid, bool randomHwid);
     Q_INVOKABLE void addManualLink(const QString& links);
     Q_INVOKABLE void refreshSubscription(const QString& id);
     Q_INVOKABLE void refreshAllSubscriptions();

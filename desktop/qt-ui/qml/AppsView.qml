@@ -19,7 +19,7 @@ Item {
     property bool showCleanupDrawer: false
     property int cleanupDays: 90
     property bool cleanupMissingExe: true
-    property bool cleanupKeepCustom: false
+    property bool cleanupKeepCustom: true
 
     function toggleSelected(k) {
         var next = Object.assign({}, selectedKeys)

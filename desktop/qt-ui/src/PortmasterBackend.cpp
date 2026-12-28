@@ -1424,7 +1424,7 @@ void PortmasterBackend::setLanguage(const QString& code) {
 QString PortmasterBackend::t(const QString& key, const QString& lang) const {
     static const QMap<QString, QString> ru = {
         {"nav.apps", "Приложения"}, {"nav.monitor", "Монитор активности"},
-        {"nav.xray", "Xray VPN"}, {"nav.zapret", "Zapret DPI"}, {"nav.settings", "Настройки"},
+        {"nav.xray", "Xray VPN"}, {"nav.zapret", "Anti-DPI"}, {"nav.settings", "Настройки"},
         {"nav.help", "Справка"}, {"nav.tools", "Инструменты"},
         {"nav.pause", "Пауза"}, {"nav.power", "Питание"},
         {"apps.title", "Приложения"}, {"apps.search", "Поиск приложений..."},
@@ -1467,7 +1467,7 @@ QString PortmasterBackend::t(const QString& key, const QString& lang) const {
     };
     static const QMap<QString, QString> en = {
         {"nav.apps", "Apps"}, {"nav.monitor", "Monitor"},
-        {"nav.xray", "Xray VPN"}, {"nav.zapret", "Zapret DPI"}, {"nav.settings", "Settings"},
+        {"nav.xray", "Xray VPN"}, {"nav.zapret", "Anti-DPI"}, {"nav.settings", "Settings"},
         {"nav.help", "Support"}, {"nav.tools", "Tools"},
         {"nav.pause", "Pause"}, {"nav.power", "Power"},
         {"apps.title", "Applications"}, {"apps.search", "Search applications..."},
@@ -4020,10 +4020,41 @@ void PortmasterBackend::connectNode(const QString& nodeId) {
     });
 }
 
-void PortmasterBackend::addSubscription(const QString& url) {
-    QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("url"), url.trimmed()}}).toJson();
-    m_api->httpPost(QStringLiteral("/api/v1/xray/subscriptions"), body, QStringLiteral("application/json"), [this](int, const QByteArray&, const QString&) {
+void PortmasterBackend::addSubscription(const QString& url, const QString& hwid, bool randomHwid) {
+    QJsonObject obj{{QStringLiteral("url"), url.trimmed()}};
+    if (!hwid.trimmed().isEmpty()) {
+        obj.insert(QStringLiteral("hwid"), hwid.trimmed());
+    } else if (randomHwid) {
+        obj.insert(QStringLiteral("randomHwid"), true);
+    }
+    QByteArray body = QJsonDocument(obj).toJson();
+    m_api->httpPost(QStringLiteral("/api/v1/xray/subscriptions"), body, QStringLiteral("application/json"), [this](int code, const QByteArray& resp, const QString& err) {
         refreshHttpData();
+        if (code != 200) {
+            const QString apiMsg = QJsonDocument::fromJson(resp).object().value(QStringLiteral("error")).toString().trimmed();
+            const QString msg = !apiMsg.isEmpty() ? apiMsg : err;
+            emit toastMessage(QStringLiteral("Xray"),
+                msg.isEmpty() ? (m_ru ? QStringLiteral("Не удалось добавить подписку.") : QStringLiteral("Failed to add subscription.")) : msg,
+                true);
+        }
+    });
+}
+
+void PortmasterBackend::updateSubscriptionHwid(const QString& id, const QString& hwid, bool randomHwid) {
+    QJsonObject obj{{QStringLiteral("id"), id}};
+    if (randomHwid) {
+        obj.insert(QStringLiteral("randomHwid"), true);
+    } else {
+        obj.insert(QStringLiteral("hwid"), hwid.trimmed());
+    }
+    QByteArray body = QJsonDocument(obj).toJson();
+    m_api->httpPut(QStringLiteral("/api/v1/xray/subscriptions"), body, QStringLiteral("application/json"), [this](int code, const QByteArray&, const QString&) {
+        refreshHttpData();
+        if (code == 200) {
+            emit toastMessage(QStringLiteral("Xray"),
+                m_ru ? QStringLiteral("HWID обновлён и подписка перезагружена.") : QStringLiteral("HWID updated and subscription refreshed."),
+                false);
+        }
     });
 }
 
