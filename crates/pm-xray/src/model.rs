@@ -279,10 +279,14 @@ pub struct Subscription {
     /// Number of nodes from the last refresh.
     #[serde(default)]
     pub node_count: usize,
+    /// Optional custom or generated HWID sent in the `x-hwid` header.
+    /// When empty, a deterministic per-URL HWID is used.
+    #[serde(default)]
+    pub hwid: String,
 }
 
 /// Payload of `POST xray/subscriptions`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AddSubscriptionRequest {
     /// Optional: the UI only sends the URL.
     #[serde(default)]
@@ -290,6 +294,12 @@ pub struct AddSubscriptionRequest {
     pub url: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Explicit HWID to send in `x-hwid`.
+    #[serde(default)]
+    pub hwid: Option<String>,
+    /// Generate and persist a fresh random HWID when `hwid` is empty.
+    #[serde(rename = "randomHwid", alias = "random_hwid", default)]
+    pub random_hwid: bool,
 }
 
 fn default_enabled() -> bool {
@@ -308,6 +318,10 @@ pub struct UpdateSubscriptionRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub hwid: Option<String>,
+    #[serde(rename = "randomHwid", alias = "random_hwid", default)]
+    pub random_hwid: Option<bool>,
 }
 
 /// Payload of `POST xray/connect`.

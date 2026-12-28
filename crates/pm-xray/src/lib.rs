@@ -3306,6 +3306,7 @@ mod tests {
                 name: "Sub 1".into(),
                 url: "vless://00010203-0405-0607-0809-0a0b0c0d0e0f@one.example.com:443#Node1".into(),
                 enabled: true,
+                ..AddSubscriptionRequest::default()
             })
             .unwrap();
         let sub2 = xray
@@ -3314,6 +3315,7 @@ mod tests {
                 name: "Sub 2".into(),
                 url: "vless://10010203-0405-0607-0809-0a0b0c0d0e0f@two.example.com:443#Node2".into(),
                 enabled: true,
+                ..AddSubscriptionRequest::default()
             })
             .unwrap();
         xray.refresh(&sub1.id, None);

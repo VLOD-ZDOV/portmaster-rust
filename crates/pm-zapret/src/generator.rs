@@ -96,6 +96,8 @@ fn gen_native(rng: &mut SmallRng) -> (String, Vec<String>, String, String) {
     ];
     let pads: [Option<usize>; 5] = [None, None, Some(1400), Some(1600), Some(2000)];
     let disorder_ttls: [Option<u32>; 5] = [None, None, Some(1), Some(2), Some(3)];
+    let oobs: [Option<&str>; 4] = [None, None, Some("1"), Some("midsld")];
+    let msses: [Option<u32>; 4] = [None, None, Some(88), Some(128)];
     let vers: [Option<&str>; 4] = [None, Some("0301"), Some("0303"), Some("rand")];
     let delays = [1u64, 2, 3, 4];
 
@@ -103,11 +105,22 @@ fn gen_native(rng: &mut SmallRng) -> (String, Vec<String>, String, String) {
     let split = split_modes[rng.random_range(0..split_modes.len())];
     let pad = pads[rng.random_range(0..pads.len())];
     let dttl = disorder_ttls[rng.random_range(0..disorder_ttls.len())];
+    let oob = oobs[rng.random_range(0..oobs.len())];
+    let mss = msses[rng.random_range(0..msses.len())];
     let ver = vers[rng.random_range(0..vers.len())];
     let delay = delays[rng.random_range(0..delays.len())];
 
     let mut args = Vec::new();
     let mut parts = Vec::new();
+    if let Some(o) = oob {
+        args.push(format!("--oob={o}"));
+        parts.push(format!("oob={o}"));
+    }
+    if let Some(m) = mss {
+        args.push(format!("--mss={m}"));
+        args.push("--sndbuf=512".to_string());
+        parts.push(format!("mss={m}"));
+    }
     if let Some(p) = pad {
         args.push(format!("--tls-pad={p}"));
         parts.push(format!("pad={p}"));

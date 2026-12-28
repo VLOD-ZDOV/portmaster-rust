@@ -268,6 +268,7 @@ fn api_never_exposes_node_secrets_or_subscription_credentials() {
             name: String::new(),
             url: "https://user:secret@example.com/sub?header-X-Key=token".into(),
             enabled: false,
+            ..AddSubscriptionRequest::default()
         })
         .unwrap();
     let node = XrayNode {

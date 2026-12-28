@@ -34,6 +34,7 @@ fn subscription_crud_and_refresh() {
             name: "My VPN".into(),
             url: "https://example.com/sub".into(),
             enabled: true,
+            ..AddSubscriptionRequest::default()
         })
         .unwrap();
     assert_eq!(store.list().unwrap().len(), 1);
@@ -59,11 +60,30 @@ fn subscription_crud_and_refresh() {
             name: Some("Renamed".into()),
             url: None,
             enabled: Some(false),
+            ..UpdateSubscriptionRequest::default()
         })
         .unwrap();
     assert_eq!(updated.name, "Renamed");
     assert!(!updated.enabled);
     assert_eq!(store.get(&created.id).unwrap().name, "Renamed");
+
+    // Verify random and custom HWID persistence on subscriptions.
+    let rand_hwid_sub = store
+        .update(&UpdateSubscriptionRequest {
+            id: created.id.clone(),
+            random_hwid: Some(true),
+            ..UpdateSubscriptionRequest::default()
+        })
+        .unwrap();
+    assert_eq!(rand_hwid_sub.hwid.len(), 32);
+    let custom_hwid_sub = store
+        .update(&UpdateSubscriptionRequest {
+            id: created.id.clone(),
+            hwid: Some("my-custom-device-hwid".into()),
+            ..UpdateSubscriptionRequest::default()
+        })
+        .unwrap();
+    assert_eq!(custom_hwid_sub.hwid, "my-custom-device-hwid");
 
     store.remove(&created.id).unwrap();
     assert!(store.list().unwrap().is_empty());
@@ -80,6 +100,7 @@ fn replaces_nodes_and_removes_stale_ones() {
             name: "Second".into(),
             url: "https://example.com/sub2".into(),
             enabled: true,
+            ..AddSubscriptionRequest::default()
         })
         .unwrap();
 
@@ -105,6 +126,7 @@ fn direct_links_refresh_without_fetcher() {
             name: "Direct NL".into(),
             url: link.into(),
             enabled: true,
+            ..AddSubscriptionRequest::default()
         })
         .unwrap();
 
@@ -200,6 +222,7 @@ fn subscription_decoding_with_cyrillic_and_unicode_does_not_panic() {
             name: "Cyrillic Sub".into(),
             url: "https://example.com/cyrillic".into(),
             enabled: true,
+            ..AddSubscriptionRequest::default()
         })
         .unwrap();
 

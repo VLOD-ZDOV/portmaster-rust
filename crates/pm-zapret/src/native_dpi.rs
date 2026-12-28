@@ -13,6 +13,10 @@
 //! - `--disorder-ttl=<ttl>` (alias `--fake-ttl=<ttl>`): real TCP disorder — sends the
 //!   first real segment with low TTL so later segments arrive first, then OS TCP
 //!   retransmits the first segment with normal TTL for clean server reassembly.
+//! - `--oob=<pos>` (optional `--oob-byte=<char|hex>`): sends 1 TCP Out-Of-Band urgent byte
+//!   (`MSG_OOB`) inside SNI/ClientHello (works in userspace on both Linux and Windows).
+//! - `--mss=<bytes>` / `--sndbuf=<bytes>`: clamps `TCP_MAXSEG` (Linux) and shrinks `SO_SNDBUF`
+//!   (Linux & Windows) before `connect()`, with automatic chunked split fallback on Windows.
 //! - `--http-mod`: HTTP Host header casing/spacing tweaks + method split.
 //! - `--udp-fake=<repeats>` + `--udp-ttl=<ttl>`: TTL-limited fake UDP packets for
 //!   QUIC Initial and Discord Voice / STUN discovery.
@@ -52,6 +56,14 @@ pub struct DesyncGroup {
     pub fake_ttl: Option<u32>,
     pub fake_repeats: usize,
     pub fake_sni: String,
+    /// Optional position to inject 1 TCP Out-Of-Band urgent byte (`--oob=1|midsld|host+1`).
+    pub oob_pos: Option<String>,
+    /// Byte value sent via `MSG_OOB` (default `b'a'`).
+    pub oob_byte: u8,
+    /// Optional TCP MSS clamp applied before `connect()` (`--mss=88..1460`).
+    pub mss: Option<u32>,
+    /// Optional small TCP send buffer (`SO_SNDBUF`) applied before `connect()` (`--sndbuf=512`).
+    pub sndbuf: Option<usize>,
     pub http_mod: bool,
     pub udp_fake_repeats: usize,
     pub udp_fake_ttl: u32,
@@ -71,6 +83,10 @@ impl Default for DesyncGroup {
             fake_ttl: None,
             fake_repeats: 1,
             fake_sni: "www.google.com".to_string(),
+            oob_pos: None,
+            oob_byte: b'a',
+            mss: None,
+            sndbuf: None,
             http_mod: false,
             udp_fake_repeats: 0,
             udp_fake_ttl: 7,
@@ -143,6 +159,31 @@ impl NativeDpiConfig {
                 } else if let Some(val) = tok.strip_prefix("--fake-sni=") {
                     if !val.trim().is_empty() {
                         g.fake_sni = val.trim().to_string();
+                    }
+                } else if let Some(val) = tok.strip_prefix("--oob=") {
+                    let pos = val.trim();
+                    if !pos.is_empty() {
+                        g.oob_pos = Some(pos.to_string());
+                        has_any = true;
+                    }
+                } else if let Some(val) = tok.strip_prefix("--oob-byte=") {
+                    let v = val.trim();
+                    if let Some(hex_str) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                        if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                            g.oob_byte = b;
+                        }
+                    } else if let Some(b) = v.as_bytes().first() {
+                        g.oob_byte = *b;
+                    }
+                } else if let Some(val) = tok.strip_prefix("--mss=") {
+                    if let Ok(m) = val.parse::<u32>() {
+                        g.mss = Some(m.clamp(64, 1460));
+                        has_any = true;
+                    }
+                } else if let Some(val) = tok.strip_prefix("--sndbuf=") {
+                    if let Ok(sz) = val.parse::<usize>() {
+                        g.sndbuf = Some(sz.clamp(256, 65_536));
+                        has_any = true;
                     }
                 } else if tok == "--http-mod" {
                     g.http_mod = true;
@@ -501,7 +542,7 @@ async fn handle_tcp_connect(
     let should_desync = state.config.should_desync_host(&effective_host);
 
     if !should_desync {
-        let mut upstream = connect_any(&addrs).await?;
+        let mut upstream = connect_any(&addrs, None).await?;
         upstream.write_all(&first_buf).await?;
         return relay_bidirectional(client, upstream, cancel).await;
     }
@@ -520,7 +561,7 @@ async fn handle_tcp_connect(
     let mut reply_buf = vec![0u8; 16384];
     for (attempt_num, &group_idx) in order.iter().enumerate() {
         let group = &state.config.groups[group_idx];
-        let Ok(mut upstream) = connect_any(&addrs).await else {
+        let Ok(mut upstream) = connect_any(&addrs, Some(group)).await else {
             continue;
         };
         if send_desynced_payload(&mut upstream, &first_buf, tls_info.as_ref(), group)
@@ -557,9 +598,65 @@ async fn handle_tcp_connect(
     Ok(())
 }
 
-async fn connect_any(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
+async fn connect_any(
+    addrs: &[SocketAddr],
+    group: Option<&DesyncGroup>,
+) -> std::io::Result<TcpStream> {
+    let mss = group.and_then(|g| g.mss);
+    let sndbuf = group.and_then(|g| g.sndbuf);
+    let need_socket2 = mss.is_some() || sndbuf.is_some();
+
     let mut last_err = std::io::Error::new(std::io::ErrorKind::NotConnected, "no addresses");
     for &addr in addrs.iter().take(4) {
+        if need_socket2 {
+            let connect_res = tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
+                let domain = if addr.is_ipv6() {
+                    socket2::Domain::IPV6
+                } else {
+                    socket2::Domain::IPV4
+                };
+                let sock = socket2::Socket::new(
+                    domain,
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )?;
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_os = "macos"
+                ))]
+                if let Some(m) = mss {
+                    let _ = sock.set_tcp_mss(m);
+                }
+                let eff_sndbuf = sndbuf.or_else(|| {
+                    if cfg!(windows) {
+                        mss.map(|m| ((m as usize) * 4).clamp(512, 4096))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(sz) = eff_sndbuf {
+                    let _ = sock.set_send_buffer_size(sz);
+                }
+                let _ = sock.set_tcp_nodelay(true);
+                sock.connect_timeout(&addr.into(), CONNECT_TIMEOUT)?;
+                sock.set_nonblocking(true)?;
+                Ok(sock.into())
+            })
+            .await;
+
+            match connect_res {
+                Ok(Ok(std_stream)) => match TcpStream::from_std(std_stream) {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = e,
+                },
+                Ok(Err(e)) => last_err = e,
+                Err(e) => last_err = std::io::Error::other(e.to_string()),
+            }
+            continue;
+        }
+
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
@@ -572,6 +669,21 @@ async fn connect_any(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
         }
     }
     Err(last_err)
+}
+
+async fn send_oob_byte(upstream: &TcpStream, byte: u8) -> std::io::Result<()> {
+    let buf = [byte];
+    let sock = socket2::SockRef::from(upstream);
+    for _ in 0..8 {
+        upstream.writable().await?;
+        match sock.send_out_of_band(&buf) {
+            Ok(n) if n > 0 => return Ok(()),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 async fn send_desynced_payload(
@@ -627,8 +739,8 @@ async fn send_desynced_payload(
         work_payload.to_vec()
     };
 
-    // 3. TCP segmentation (`--split=...`) with `TCP_NODELAY`, optional micro-delay,
-    //    and optional true TCP Disorder (`--disorder-ttl` / `--fake-ttl`).
+    // 3. TCP segmentation (`--split=...`), optional TCP OOB (`--oob=...`),
+    //    optional micro-delay, and optional true TCP Disorder (`--disorder-ttl`).
     let mut split_offsets: Vec<usize> = if !group.split_positions.is_empty() {
         if let Some(info) = parse_tls_client_hello(&transformed) {
             resolve_tls_positions(&group.split_positions, &info, transformed.len())
@@ -640,6 +752,36 @@ async fn send_desynced_payload(
     } else {
         Vec::new()
     };
+
+    // Resolve optional TCP OOB position (`--oob=1|midsld|host+1`).
+    let oob_offset: Option<usize> = group.oob_pos.as_ref().and_then(|spec| {
+        let single = vec![spec.clone()];
+        let resolved = if let Some(info) = parse_tls_client_hello(&transformed) {
+            resolve_tls_positions(&single, &info, transformed.len())
+        } else if is_http_request(&transformed) {
+            resolve_http_positions(&single, &transformed)
+        } else {
+            resolve_numeric_positions(&single, transformed.len())
+        };
+        resolved.into_iter().next()
+    });
+    if let Some(pos) = oob_offset {
+        if !split_offsets.contains(&pos) {
+            split_offsets.push(pos);
+            split_offsets.sort_unstable();
+        }
+    }
+
+    // On Windows Winsock enforces a 536B TCP_MAXSEG floor, so when `--mss` is set
+    // we also slice the ClientHello into mss-sized chunks with TCP_NODELAY.
+    if cfg!(windows) && group.mss.is_some() && split_offsets.is_empty() && transformed.len() > 4 {
+        let step = (group.mss.unwrap_or(88) as usize).clamp(32, 256);
+        let mut off = step;
+        while off < transformed.len() && off <= 512 {
+            split_offsets.push(off);
+            off += step;
+        }
+    }
 
     // Disorder requires at least 2 segments so segment 0 can be TTL-dropped and
     // retransmitted by the OS after segment 1 arrives at the server.
@@ -660,6 +802,13 @@ async fn send_desynced_payload(
     let orig_ttl = upstream.ttl().unwrap_or(DEFAULT_NORMAL_TTL);
     let mut prev = 0usize;
     let mut seg_idx = 0usize;
+    let eff_delay = if group.delay_ms > 0 {
+        group.delay_ms
+    } else if cfg!(windows) && group.mss.is_some() {
+        1
+    } else {
+        0
+    };
     for pos in split_offsets {
         if pos > prev && pos < transformed.len() {
             if seg_idx == 0 {
@@ -672,8 +821,11 @@ async fn send_desynced_payload(
             if seg_idx == 0 && group.fake_ttl.is_some() {
                 let _ = upstream.set_ttl(orig_ttl);
             }
-            if group.delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(group.delay_ms)).await;
+            if oob_offset == Some(pos) {
+                let _ = send_oob_byte(upstream, group.oob_byte).await;
+            }
+            if eff_delay > 0 {
+                tokio::time::sleep(Duration::from_millis(eff_delay)).await;
             }
             prev = pos;
             seg_idx += 1;

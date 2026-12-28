@@ -62,6 +62,29 @@ fn deterministic_hwid(url: &str) -> String {
     hex::encode(&result[..16])
 }
 
+/// Generates a random 32-character hex HWID using OS-seeded `RandomState` + timestamp.
+pub fn generate_random_hwid() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let mut hasher = Sha256::new();
+    for _ in 0..4 {
+        let state = RandomState::new();
+        let mut h = state.build_hasher();
+        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        hasher.update(h.finish().to_le_bytes());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hex::encode(&hasher.finalize()[..16])
+}
+
 fn encode_wg_list_param(val: Option<&serde_json::Value>, key: &str, params: &mut Vec<String>) {
     let Some(val) = val else { return };
     if let Some(arr) = val.as_array() {
@@ -126,6 +149,14 @@ fn full_key(local: &str) -> String {
 /// Abstraction over HTTP fetching, so refresh can be tested offline.
 pub trait SubscriptionFetcher: Send + Sync {
     fn fetch(&self, url: &str) -> std::result::Result<String, String>;
+
+    fn fetch_with_hwid(
+        &self,
+        url: &str,
+        _hwid: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        self.fetch(url)
+    }
 }
 
 /// Blocking HTTPS client based on `ureq`, the client already used by the
@@ -214,6 +245,14 @@ fn subscription_request(url: &str) -> (String, Vec<(String, String)>) {
 
 impl SubscriptionFetcher for HttpFetcher {
     fn fetch(&self, url: &str) -> std::result::Result<String, String> {
+        self.fetch_with_hwid(url, None)
+    }
+
+    fn fetch_with_hwid(
+        &self,
+        url: &str,
+        custom_hwid: Option<&str>,
+    ) -> std::result::Result<String, String> {
         let trimmed = url.trim();
         // If not an HTTP/HTTPS URL, it's a direct share link or local payload
         if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
@@ -221,7 +260,11 @@ impl SubscriptionFetcher for HttpFetcher {
         }
 
         let (target_url, headers) = subscription_request(trimmed);
-        let hwid = deterministic_hwid(&target_url);
+        let hwid = custom_hwid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| deterministic_hwid(&target_url));
 
         let mut last_error = String::new();
         for ua in USER_AGENTS {
@@ -232,7 +275,9 @@ impl SubscriptionFetcher for HttpFetcher {
                 .header("Accept", "*/*")
                 .header("Accept-Language", "ru,en;q=0.9")
                 .header("x-hwid", &hwid)
-                .header("x-device-os", "Windows");
+                .header("x-device-os", if cfg!(windows) { "Windows" } else { "Linux" })
+                .header("x-ver-os", if cfg!(windows) { "11" } else { "6.0" })
+                .header("x-device-model", "Desktop");
 
             for (name, value) in &headers {
                 request = request.header(name, value);
@@ -1031,6 +1076,19 @@ impl SubscriptionStore {
         } else {
             "Custom Links".to_string()
         };
+        let hwid = request
+            .hwid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if request.random_hwid {
+                    generate_random_hwid()
+                } else {
+                    String::new()
+                }
+            });
         let subscription = Subscription {
             id: id.clone(),
             name,
@@ -1038,6 +1096,7 @@ impl SubscriptionStore {
             enabled: request.enabled,
             last_updated: 0,
             node_count: 0,
+            hwid,
         };
         self.save(&subscription)?;
         Ok(subscription)
@@ -1062,6 +1121,11 @@ impl SubscriptionStore {
         }
         if let Some(enabled) = request.enabled {
             subscription.enabled = enabled;
+        }
+        if request.random_hwid == Some(true) {
+            subscription.hwid = generate_random_hwid();
+        } else if let Some(hwid) = &request.hwid {
+            subscription.hwid = hwid.trim().to_string();
         }
         self.save(&subscription)?;
         Ok(subscription)
@@ -1103,7 +1167,8 @@ impl SubscriptionStore {
             let body = if !subscription.url.starts_with("http://") && !subscription.url.starts_with("https://") {
                 subscription.url.clone()
             } else {
-                match fetcher.fetch(&subscription.url) {
+                let hwid_opt = (!subscription.hwid.is_empty()).then_some(subscription.hwid.as_str());
+                match fetcher.fetch_with_hwid(&subscription.url, hwid_opt) {
                     Ok(body) => body,
                     Err(error) => {
                         tracing::warn!(%error, id = %subscription.id, "xray: failed to refresh subscription");
@@ -1701,6 +1766,7 @@ mod tests {
                 name: "Test".into(),
                 url: "https://example.com/sub".into(),
                 enabled: true,
+                ..AddSubscriptionRequest::default()
             })
             .unwrap();
         let link = "vless://00010203-0405-0607-0809-0a0b0c0d0e0f@example.com:443#DE-Node";

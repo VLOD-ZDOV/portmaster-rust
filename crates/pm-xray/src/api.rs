@@ -287,6 +287,7 @@ pub fn register_api(xray: &Arc<Xray>, api: &Api) -> pm_api::Result<()> {
                 name: name.to_string(),
                 url: content.trim().to_string(),
                 enabled: true,
+                ..AddSubscriptionRequest::default()
             };
             let subscription = manual_nodes.store.add(&sub_req).map_err(crate::Error::api)?;
             manual_nodes.refresh(&subscription.id, None);
