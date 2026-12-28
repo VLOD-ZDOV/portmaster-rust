@@ -422,7 +422,9 @@ for exe_link in /proc/[0-9]*/exe; do
     fi
     if [[ -z "${TRAY_USER}" ]]; then
       TRAY_USER=$(ps -p "${pid}" -o user= 2>/dev/null | xargs || true)
-      if [[ "${exe_base}" == "portmaster-qt" && -x "${INSTALL_DIR}/portmaster" ]]; then
+      if [[ "${WITH_ANGULAR}" -eq 0 && -x "${INSTALL_DIR}/portmaster-qt" ]]; then
+        TRAY_LAUNCH_EXE="${INSTALL_DIR}/portmaster-qt"
+      elif [[ "${exe_base}" == "portmaster-qt" && -x "${INSTALL_DIR}/portmaster" ]]; then
         TRAY_LAUNCH_EXE="${INSTALL_DIR}/portmaster"
       else
         TRAY_LAUNCH_EXE="${exe_target}"
@@ -580,7 +582,16 @@ if [[ ! -f "/usr/share/icons/hicolor/scalable/apps/portmaster.svg" ]]; then
 EOF
   gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 fi
-if [[ ! -e "/usr/bin/portmaster" ]]; then
+# Prefer lightweight native Qt6 tray (zero Tauri/WebKit ~400MB overhead) unless --with-angular was requested.
+if [[ "${WITH_ANGULAR}" -eq 0 && -x "${INSTALL_DIR}/portmaster-qt" ]]; then
+  ln -sf "${INSTALL_DIR}/portmaster-qt" /usr/bin/portmaster || true
+  if [[ -f "/etc/xdg/autostart/portmaster-autostart.desktop" ]]; then
+    sed -i "s|^Exec=.*|Exec=${INSTALL_DIR}/portmaster-qt --background|" /etc/xdg/autostart/portmaster-autostart.desktop || true
+  fi
+  if [[ -f "/usr/share/applications/Portmaster.desktop" ]]; then
+    sed -i "s|^Exec=.*|Exec=${INSTALL_DIR}/portmaster-qt|" /usr/share/applications/Portmaster.desktop || true
+  fi
+elif [[ ! -e "/usr/bin/portmaster" ]]; then
   if [[ -x "${INSTALL_DIR}/portmaster-qt" ]]; then
     ln -sf "${INSTALL_DIR}/portmaster-qt" /usr/bin/portmaster || true
   elif [[ -x "${INSTALL_DIR}/portmaster" ]]; then
@@ -780,6 +791,9 @@ if [[ -f "$CURRENT_BACKUP/.pm-snapshot" ]]; then
 fi
 
 # Relaunch tray UI under original desktop user session if it was running
+if [[ "${WITH_ANGULAR}" -eq 0 && -x "${INSTALL_DIR}/portmaster-qt" ]]; then
+  TRAY_LAUNCH_EXE="${INSTALL_DIR}/portmaster-qt"
+fi
 if [[ -n "${TRAY_USER}" && -n "${TRAY_LAUNCH_EXE}" && ${#TRAY_ENV_VARS[@]} -gt 0 ]]; then
   echo "[*] Relaunching tray UI (${TRAY_LAUNCH_EXE}) as ${TRAY_USER}..."
   tray_relaunched=0

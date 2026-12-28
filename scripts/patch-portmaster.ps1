@@ -851,13 +851,15 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
         # Ensure SCM automatically restarts the service on crash or RESTART_EXIT_CODE (23).
         & sc.exe failure $ServiceName reset= 60 actions= restart/2000/restart/5000/restart/10000 2>$null | Out-Null
 
-        # Register autostart shortcut in Registry for standalone installs
+        # Register autostart shortcut in Registry (prefer lightweight native Qt6 tray over Tauri/WebView2)
+        $qtExePath = Join-Path $InstallDir "qt\portmaster-qt.exe"
+        $preferredTrayExe = if ((-not $WithAngular) -and (Test-Path $qtExePath)) { $qtExePath } else { Join-Path $InstallDir "portmaster.exe" }
         $runKeyPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
         if (Test-Path $runKeyPath) {
             try {
                 $existingRun = (Get-ItemProperty -Path $runKeyPath -Name "Portmaster" -ErrorAction SilentlyContinue).Portmaster
-                if (-not $existingRun) {
-                    Set-ItemProperty -Path $runKeyPath -Name "Portmaster" -Value "`"$InstallDir\portmaster.exe`" --with-prompts --with-notifications --background"
+                if ((-not $existingRun) -or ((-not $WithAngular) -and (Test-Path $qtExePath) -and ($existingRun -match 'portmaster\.exe'))) {
+                    Set-ItemProperty -Path $runKeyPath -Name "Portmaster" -Value "`"$preferredTrayExe`" --background"
                 }
             } catch {}
         }
@@ -936,12 +938,14 @@ Write-Host '[+] Portmaster uninstalled.' -ForegroundColor Green
             Write-Host "[!] API is still initializing; background workers are running." -ForegroundColor Yellow
         }
 
-        $launchExe = if ($capturedTrayPaths.Count -gt 0 -and (Test-Path $capturedTrayPaths[0])) {
+        $launchExe = if ((-not $WithAngular) -and (Test-Path $qtExePath)) {
+            $qtExePath
+        } elseif ($capturedTrayPaths.Count -gt 0 -and (Test-Path $capturedTrayPaths[0])) {
             $capturedTrayPaths[0]
         } else {
             Join-Path $InstallDir "portmaster.exe"
         }
-        if ($hasApp -and (Test-Path $launchExe)) {
+        if (($hasApp -or (Test-Path $qtExePath)) -and (Test-Path $launchExe)) {
             Write-Host "[*] Starting Portmaster tray UI ($launchExe)..." -ForegroundColor Gray
             # Launch via a temporary non-elevated scheduled task so the desktop UI does not inherit admin tokens.
             $trayLaunched = $false
