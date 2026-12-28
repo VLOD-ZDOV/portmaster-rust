@@ -134,8 +134,7 @@ fn line(id: &str, text: &str) -> String {
 
 #[test]
 fn parses_go_testdata_yaml() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../service/broadcasts/testdata/notifications.yaml");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/notifications.yaml");
     let data = std::fs::read(&path).unwrap();
     let source = parse_broadcast_source(&data).unwrap();
     let broadcast = &source.notifications["new-network-monitor-feedback"];
@@ -357,8 +356,7 @@ fn run_once_loads_yaml_from_file_source() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let resource = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../service/broadcasts/testdata/notifications.yaml");
+    let resource = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/notifications.yaml");
     std::fs::copy(resource, dir.join("notifications.yaml")).unwrap();
 
     let databases = Arc::new(Databases::new(dir.join("db")).unwrap());

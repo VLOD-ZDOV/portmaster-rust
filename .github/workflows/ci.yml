@@ -90,36 +90,6 @@ jobs:
           name: portmaster-core-rs-windows-amd64
           path: dist/portmaster-core-rs-windows-amd64.exe
 
-  go-core:
-    name: Go Core (Linux & Windows)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '^1.26'
-          cache: true
-
-      - name: Build Go core Linux
-        run: |
-          mkdir -p dist
-          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/portmaster-core-go-linux-amd64 ./cmds/portmaster-core
-
-      - name: Build Go core Windows
-        run: |
-          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/portmaster-core-go-windows-amd64.exe ./cmds/portmaster-core
-
-      - name: Upload Go artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: portmaster-core-go
-          path: dist/portmaster-core-go*
-
   angular-ui:
     name: Angular UI Bundle
     runs-on: ubuntu-latest
@@ -398,7 +368,7 @@ jobs:
   release:
     name: Publish Release Assets
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
-    needs: [rust-core-linux, rust-core-windows, go-core, angular-ui, rust-wasm-ui, qt-ui-linux, qt-ui-windows, tauri-ui-linux, tauri-ui-windows]
+    needs: [rust-core-linux, rust-core-windows, angular-ui, rust-wasm-ui, qt-ui-linux, qt-ui-windows, tauri-ui-linux, tauri-ui-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -418,9 +388,6 @@ jobs:
           cp release-artifacts/portmaster-core-rs-linux-amd64 dist/portmaster-core-rs
           chmod +x dist/portmaster-core-rs
           cp release-artifacts/portmaster-core-rs-windows-amd64.exe dist/portmaster-core-rs.exe
-          cp release-artifacts/portmaster-core-go-linux-amd64 dist/portmaster-core-go
-          chmod +x dist/portmaster-core-go
-          cp release-artifacts/portmaster-core-go-windows-amd64.exe dist/portmaster-core-go.exe
           cp release-artifacts/portmaster-app-linux-amd64 dist/portmaster-app-linux-amd64
           chmod +x dist/portmaster-app-linux-amd64
           cp release-artifacts/portmaster-app-windows-amd64.exe dist/portmaster-app-windows-amd64.exe

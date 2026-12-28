@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn parses_testdata_yaml() {
-        let data = include_bytes!("../../../service/broadcasts/testdata/notifications.yaml");
+        let data = include_bytes!("../testdata/notifications.yaml");
         let parsed = parse_broadcast_source(data).unwrap();
         let bn = &parsed.notifications["new-network-monitor-feedback"];
         assert_eq!(bn.notification.title, "New: Full-Device Network Activity");
