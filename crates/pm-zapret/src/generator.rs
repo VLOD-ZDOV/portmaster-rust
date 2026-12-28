@@ -94,40 +94,84 @@ fn gen_native(rng: &mut SmallRng) -> (String, Vec<String>, String, String) {
         "--split=1,midsld,endhost-1",
         "--split=1,21,42",
     ];
+    let fake_snis = ["www.google.com", "ya.ru", "max.ru", "vk.com"];
+    let positions = ["1", "midsld"];
     let pads: [Option<usize>; 5] = [None, None, Some(1400), Some(1600), Some(2000)];
-    let disorder_ttls: [Option<u32>; 5] = [None, None, Some(1), Some(2), Some(3)];
-    let oobs: [Option<&str>; 4] = [None, None, Some("1"), Some("midsld")];
-    let msses: [Option<u32>; 4] = [None, None, Some(88), Some(128)];
     let vers: [Option<&str>; 4] = [None, Some("0301"), Some("0303"), Some("rand")];
     let delays = [1u64, 2, 3, 4];
 
     let tlsrec = tlsrec_modes[rng.random_range(0..tlsrec_modes.len())];
     let split = split_modes[rng.random_range(0..split_modes.len())];
     let pad = pads[rng.random_range(0..pads.len())];
-    let dttl = disorder_ttls[rng.random_range(0..disorder_ttls.len())];
-    let oob = oobs[rng.random_range(0..oobs.len())];
-    let mss = msses[rng.random_range(0..msses.len())];
     let ver = vers[rng.random_range(0..vers.len())];
     let delay = delays[rng.random_range(0..delays.len())];
 
     let mut args = Vec::new();
     let mut parts = Vec::new();
-    if let Some(o) = oob {
-        args.push(format!("--oob={o}"));
-        parts.push(format!("oob={o}"));
+
+    // Pick one mutually exclusive primary L4 desync mode so TTL/fake/disorder flags never conflict.
+    match rng.random_range(0..7usize) {
+        0 => {
+            // True userspace fake ClientHello with low TTL
+            let pos = positions[rng.random_range(0..positions.len())];
+            let ttl = [4u32, 5, 6, 7, 8][rng.random_range(0..5)];
+            let sni = fake_snis[rng.random_range(0..fake_snis.len())];
+            args.push(format!("--fake={pos}"));
+            args.push(format!("--fake-ttl={ttl}"));
+            args.push(format!("--fake-sni={sni}"));
+            parts.push(format!("fake({pos},ttl={ttl})"));
+        }
+        1 => {
+            // Linux TCP_MD5SIG fake (falls back to low-TTL fake on Windows)
+            let pos = positions[rng.random_range(0..positions.len())];
+            let sni = fake_snis[rng.random_range(0..fake_snis.len())];
+            if cfg!(target_os = "linux") {
+                args.push("--md5sig".to_string());
+                args.push(format!("--fake={pos}"));
+                args.push(format!("--fake-sni={sni}"));
+                parts.push(format!("md5sig+fake({pos})"));
+            } else {
+                args.push(format!("--fake={pos}"));
+                args.push("--fake-ttl=5".to_string());
+                args.push(format!("--fake-sni={sni}"));
+                parts.push(format!("fake({pos},ttl=5)"));
+            }
+        }
+        2 => {
+            // DisOOB: low-TTL disorder + MSG_OOB on the same chunk
+            let pos = positions[rng.random_range(0..positions.len())];
+            let ttl = [1u32, 2, 3][rng.random_range(0..3)];
+            args.push(format!("--disoob={pos}"));
+            args.push(format!("--disorder-ttl={ttl}"));
+            parts.push(format!("disoob({pos},ttl={ttl})"));
+        }
+        3 => {
+            // Pure TCP OOB urgent byte
+            let pos = positions[rng.random_range(0..positions.len())];
+            args.push(format!("--oob={pos}"));
+            parts.push(format!("oob={pos}"));
+        }
+        4 => {
+            // MSS clamp + small send buffer
+            let mss = [88u32, 108, 128][rng.random_range(0..3)];
+            args.push(format!("--mss={mss}"));
+            args.push("--sndbuf=512".to_string());
+            parts.push(format!("mss={mss}"));
+        }
+        5 => {
+            // Classic low-TTL TCP disorder
+            let ttl = [1u32, 2, 3][rng.random_range(0..3)];
+            args.push(format!("--disorder-ttl={ttl}"));
+            parts.push(format!("disorder(ttl={ttl})"));
+        }
+        _ => {
+            // Pure TLSRec + Split (+ optional padding)
+        }
     }
-    if let Some(m) = mss {
-        args.push(format!("--mss={m}"));
-        args.push("--sndbuf=512".to_string());
-        parts.push(format!("mss={m}"));
-    }
+
     if let Some(p) = pad {
         args.push(format!("--tls-pad={p}"));
         parts.push(format!("pad={p}"));
-    }
-    if let Some(t) = dttl {
-        args.push(format!("--disorder-ttl={t}"));
-        parts.push(format!("disorder(ttl={t})"));
     }
     args.push(tlsrec.to_string());
     if let Some(v) = ver {

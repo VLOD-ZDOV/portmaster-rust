@@ -2319,6 +2319,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "hex",
+ "libc",
  "pm-api",
  "pm-config",
  "pm-database",
@@ -2338,6 +2339,7 @@ dependencies = [
  "tracing",
  "ureq",
  "webpki-roots",
+ "windows-sys 0.52.0",
  "zip",
 ]
 

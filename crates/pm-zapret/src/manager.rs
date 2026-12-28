@@ -1105,7 +1105,8 @@ impl ZapretManager {
                         &spec.profile.args,
                         hosts,
                         exclude_hostlist.to_vec(),
-                    );
+                    )
+                    .with_sticky_cache(self.data_dir.join("zapret").join("native_sticky.json"));
                     let handle = crate::native_dpi::NativeDpiHandle::start(cfg, port)
                         .inspect_err(|e| guard.error = Some(e.to_string()))?;
                     let actual_port = handle.port;

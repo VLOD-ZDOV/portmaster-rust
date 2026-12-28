@@ -29,8 +29,23 @@ tracing.workspace = true
 ureq = { version = "3.5.2", features = ["socks-proxy"] }
 zip.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 rcgen.workspace = true
 
-[lints]
-workspace = true
+# Scoped opt-out of workspace `unsafe_code = "forbid"` strictly for isolated
+# userspace fake-packet syscalls in `src/native_fake.rs` (vmsplice/TCP_MD5SIG on Linux,
+# TransmitFile on Windows). All other modules keep `unsafe_code = "deny"`.
+[lints.rust]
+unsafe_code = "deny"

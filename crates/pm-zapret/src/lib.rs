@@ -11,6 +11,7 @@ pub mod iptables_linux;
 pub mod manager;
 pub mod model;
 pub mod native_dpi;
+pub(crate) mod native_fake;
 pub mod presets;
 pub mod store;
 mod udp_probe;

@@ -25,10 +25,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{oneshot, watch, Semaphore};
@@ -38,6 +40,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONCURRENT_CONNS: usize = 2048;
 const STICKY_TTL: Duration = Duration::from_secs(30 * 60);
+const STICKY_DISK_TTL_SECS: u64 = 6 * 3600;
+const STICKY_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 const DEFAULT_NORMAL_TTL: u32 = 64;
 
 /// A single DPI desync step/group inside a fallback chain.
@@ -56,6 +60,12 @@ pub struct DesyncGroup {
     pub fake_ttl: Option<u32>,
     pub fake_repeats: usize,
     pub fake_sni: String,
+    /// Optional split point for true userspace fake ClientHello (`--fake=midsld|1`).
+    pub fake_pos: Option<String>,
+    /// Enable Linux `TCP_MD5SIG` on fake packets so the real server drops the decoy.
+    pub md5sig: bool,
+    /// Combined disorder (low TTL) + TCP OOB urgent byte on the same chunk (`--disoob=midsld`).
+    pub disoob_pos: Option<String>,
     /// Optional position to inject 1 TCP Out-Of-Band urgent byte (`--oob=1|midsld|host+1`).
     pub oob_pos: Option<String>,
     /// Byte value sent via `MSG_OOB` (default `b'a'`).
@@ -65,6 +75,8 @@ pub struct DesyncGroup {
     /// Optional small TCP send buffer (`SO_SNDBUF`) applied before `connect()` (`--sndbuf=512`).
     pub sndbuf: Option<usize>,
     pub http_mod: bool,
+    pub http_mod_domain: bool,
+    pub http_mod_nospace: bool,
     pub udp_fake_repeats: usize,
     pub udp_fake_ttl: u32,
 }
@@ -83,11 +95,16 @@ impl Default for DesyncGroup {
             fake_ttl: None,
             fake_repeats: 1,
             fake_sni: "www.google.com".to_string(),
+            fake_pos: None,
+            md5sig: false,
+            disoob_pos: None,
             oob_pos: None,
             oob_byte: b'a',
             mss: None,
             sndbuf: None,
             http_mod: false,
+            http_mod_domain: false,
+            http_mod_nospace: false,
             udp_fake_repeats: 0,
             udp_fake_ttl: 7,
         }
@@ -100,6 +117,8 @@ pub struct NativeDpiConfig {
     pub groups: Vec<DesyncGroup>,
     pub hostlist: Vec<String>,
     pub exclude_hostlist: Vec<String>,
+    pub strategy_key: String,
+    pub sticky_cache_path: Option<PathBuf>,
 }
 
 impl NativeDpiConfig {
@@ -159,6 +178,25 @@ impl NativeDpiConfig {
                 } else if let Some(val) = tok.strip_prefix("--fake-sni=") {
                     if !val.trim().is_empty() {
                         g.fake_sni = val.trim().to_string();
+                        has_any = true;
+                    }
+                } else if let Some(val) = tok.strip_prefix("--fake=") {
+                    let pos = val.trim();
+                    if !pos.is_empty() {
+                        g.fake_pos = Some(pos.to_string());
+                        has_any = true;
+                    }
+                } else if tok == "--md5sig" {
+                    g.md5sig = true;
+                    if g.fake_pos.is_none() {
+                        g.fake_pos = Some("midsld".to_string());
+                    }
+                    has_any = true;
+                } else if let Some(val) = tok.strip_prefix("--disoob=") {
+                    let pos = val.trim();
+                    if !pos.is_empty() {
+                        g.disoob_pos = Some(pos.to_string());
+                        has_any = true;
                     }
                 } else if let Some(val) = tok.strip_prefix("--oob=") {
                     let pos = val.trim();
@@ -187,7 +225,24 @@ impl NativeDpiConfig {
                     }
                 } else if tok == "--http-mod" {
                     g.http_mod = true;
+                    g.http_mod_domain = true;
+                    g.http_mod_nospace = true;
                     has_any = true;
+                } else if let Some(val) = tok.strip_prefix("--http-mod=") {
+                    has_any = true;
+                    for mode in val.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+                        match mode.as_str() {
+                            "h" | "host" => g.http_mod = true,
+                            "d" | "domain" => g.http_mod_domain = true,
+                            "r" | "nospace" => g.http_mod_nospace = true,
+                            "all" => {
+                                g.http_mod = true;
+                                g.http_mod_domain = true;
+                                g.http_mod_nospace = true;
+                            }
+                            _ => {}
+                        }
+                    }
                 } else if let Some(val) = tok.strip_prefix("--udp-fake=") {
                     if let Ok(n) = val.parse::<usize>() {
                         g.udp_fake_repeats = n.min(12);
@@ -221,11 +276,24 @@ impl NativeDpiConfig {
                 .filter(|s| !s.is_empty())
                 .collect()
         };
+        let mut hasher = Sha256::new();
+        for a in args {
+            hasher.update(a.as_bytes());
+            hasher.update(b"\0");
+        }
+        let strategy_key = hex::encode(&hasher.finalize()[..8]);
         Self {
             groups,
             hostlist: norm(hostlist),
             exclude_hostlist: norm(exclude_hostlist),
+            strategy_key,
+            sticky_cache_path: None,
         }
+    }
+
+    pub fn with_sticky_cache(mut self, path: PathBuf) -> Self {
+        self.sticky_cache_path = Some(path);
+        self
     }
 
     fn should_desync_host(&self, host: &str) -> bool {
@@ -293,9 +361,11 @@ impl NativeDpiHandle {
                     };
                     let _ = tx.send(Ok(actual_port));
 
+                    let initial_sticky = load_sticky_cache(&config);
                     let shared = Arc::new(SharedState {
                         config,
-                        sticky: RwLock::new(HashMap::new()),
+                        sticky: RwLock::new(initial_sticky),
+                        last_saved: Mutex::new(None),
                     });
                     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
@@ -361,6 +431,50 @@ impl Drop for NativeDpiHandle {
 struct SharedState {
     config: NativeDpiConfig,
     sticky: RwLock<HashMap<String, (usize, Instant)>>,
+    last_saved: Mutex<Option<Instant>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct DiskStickyEntry {
+    group: usize,
+    updated_at: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct DiskStickyFile {
+    strategy_key: String,
+    entries: HashMap<String, DiskStickyEntry>,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn load_sticky_cache(config: &NativeDpiConfig) -> HashMap<String, (usize, Instant)> {
+    let mut out = HashMap::new();
+    let Some(ref path) = config.sticky_cache_path else {
+        return out;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(parsed) = serde_json::from_str::<DiskStickyFile>(&raw) else {
+        return out;
+    };
+    if parsed.strategy_key != config.strategy_key {
+        return out;
+    }
+    let now = now_unix_secs();
+    let base = Instant::now();
+    for (domain, entry) in parsed.entries {
+        if entry.group < config.groups.len() && now.saturating_sub(entry.updated_at) <= STICKY_DISK_TTL_SECS {
+            out.insert(domain, (entry.group, base));
+        }
+    }
+    out
 }
 
 impl SharedState {
@@ -383,11 +497,71 @@ impl SharedState {
         if domain.is_empty() || self.config.groups.len() <= 1 {
             return;
         }
-        if let Ok(mut guard) = self.sticky.write() {
+        let mut changed = false;
+        let snapshot: Option<(PathBuf, DiskStickyFile)> = {
+            let Ok(mut guard) = self.sticky.write() else {
+                return;
+            };
             if guard.len() > 2048 {
                 guard.retain(|_, (_, ts)| ts.elapsed() < STICKY_TTL);
             }
+            if guard.get(domain).map(|(g, _)| *g) != Some(idx) {
+                changed = true;
+            }
             guard.insert(domain.to_string(), (idx, Instant::now()));
+
+            if let Some(ref path) = self.config.sticky_cache_path {
+                let should_flush = changed
+                    || self
+                        .last_saved
+                        .lock()
+                        .ok()
+                        .is_none_or(|g| g.is_none_or(|t| t.elapsed() >= STICKY_SAVE_DEBOUNCE));
+                if should_flush {
+                    if let Ok(mut ls) = self.last_saved.lock() {
+                        *ls = Some(Instant::now());
+                    }
+                    let now = now_unix_secs();
+                    let entries = guard
+                        .iter()
+                        .filter(|(_, (_, ts))| ts.elapsed() < STICKY_TTL)
+                        .map(|(k, (g, _))| {
+                            (
+                                k.clone(),
+                                DiskStickyEntry {
+                                    group: *g,
+                                    updated_at: now,
+                                },
+                            )
+                        })
+                        .collect();
+                    Some((
+                        path.clone(),
+                        DiskStickyFile {
+                            strategy_key: self.config.strategy_key.clone(),
+                            entries,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((path, file)) = snapshot {
+            tokio::task::spawn_blocking(move || {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(bytes) = serde_json::to_vec(&file) {
+                    let tmp = path.with_extension("json.tmp");
+                    if std::fs::write(&tmp, bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                }
+            });
         }
     }
 }
@@ -576,13 +750,12 @@ async fn handle_tcp_connect(
             return relay_bidirectional(client, upstream, cancel).await;
         }
 
-        // Wait for the first server bytes (TLS ServerHello / HTTP status) to detect DPI RST/drop.
+        // Wait for the first server bytes (TLS ServerHello / HTTP status) to detect DPI RST/block pages.
+        let is_tls = tls_info.is_some();
+        let is_http = !is_tls && is_http_request(&first_buf);
         match tokio::time::timeout(FIRST_REPLY_TIMEOUT, upstream.read(&mut reply_buf)).await {
             Ok(Ok(n)) if n > 0 => {
-                // Reject immediate TLS fatal alert (0x15 0x03 ... level=2) as DPI interference.
-                let is_fatal_alert =
-                    n >= 7 && reply_buf[0] == 0x15 && reply_buf[1] == 0x03 && reply_buf[5] == 0x02;
-                if is_fatal_alert {
+                if !is_valid_first_reply(&reply_buf[..n], is_tls, is_http, &effective_host) {
                     continue;
                 }
                 state.record_winner(&effective_host, group_idx);
@@ -733,14 +906,35 @@ async fn send_desynced_payload(
         } else {
             work_payload.to_vec()
         }
-    } else if group.http_mod && is_http_request(work_payload) {
-        modify_http_request(work_payload)
+    } else if (group.http_mod || group.http_mod_domain || group.http_mod_nospace)
+        && is_http_request(work_payload)
+    {
+        modify_http_request_with(
+            work_payload,
+            group.http_mod,
+            group.http_mod_domain,
+            group.http_mod_nospace,
+        )
     } else {
         work_payload.to_vec()
     };
 
-    // 3. TCP segmentation (`--split=...`), optional TCP OOB (`--oob=...`),
+    // 3. TCP segmentation (`--split=...`), optional true fake (`--fake=...`),
+    //    optional DisOOB (`--disoob=...`), optional TCP OOB (`--oob=...`),
     //    optional micro-delay, and optional true TCP Disorder (`--disorder-ttl`).
+    let is_v6 = upstream.peer_addr().is_ok_and(|a| a.is_ipv6());
+    let resolve_single = |spec: &str, data: &[u8]| -> Option<usize> {
+        let single = vec![spec.to_string()];
+        let resolved = if let Some(info) = parse_tls_client_hello(data) {
+            resolve_tls_positions(&single, &info, data.len())
+        } else if is_http_request(data) {
+            resolve_http_positions(&single, data)
+        } else {
+            resolve_numeric_positions(&single, data.len())
+        };
+        resolved.into_iter().next()
+    };
+
     let mut split_offsets: Vec<usize> = if !group.split_positions.is_empty() {
         if let Some(info) = parse_tls_client_hello(&transformed) {
             resolve_tls_positions(&group.split_positions, &info, transformed.len())
@@ -753,24 +947,27 @@ async fn send_desynced_payload(
         Vec::new()
     };
 
-    // Resolve optional TCP OOB position (`--oob=1|midsld|host+1`).
-    let oob_offset: Option<usize> = group.oob_pos.as_ref().and_then(|spec| {
-        let single = vec![spec.clone()];
-        let resolved = if let Some(info) = parse_tls_client_hello(&transformed) {
-            resolve_tls_positions(&single, &info, transformed.len())
-        } else if is_http_request(&transformed) {
-            resolve_http_positions(&single, &transformed)
-        } else {
-            resolve_numeric_positions(&single, transformed.len())
-        };
-        resolved.into_iter().next()
+    let fake_offset: Option<usize> = group
+        .fake_pos
+        .as_deref()
+        .and_then(|s| resolve_single(s, &transformed));
+    let disoob_offset: Option<usize> = group
+        .disoob_pos
+        .as_deref()
+        .and_then(|s| resolve_single(s, &transformed));
+    let oob_offset: Option<usize> = disoob_offset.or_else(|| {
+        group
+            .oob_pos
+            .as_deref()
+            .and_then(|s| resolve_single(s, &transformed))
     });
-    if let Some(pos) = oob_offset {
-        if !split_offsets.contains(&pos) {
-            split_offsets.push(pos);
-            split_offsets.sort_unstable();
+
+    for extra in [fake_offset, oob_offset].into_iter().flatten() {
+        if !split_offsets.contains(&extra) {
+            split_offsets.push(extra);
         }
     }
+    split_offsets.sort_unstable();
 
     // On Windows Winsock enforces a 536B TCP_MAXSEG floor, so when `--mss` is set
     // we also slice the ClientHello into mss-sized chunks with TCP_NODELAY.
@@ -783,9 +980,16 @@ async fn send_desynced_payload(
         }
     }
 
-    // Disorder requires at least 2 segments so segment 0 can be TTL-dropped and
-    // retransmitted by the OS after segment 1 arrives at the server.
-    if group.fake_ttl.is_some() && split_offsets.is_empty() && transformed.len() > 2 {
+    // Disorder / DisOOB requires at least 2 segments so segment 0 can be TTL-dropped
+    // and retransmitted by the OS after segment 1 arrives at the server.
+    let eff_disorder_ttl: Option<u32> = if disoob_offset.is_some() {
+        Some(group.fake_ttl.unwrap_or(2))
+    } else if fake_offset.is_none() {
+        group.fake_ttl
+    } else {
+        None
+    };
+    if eff_disorder_ttl.is_some() && split_offsets.is_empty() && transformed.len() > 2 {
         let cut = work_tls_info
             .as_ref()
             .map(|i| i.midsld.clamp(1, transformed.len() - 1))
@@ -799,7 +1003,11 @@ async fn send_desynced_payload(
         return Ok(());
     }
 
-    let orig_ttl = upstream.ttl().unwrap_or(DEFAULT_NORMAL_TTL);
+    let orig_ttl = crate::native_fake::get_socket_ttl(
+        &socket2::SockRef::from(&*upstream),
+        is_v6,
+        DEFAULT_NORMAL_TTL,
+    );
     let mut prev = 0usize;
     let mut seg_idx = 0usize;
     let eff_delay = if group.delay_ms > 0 {
@@ -809,19 +1017,62 @@ async fn send_desynced_payload(
     } else {
         0
     };
+
+    // Build fake decoy payload once if `--fake` or `--md5sig` is active.
+    let fake_payload: Option<Vec<u8>> = if fake_offset.is_some() {
+        if work_tls_info.is_some() {
+            Some(build_fake_tls_client_hello(&group.fake_sni))
+        } else {
+            Some(format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", group.fake_sni).into_bytes())
+        }
+    } else {
+        None
+    };
+
     for pos in split_offsets {
         if pos > prev && pos < transformed.len() {
-            if seg_idx == 0 {
-                if let Some(ttl) = group.fake_ttl {
-                    let _ = upstream.set_ttl(ttl);
+            if seg_idx == 0 && fake_offset.is_some() {
+                let fake_src = fake_payload.as_deref().unwrap_or(&transformed[prev..pos]);
+                let ttl_opt = if group.md5sig {
+                    group.fake_ttl
+                } else {
+                    Some(group.fake_ttl.unwrap_or(6))
+                };
+                crate::native_fake::send_fake_prefix(
+                    upstream,
+                    &transformed[prev..pos],
+                    fake_src,
+                    ttl_opt,
+                    group.md5sig,
+                    orig_ttl,
+                    is_v6,
+                )
+                .await?;
+            } else {
+                let apply_disorder = seg_idx == 0 && eff_disorder_ttl.is_some();
+                if let Some(ttl) = eff_disorder_ttl.filter(|_| apply_disorder) {
+                    let _ = crate::native_fake::set_socket_ttl(
+                        &socket2::SockRef::from(&*upstream),
+                        is_v6,
+                        ttl,
+                    );
+                }
+                upstream.write_all(&transformed[prev..pos]).await?;
+                upstream.flush().await?;
+                // DisOOB sends the OOB byte BEFORE restoring TTL so DPI sees both
+                // out-of-band urgent pointer and low-TTL segment drop on the same chunk.
+                if disoob_offset == Some(pos) {
+                    let _ = send_oob_byte(upstream, group.oob_byte).await;
+                }
+                if apply_disorder {
+                    let _ = crate::native_fake::set_socket_ttl(
+                        &socket2::SockRef::from(&*upstream),
+                        is_v6,
+                        orig_ttl,
+                    );
                 }
             }
-            upstream.write_all(&transformed[prev..pos]).await?;
-            upstream.flush().await?;
-            if seg_idx == 0 && group.fake_ttl.is_some() {
-                let _ = upstream.set_ttl(orig_ttl);
-            }
-            if oob_offset == Some(pos) {
+            if oob_offset == Some(pos) && disoob_offset != Some(pos) {
                 let _ = send_oob_byte(upstream, group.oob_byte).await;
             }
             if eff_delay > 0 {
@@ -852,7 +1103,8 @@ async fn relay_bidirectional(
     }
 }
 
-/// Handles SOCKS5 `UDP ASSOCIATE` with TTL-limited UDP fakes for QUIC Initial and Discord Voice/STUN.
+/// Handles SOCKS5 `UDP ASSOCIATE` with IPv4 + IPv6 support and TTL/hop-limit
+/// UDP fakes for QUIC Initial and Discord Voice/STUN.
 async fn handle_udp_associate(
     mut client: TcpStream,
     state: Arc<SharedState>,
@@ -860,7 +1112,19 @@ async fn handle_udp_associate(
 ) -> std::io::Result<()> {
     let client_udp = UdpSocket::bind("127.0.0.1:0").await?;
     let relay_port = client_udp.local_addr()?.port();
-    let remote_udp = UdpSocket::bind("0.0.0.0:0").await?;
+    let remote_udp4 = UdpSocket::bind("0.0.0.0:0").await?;
+    let remote_udp6: Option<UdpSocket> = (|| -> std::io::Result<UdpSocket> {
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        let _ = s.set_only_v6(true);
+        s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+        s.set_nonblocking(true)?;
+        UdpSocket::from_std(s.into())
+    })()
+    .ok();
 
     let mut reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
     reply[8..10].copy_from_slice(&relay_port.to_be_bytes());
@@ -868,7 +1132,8 @@ async fn handle_udp_associate(
 
     let mut client_peer: Option<SocketAddr> = None;
     let mut c_buf = vec![0u8; 65535];
-    let mut r_buf = vec![0u8; 65535];
+    let mut r4_buf = vec![0u8; 65535];
+    let mut r6_buf = vec![0u8; 65535];
     let mut tcp_eof = [0u8; 16];
 
     loop {
@@ -886,24 +1151,43 @@ async fn handle_udp_associate(
                 let Some((dst, payload)) = parse_socks5_udp_packet(&c_buf[..n]).await else {
                     continue;
                 };
+                let is_v6 = dst.is_ipv6();
+                let target_sock = if is_v6 {
+                    let Some(ref s6) = remote_udp6 else { continue };
+                    s6
+                } else {
+                    &remote_udp4
+                };
                 if let Some(group) = state.config.udp_group() {
                     if looks_like_quic_or_discord_udp(payload) {
-                        let orig_ttl = remote_udp.ttl().unwrap_or(DEFAULT_NORMAL_TTL);
-                        if remote_udp.set_ttl(group.udp_fake_ttl).is_ok() {
+                        let sock_ref = socket2::SockRef::from(target_sock);
+                        let orig_ttl = crate::native_fake::get_socket_ttl(&sock_ref, is_v6, DEFAULT_NORMAL_TTL);
+                        if crate::native_fake::set_socket_ttl(&sock_ref, is_v6, group.udp_fake_ttl).is_ok() {
                             let fake = build_fake_udp_packet(payload);
                             for _ in 0..group.udp_fake_repeats {
-                                let _ = remote_udp.send_to(&fake, dst).await;
+                                let _ = target_sock.send_to(&fake, dst).await;
                             }
-                            let _ = remote_udp.set_ttl(orig_ttl);
+                            let _ = crate::native_fake::set_socket_ttl(&sock_ref, is_v6, orig_ttl);
                         }
                     }
                 }
-                let _ = remote_udp.send_to(payload, dst).await;
+                let _ = target_sock.send_to(payload, dst).await;
             }
-            res = remote_udp.recv_from(&mut r_buf) => {
+            res = remote_udp4.recv_from(&mut r4_buf) => {
                 let Ok((n, from)) = res else { continue };
                 let Some(peer) = client_peer else { continue };
-                let pkt = encode_socks5_udp_packet(from, &r_buf[..n]);
+                let pkt = encode_socks5_udp_packet(from, &r4_buf[..n]);
+                let _ = client_udp.send_to(&pkt, peer).await;
+            }
+            res = async {
+                match remote_udp6.as_ref() {
+                    Some(s6) => s6.recv_from(&mut r6_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Ok((n, from)) = res else { continue };
+                let Some(peer) = client_peer else { continue };
+                let pkt = encode_socks5_udp_packet(from, &r6_buf[..n]);
                 let _ = client_udp.send_to(&pkt, peer).await;
             }
         }
@@ -1372,17 +1656,114 @@ fn extract_http_host(data: &[u8]) -> Option<String> {
     None
 }
 
-fn modify_http_request(data: &[u8]) -> Vec<u8> {
+/// Validates the first reply bytes from the server to catch DPI interference
+/// before caching a strategy as the sticky winner for a domain.
+fn is_valid_first_reply(reply: &[u8], is_tls: bool, is_http: bool, req_host: &str) -> bool {
+    if reply.is_empty() {
+        return false;
+    }
+    if is_tls {
+        // Must be a TLS Handshake record (0x16 0x03 ...); reject TLS alerts (0x15)
+        // and non-TLS HTTP/HTML block pages injected by middleboxes.
+        if reply.len() < 6 || reply[0] != 0x16 || reply[1] != 0x03 {
+            return false;
+        }
+        // Byte 5 is HandshakeType: 0x02 = ServerHello (accept ServerHello or HelloRetryRequest).
+        return reply[5] == 0x02;
+    }
+    if is_http {
+        let Ok(text) = std::str::from_utf8(reply) else {
+            return false;
+        };
+        let Some(first_line) = text.lines().next() else {
+            return false;
+        };
+        let mut parts = first_line.split_whitespace();
+        let proto = parts.next().unwrap_or("");
+        let code: u16 = parts.next().and_then(|c| c.parse().ok()).unwrap_or(0);
+        if !proto.starts_with("HTTP/") || code == 0 {
+            return false;
+        }
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let loc = text
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
+                })
+                .unwrap_or("");
+            if let Some(loc_host) = extract_url_host(loc) {
+                let req_norm = req_host.trim_start_matches("www.").to_ascii_lowercase();
+                let loc_norm = loc_host.trim_start_matches("www.").to_ascii_lowercase();
+                // Cross-host redirect on a plain HTTP probe usually indicates an ISP block stub.
+                if !req_norm.is_empty() && loc_norm != req_norm && !loc_norm.ends_with(&format!(".{req_norm}")) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    true
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+fn modify_http_request_with(
+    data: &[u8],
+    mod_header_case: bool,
+    mod_domain_case: bool,
+    remove_space: bool,
+) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(data) else {
         return data.to_vec();
     };
-    if let Some(idx) = text.to_ascii_lowercase().find("\r\nhost:") {
-        let mut out = data.to_vec();
-        // Change "Host:" -> "hOsT:" to evade naive case-sensitive HTTP DPI signatures.
-        out[idx + 2..idx + 6].copy_from_slice(b"hOsT");
-        return out;
+    let lower = text.to_ascii_lowercase();
+    let Some(idx) = lower.find("\r\nhost:") else {
+        return data.to_vec();
+    };
+    let header_start = idx + 2;
+    let line_end = text[header_start..]
+        .find("\r\n")
+        .map(|off| header_start + off)
+        .unwrap_or(data.len());
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..header_start]);
+    if mod_header_case {
+        out.extend_from_slice(b"hOsT:");
+    } else {
+        out.extend_from_slice(&data[header_start..header_start + 5]);
     }
-    data.to_vec()
+    let val_slice = &data[header_start + 5..line_end];
+    let trimmed_start = val_slice
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(val_slice.len());
+    if !remove_space {
+        out.extend_from_slice(&val_slice[..trimmed_start]);
+    }
+    let domain_bytes = &val_slice[trimmed_start..];
+    if mod_domain_case {
+        for (i, &b) in domain_bytes.iter().enumerate() {
+            let c = if i % 2 == 1 {
+                b.to_ascii_uppercase()
+            } else {
+                b.to_ascii_lowercase()
+            };
+            out.push(c);
+        }
+    } else {
+        out.extend_from_slice(domain_bytes);
+    }
+    out.extend_from_slice(&data[line_end..]);
+    out
 }
 
 fn resolve_http_positions(tokens: &[String], data: &[u8]) -> Vec<usize> {
@@ -1648,5 +2029,71 @@ mod tests {
             }
             handle.stop();
         }
+    }
+
+    #[test]
+    fn validates_tls_server_hello_and_rejects_http_block_redirects() {
+        // Valid TLS ServerHello header
+        assert!(is_valid_first_reply(&[0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00], true, false, "youtube.com"));
+        // TLS Alert rejected
+        assert!(!is_valid_first_reply(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28], true, false, "youtube.com"));
+        // Plain HTTP block page on TLS port rejected
+        assert!(!is_valid_first_reply(b"HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/\r\n\r\n", true, false, "youtube.com"));
+        // Same-host HTTP->HTTPS redirect allowed
+        assert!(is_valid_first_reply(b"HTTP/1.1 301 Moved\r\nLocation: https://www.youtube.com/\r\n\r\n", false, true, "youtube.com"));
+        // Cross-host ISP block stub redirect rejected
+        assert!(!is_valid_first_reply(b"HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/?id=123\r\n\r\n", false, true, "youtube.com"));
+    }
+
+    #[test]
+    fn http_mod_transforms_header_domain_and_spacing() {
+        let req = b"GET / HTTP/1.1\r\nHost: youtube.com\r\nConnection: close\r\n\r\n";
+        let out = modify_http_request_with(req, true, true, true);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("\r\nhOsT:yOuTuBe.cOm\r\n"), "got: {text}");
+    }
+
+    #[test]
+    fn parses_fake_md5sig_disoob_and_persists_sticky_cache() {
+        let args: Vec<String> = [
+            "--fake=midsld",
+            "--fake-ttl=6",
+            "--fake-sni=example.org",
+            "--md5sig",
+            "--next",
+            "--disoob=midsld",
+            "--disorder-ttl=2",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let tmp = std::env::temp_dir().join(format!("pm-ndpi-sticky-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+
+        let cfg = NativeDpiConfig::from_args(&args, vec![], vec![]).with_sticky_cache(tmp.clone());
+        assert_eq!(cfg.groups[0].fake_pos.as_deref(), Some("midsld"));
+        assert!(cfg.groups[0].md5sig);
+        assert_eq!(cfg.groups[0].fake_sni, "example.org");
+        assert_eq!(cfg.groups[1].disoob_pos.as_deref(), Some("midsld"));
+
+        let disk = DiskStickyFile {
+            strategy_key: cfg.strategy_key.clone(),
+            entries: HashMap::from([(
+                "youtube.com".to_string(),
+                DiskStickyEntry {
+                    group: 1,
+                    updated_at: now_unix_secs(),
+                },
+            )]),
+        };
+        std::fs::write(&tmp, serde_json::to_vec(&disk).unwrap()).unwrap();
+        let loaded = load_sticky_cache(&cfg);
+        assert_eq!(loaded.get("youtube.com").map(|(g, _)| *g), Some(1));
+
+        // Different strategy args must not reuse stale group indices.
+        let other_cfg = NativeDpiConfig::from_args(&["--tlsrec=1".into()], vec![], vec![])
+            .with_sticky_cache(tmp.clone());
+        assert!(load_sticky_cache(&other_cfg).is_empty());
+        let _ = std::fs::remove_file(&tmp);
     }
 }
