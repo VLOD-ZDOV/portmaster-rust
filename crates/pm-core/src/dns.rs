@@ -508,14 +508,28 @@ impl Dns {
         ip_info: Arc<IpInfoStore>,
         network: Option<Arc<Network>>,
     ) -> Result<(), FirewallHookAlreadySet> {
+        self.set_firewall_dns_hook_with_analytics(env, profiles, ip_info, network, None)
+    }
+
+    /// Installs [`FirewallDnsHook`] with optional attempt analytics attached.
+    pub fn set_firewall_dns_hook_with_analytics(
+        &self,
+        env: Arc<dyn PacketEnv>,
+        profiles: Arc<dyn LayeredProfileLookup>,
+        ip_info: Arc<IpInfoStore>,
+        network: Option<Arc<Network>>,
+        analytics: Option<Arc<pm_firewall::packet::AttemptAnalytics>>,
+    ) -> Result<(), FirewallHookAlreadySet> {
         if let Some(net) = &network {
             self.set_attributor(Arc::new(NetworkAttributor {
                 network: Arc::clone(net),
             }));
         }
-        self.set_firewall_hook(Arc::new(FirewallDnsHook::new(
-            env, profiles, ip_info, network,
-        )))
+        let mut hook = FirewallDnsHook::new(env, profiles, ip_info, network);
+        if let Some(analytics) = analytics {
+            hook = hook.with_analytics(analytics);
+        }
+        self.set_firewall_hook(Arc::new(hook))
     }
 
     /// The matcher for the local nameserver, to be installed on the firewall's

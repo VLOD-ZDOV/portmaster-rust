@@ -12,6 +12,7 @@ use pm_network::{
 };
 use pm_profile::options::CFG_OPTION_SPLIT_TUN_USE_KEY;
 
+use super::analytics::{AttemptAnalytics, AttemptEvent, BlockStage};
 use super::env::{BandwidthSink, ConntrackControl, LayeredProfileLookup, PacketEnv};
 use super::queued::{IcmpType, QueuedPacket};
 use crate::bypass::looks_like_outgoing_dns_request;
@@ -93,6 +94,7 @@ pub struct HandlerCore {
     preauth: Arc<PreAuthPorts>,
     pub(super) conntrack: Arc<dyn ConntrackControl>,
     pub(super) bandwidth: Option<Arc<dyn BandwidthSink>>,
+    pub(super) analytics: Option<Arc<AttemptAnalytics>>,
     nameserver_matcher: RwLock<Option<NameserverMatcher>>,
     pub(super) pid_hints: PidHints,
     counters: Counters,
@@ -118,6 +120,7 @@ impl HandlerCore {
             preauth,
             conntrack,
             bandwidth,
+            analytics: None,
             nameserver_matcher: RwLock::new(None),
             pid_hints: PidHints::new(),
             counters: Counters::default(),
@@ -781,6 +784,114 @@ impl HandlerCore {
         if let Err(error) = pkt.set_verdict(pkt_verdict) {
             tracing::warn!("filter: failed to apply verdict to pkt: {error}");
         }
+
+        self.record_verdict_analytics(conn, pkt, verdict);
+    }
+
+    fn record_verdict_analytics(
+        &self,
+        conn: &Connection,
+        pkt: &dyn QueuedPacket,
+        verdict: Verdict,
+    ) {
+        let Some(analytics) = &self.analytics else {
+            return;
+        };
+        if conn.internal {
+            return;
+        }
+        let is_allowed = matches!(
+            verdict,
+            Verdict::Accept | Verdict::RerouteToTunnel | Verdict::RerouteToSplitTun
+        );
+        let is_blocked = matches!(verdict, Verdict::Block | Verdict::Drop | Verdict::Failed);
+        if !is_allowed && !is_blocked {
+            return;
+        }
+
+        let profile_key = if !conn.process_context.profile.is_empty() {
+            format!(
+                "{}/{}",
+                conn.process_context.source, conn.process_context.profile
+            )
+        } else {
+            "local/unidentified".to_string()
+        };
+        let profile_name = if !conn.process_context.profile_name.is_empty() {
+            conn.process_context.profile_name.clone()
+        } else if !conn.process_context.process_name.is_empty() {
+            conn.process_context.process_name.clone()
+        } else {
+            profile_key.rsplit('/').next().unwrap_or("Unknown").to_string()
+        };
+        let binary_path = conn.process_context.binary_path.clone();
+
+        let target = conn
+            .entity
+            .as_ref()
+            .map(|e| {
+                if !e.domain.is_empty() {
+                    e.domain.clone()
+                } else if let Some(ip) = e.ip {
+                    let port = e.dst_port();
+                    if port > 0 {
+                        format!("{ip}:{port}")
+                    } else {
+                        ip.to_string()
+                    }
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+
+        let stage = if is_blocked {
+            let meta = pkt.info();
+            let dst_is_blocked_sink = meta.dst.map(canonical_ip).is_some_and(|dst| {
+                dst == IpAddr::V4(Ipv4Addr::new(0, 0, 0, 17)) || dst == IpAddr::V6(blocked_ipv6())
+            });
+            if dst_is_blocked_sink {
+                Some(BlockStage::Dns)
+            } else if pkt.is_pre_handshake_hook() {
+                Some(BlockStage::KernelPreHandshake)
+            } else if conn.inspecting {
+                Some(BlockStage::TlsInspect)
+            } else if meta.protocol == protocol::TCP {
+                let flags = pkt.tcp_flags();
+                let is_syn = (flags & pm_interception::packet::TCP_FLAG_SYN) != 0
+                    && (flags & pm_interception::packet::TCP_FLAG_ACK) == 0;
+                if is_syn || !conn.connection_established {
+                    Some(BlockStage::HandshakeSyn)
+                } else {
+                    Some(BlockStage::ActiveFlow)
+                }
+            } else if meta.protocol == protocol::UDP {
+                Some(BlockStage::UdpFirstPacket)
+            } else {
+                Some(BlockStage::ActiveFlow)
+            }
+        } else {
+            None
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let bytes = pkt.packet_len().max(if is_blocked { 60 } else { 0 }) as u64;
+
+        analytics.record_attempt(
+            now,
+            AttemptEvent {
+                profile_key,
+                profile_name,
+                binary_path,
+                target,
+                allowed: is_allowed,
+                stage,
+                packets: 1,
+                bytes,
+            },
+        );
     }
 }
 

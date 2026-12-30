@@ -20,17 +20,20 @@ const IPPROTO_TCP: u8 = 6;
 const INET_DIAG_INFO: u16 = 2;
 
 const INET_DIAG_MSG_LEN: usize = 72;
+const TCP_INFO_TOTAL_RETRANS_OFF: usize = 100;
 const TCP_INFO_ACKED_OFF: usize = 120;
 const TCP_INFO_RECEIVED_OFF: usize = 128;
 const TCP_INFO_SENT_OFF: usize = 200;
 
-/// Per-socket TCP byte counters from Linux `inet_diag_msg` + `tcp_info`.
+/// Per-socket TCP byte and retransmit counters from Linux `inet_diag_msg` + `tcp_info`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpCounter {
     pub local: IpAddr,
     pub local_port: u16,
     pub remote: IpAddr,
     pub remote_port: u16,
+    pub state: u8,
+    pub retransmits: u32,
     pub bytes_received: u64,
     pub bytes_sent: u64,
 }
@@ -99,7 +102,10 @@ impl SockDiag {
                     NLMSG_ERROR => check_error(payload)?,
                     _ => {
                         if let Some(entry) = parse_tcp_diag_entry(payload) {
-                            if entry.bytes_received > 0 || entry.bytes_sent > 0 {
+                            if entry.bytes_received > 0
+                                || entry.bytes_sent > 0
+                                || entry.retransmits > 0
+                            {
                                 entries.push(entry);
                             }
                         }
@@ -134,6 +140,11 @@ fn build_tcp_diag_request(seq: u32, family: Family) -> [u8; 72] {
     msg
 }
 
+fn read_ne_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(bytes))
+}
+
 fn read_ne_u64(buf: &[u8], off: usize) -> Option<u64> {
     let bytes: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
     Some(u64::from_ne_bytes(bytes))
@@ -144,6 +155,7 @@ fn parse_tcp_diag_entry(payload: &[u8]) -> Option<TcpCounter> {
         return None;
     }
     let af = payload[0];
+    let state = payload[1];
     let local_port = u16::from_be_bytes([payload[4], payload[5]]);
     let remote_port = u16::from_be_bytes([payload[6], payload[7]]);
     if remote_port == 0 {
@@ -163,10 +175,12 @@ fn parse_tcp_diag_entry(payload: &[u8]) -> Option<TcpCounter> {
         _ => return None,
     };
 
+    let mut retransmits = 0u32;
     let mut bytes_received = 0u64;
     let mut bytes_sent = 0u64;
     for (kind, value, _) in attrs(&payload[INET_DIAG_MSG_LEN..]) {
         if kind == INET_DIAG_INFO {
+            retransmits = read_ne_u32(value, TCP_INFO_TOTAL_RETRANS_OFF).unwrap_or(0);
             let rx = read_ne_u64(value, TCP_INFO_RECEIVED_OFF).unwrap_or(0);
             let acked = read_ne_u64(value, TCP_INFO_ACKED_OFF).unwrap_or(0);
             let sent = read_ne_u64(value, TCP_INFO_SENT_OFF).unwrap_or(0);
@@ -181,6 +195,8 @@ fn parse_tcp_diag_entry(payload: &[u8]) -> Option<TcpCounter> {
         local_port,
         remote,
         remote_port,
+        state,
+        retransmits,
         bytes_received,
         bytes_sent,
     })
@@ -255,6 +271,7 @@ mod tests {
         };
         let mut out = Vec::new();
         diag.dump_tcp_counters_into(Family::V4, &mut out).unwrap();
-        assert!(out.iter().all(|c| c.remote_port > 0 && (c.bytes_received > 0 || c.bytes_sent > 0)));
+        assert!(out.iter().all(|c| c.remote_port > 0
+            && (c.bytes_received > 0 || c.bytes_sent > 0 || c.retransmits > 0)));
     }
 }

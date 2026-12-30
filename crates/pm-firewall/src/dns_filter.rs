@@ -43,7 +43,7 @@ use pm_resolver::{Query, RRCache};
 use crate::deciders::{NO_REASON_OPTION_KEY, check_connectivity_domain};
 use crate::is_system_resolver;
 use crate::master::{Decision, decide_on_connection};
-use crate::packet::{LayeredProfileLookup, PacketEnv};
+use crate::packet::{AttemptAnalytics, AttemptEvent, BlockStage, LayeredProfileLookup, PacketEnv};
 
 /// Ports of encrypted protocols (SSH, HTTPS, SMTPS, DoT, IMAPS, POP3S).
 const ENCRYPTED_PORTS: [u16; 6] = [22, 443, 465, 853, 993, 995];
@@ -516,6 +516,7 @@ pub struct FirewallDnsHook {
     profiles: Arc<dyn LayeredProfileLookup>,
     ip_info: Arc<IpInfoStore>,
     network: Option<Arc<Network>>,
+    analytics: Option<Arc<AttemptAnalytics>>,
 }
 
 fn lock(conn: &SharedConnection) -> MutexGuard<'_, Connection> {
@@ -535,7 +536,14 @@ impl FirewallDnsHook {
             profiles,
             ip_info,
             network,
+            analytics: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_analytics(mut self, analytics: Arc<AttemptAnalytics>) -> FirewallDnsHook {
+        self.analytics = Some(analytics);
+        self
     }
 
     fn profile_of(&self, conn: &Connection) -> Option<Arc<LayeredProfile>> {
@@ -583,7 +591,59 @@ impl FirewallDnsHook {
         {
             conn.encrypted = true;
         }
+        self.record_dns_analytics(conn);
         decision
+    }
+
+    fn record_dns_analytics(&self, conn: &Connection) {
+        let Some(analytics) = &self.analytics else {
+            return;
+        };
+        if conn.internal {
+            return;
+        }
+        let is_blocked = matches!(conn.verdict, Verdict::Block | Verdict::Drop | Verdict::Failed);
+        if !is_blocked {
+            return;
+        }
+        let profile_key = if !conn.process_context.profile.is_empty() {
+            format!(
+                "{}/{}",
+                conn.process_context.source, conn.process_context.profile
+            )
+        } else {
+            "local/unidentified".to_string()
+        };
+        let profile_name = if !conn.process_context.profile_name.is_empty() {
+            conn.process_context.profile_name.clone()
+        } else if !conn.process_context.process_name.is_empty() {
+            conn.process_context.process_name.clone()
+        } else {
+            profile_key.rsplit('/').next().unwrap_or("Unknown").to_string()
+        };
+        let target = conn
+            .entity
+            .as_ref()
+            .map(|e| e.domain.clone())
+            .filter(|d| !d.is_empty())
+            .or_else(|| conn.dns_context.as_ref().map(|d| d.domain.clone()))
+            .unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        analytics.record_attempt(
+            now,
+            AttemptEvent {
+                profile_key,
+                profile_name,
+                binary_path: conn.process_context.binary_path.clone(),
+                target,
+                allowed: false,
+                stage: Some(BlockStage::Dns),
+                packets: 1,
+                bytes: 72,
+            },
+        );
     }
 }
 

@@ -349,6 +349,8 @@ fn packet_info_from_parsed_headers() {
         src_port: 1234,
         dst_port: 443,
         payload_offset: None,
+        tcp_flags: 0,
+        packet_len: 60,
     };
     let info = pm_network::PacketInfo::from(&parsed);
     assert_eq!(info.version, 4);

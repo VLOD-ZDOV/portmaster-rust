@@ -1962,6 +1962,8 @@ void PortmasterBackend::refreshHttpData() {
     });
     if (!uiVis) return;
 
+    refreshNetworkAnalytics();
+
     const bool pollSlowLists = (m_uiPollTick == 1 || (m_uiPollTick % 6) == 0);
 
     if (pollSlowLists || m_lastXrayNodesBytes.isEmpty()) {
@@ -2884,6 +2886,69 @@ void PortmasterBackend::syncAppsModels() {
 void PortmasterBackend::selectApp(const QString& scopedKey) {
     m_selectedProfileKey = scopedKey;
     rebuildSelectedAppCache();
+    rebuildSelectedAppAnalytics();
+}
+
+QString PortmasterBackend::formatBytesShort(qint64 bytes) const {
+    return formatBytesStatic(bytes);
+}
+
+void PortmasterBackend::rebuildSelectedAppAnalytics() {
+    m_selectedAppAnalyticsMap.clear();
+    if (!m_selectedProfileKey.isEmpty()) {
+        const QVariantList apps = m_networkAnalyticsMap.value(QStringLiteral("apps")).toList();
+        for (const auto& item : apps) {
+            const QVariantMap m = item.toMap();
+            if (m.value(QStringLiteral("profileKey")).toString() == m_selectedProfileKey) {
+                m_selectedAppAnalyticsMap = m;
+                break;
+            }
+        }
+    }
+    emit networkAnalyticsChanged();
+}
+
+void PortmasterBackend::refreshNetworkAnalytics() {
+    if (m_demoMode || !m_api->isConnected()) return;
+    m_api->httpGet(QStringLiteral("/api/v1/analytics/network"), [this](int code, const QByteArray& body, const QString&) {
+        if (code == 200 && body != m_lastAnalyticsBytes) {
+            m_lastAnalyticsBytes = body;
+            m_networkAnalyticsMap = QJsonDocument::fromJson(body).object().toVariantMap();
+            rebuildSelectedAppAnalytics();
+        }
+    });
+}
+
+void PortmasterBackend::resetNetworkAnalytics() {
+    if (m_demoMode || !m_api->isConnected()) return;
+    m_api->httpPost(QStringLiteral("/api/v1/analytics/reset"), "{}", QStringLiteral("application/json"),
+        [this](int code, const QByteArray&, const QString& err) {
+            if (code == 200) {
+                m_lastAnalyticsBytes.clear();
+                refreshNetworkAnalytics();
+            } else {
+                emit toastMessage(m_ru ? QStringLiteral("Аналитика") : QStringLiteral("Analytics"),
+                                  err.isEmpty() ? QStringLiteral("HTTP ") + QString::number(code) : err, true);
+            }
+        });
+}
+
+void PortmasterBackend::setEbpfPreHandshake(bool enabled) {
+    if (m_demoMode || !m_api->isConnected()) return;
+    QJsonObject obj;
+    obj.insert(QStringLiteral("enabled"), enabled);
+    m_api->httpPost(QStringLiteral("/api/v1/analytics/ebpf"),
+        QJsonDocument(obj).toJson(QJsonDocument::Compact),
+        QStringLiteral("application/json"),
+        [this](int code, const QByteArray&, const QString& err) {
+            if (code == 200) {
+                m_lastAnalyticsBytes.clear();
+                refreshNetworkAnalytics();
+            } else {
+                emit toastMessage(QStringLiteral("eBPF"),
+                                  err.isEmpty() ? QStringLiteral("HTTP ") + QString::number(code) : err, true);
+            }
+        });
 }
 
 void PortmasterBackend::rebuildSelectedAppCache() {

@@ -154,6 +154,17 @@ impl PacketHandler {
         self
     }
 
+    #[must_use]
+    pub fn with_analytics(
+        mut self,
+        analytics: Arc<super::analytics::AttemptAnalytics>,
+    ) -> PacketHandler {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.core.analytics = Some(analytics);
+        }
+        self
+    }
+
     /// Sets the executor of the connection workers. The default spawns a
     /// thread per drain job.
     #[must_use]

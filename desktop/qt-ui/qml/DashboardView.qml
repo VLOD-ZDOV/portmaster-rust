@@ -14,6 +14,8 @@ Item {
     property string hoveredCountry: ""
     property var cachedWorld: []
     property string lastDashMapSig: ""
+    property bool analyticsWindow30m: false
+    property bool analyticsBytesMode: false
 
     function activeWin() { return !Window.window || Window.window.visible }
 
@@ -454,6 +456,417 @@ Item {
                         dataMode: pm.chartDataMode
                         bins: pm.connChartBins
                         onChartClicked: root.openChartDetail(pm.isRu ? "Обзор — детализация графика" : "Dashboard — Chart Details")
+                    }
+                }
+            }
+
+            // 4b. Visual Attempt & Kernel Pre-Handshake Analytics (Attempted vs Actual)
+            Rectangle {
+                id: analyticsCard
+                Layout.fillWidth: true
+                implicitHeight: analyticsCol.implicitHeight + 28
+                radius: 8
+                color: pm.theme.surface || "#18191d"
+                border.color: pm.theme.border || "#272932"
+
+                property var an: pm.networkAnalytics || ({})
+                property var totals: an.totals || ({})
+                property var funnel: an.funnel || ({})
+                property var ebpf: an.ebpf || ({})
+                property var noisyApps: an.apps || []
+
+                ColumnLayout {
+                    id: analyticsCol
+                    anchors.fill: parent
+                    anchors.margins: 14
+                    spacing: 12
+
+                    // Header + eBPF Kernel Pre-Handshake Status & Controls
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Label {
+                                text: pm.isRu
+                                      ? "Аналитика попыток и обрывов на уровне ядра"
+                                      : "Attempted Traffic & Kernel Pre-Handshake Analytics"
+                                color: "#ffffff"
+                                font.pixelSize: 13
+                                font.bold: true
+                            }
+                            Label {
+                                text: pm.isRu
+                                      ? "Показывает то, что обычно скрыто: попытки рукопожатий, сорванные отправки и циклы ретраев"
+                                      : "Surfaces hidden network load: aborted handshakes, blocked attempted bytes, and retry storms"
+                                color: "#8e8e98"
+                                font.pixelSize: 11
+                            }
+                        }
+
+                        // Live eBPF / Kernel Hook Status Badge
+                        Rectangle {
+                            height: 26; radius: 5
+                            color: analyticsCard.ebpf.active ? "#133322" : "#22242c"
+                            border.color: analyticsCard.ebpf.active ? "#1de966" : "#3a3d4a"
+                            implicitWidth: ebpfPillRow.implicitWidth + 16
+                            RowLayout {
+                                id: ebpfPillRow; anchors.centerIn: parent; spacing: 6
+                                Rectangle {
+                                    width: 7; height: 7; radius: 4
+                                    color: analyticsCard.ebpf.active ? "#1de966" : "#f59e0b"
+                                }
+                                Label {
+                                    text: {
+                                        var e = analyticsCard.ebpf || {}
+                                        var hooks = (e.hooks || []).length
+                                        var aborts = (Number(e.connectBlocked) || 0) + (Number(e.sendmsgBlocked) || 0)
+                                        if (e.active) {
+                                            return (pm.isRu ? "Ядро eBPF: " : "Kernel eBPF: ")
+                                                   + hooks + (pm.isRu ? " хуков • " : " hooks • ")
+                                                   + (e.rulesSynced || 0) + (pm.isRu ? " правил • " : " rules • ")
+                                                   + aborts + (pm.isRu ? " до SYN" : " pre-SYN")
+                                        }
+                                        return (e.mode || "NFQUEUE + conntrack")
+                                               + (e.reason ? (" (" + e.reason + ")") : "")
+                                    }
+                                    color: analyticsCard.ebpf.active ? "#86efac" : "#cacad2"
+                                    font.pixelSize: 10; font.bold: true
+                                    elide: Text.ElideRight
+                                    Layout.maximumWidth: 360
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            spacing: 6
+                            Label {
+                                text: "eBPF"
+                                color: "#9e9ea6"; font.pixelSize: 10; font.bold: true
+                            }
+                            PmSwitch {
+                                checked: analyticsCard.ebpf.enabledSetting !== undefined ? !!analyticsCard.ebpf.enabledSetting : true
+                                onToggled: function(ch) { pm.setEbpfPreHandshake(ch) }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 26; radius: 5; color: rstAnMa.containsMouse ? "#2e2226" : "#22232a"; border.color: "#343642"
+                            implicitWidth: rstAnLbl.implicitWidth + 14
+                            Label { id: rstAnLbl; anchors.centerIn: parent; text: pm.isRu ? "Сброс" : "Reset"; color: "#cacad2"; font.pixelSize: 10; font.bold: true }
+                            MouseArea {
+                                id: rstAnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: pm.resetNetworkAnalytics()
+                            }
+                        }
+                    }
+
+                    // 4-Stage Interception Funnel Proportional Bar
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 10
+                            radius: 5
+                            color: "#22242c"
+                            clip: true
+
+                            property real fTotal: Math.max(1, Number(analyticsCard.funnel.totalAttempts) || 0)
+                            property real fDns: (Number(analyticsCard.funnel.dnsBlocked) || 0) / fTotal
+                            property real fKern: (Number(analyticsCard.funnel.kernelPreHandshakeBlocked) || 0) / fTotal
+                            property real fSyn: ((Number(analyticsCard.funnel.handshakeSynBlocked) || 0)
+                                                 + (Number(analyticsCard.funnel.activeBlocked) || 0)) / fTotal
+                            property real fUdp: ((Number(analyticsCard.funnel.udpBlocked) || 0)
+                                                 + (Number(analyticsCard.funnel.inspectBlocked) || 0)) / fTotal
+                            property real fOk: (Number(analyticsCard.funnel.allowedAttempts) || 0) / fTotal
+
+                            Row {
+                                anchors.fill: parent
+                                Rectangle { height: parent.height; width: parent.width * parent.parent.fDns; color: "#a78bfa" }
+                                Rectangle { height: parent.height; width: parent.width * parent.parent.fKern; color: "#e01d1d" }
+                                Rectangle { height: parent.height; width: parent.width * parent.parent.fSyn; color: "#f97316" }
+                                Rectangle { height: parent.height; width: parent.width * parent.parent.fUdp; color: "#f59e0b" }
+                                Rectangle { height: parent.height; width: parent.width * parent.parent.fOk; color: "#1de966" }
+                            }
+                        }
+
+                        // 4 Funnel Stage KPI Cards
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            component FunnelCard: Rectangle {
+                                property string title: ""
+                                property string val: "0"
+                                property string sub: ""
+                                property string accent: "#ffffff"
+                                Layout.fillWidth: true
+                                height: 64
+                                radius: 6
+                                color: "#131418"
+                                border.color: "#252730"
+                                Row {
+                                    anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                    width: 3
+                                    Rectangle { width: 3; height: parent.height; radius: 2; color: accent }
+                                }
+                                ColumnLayout {
+                                    anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10; anchors.topMargin: 8; anchors.bottomMargin: 8
+                                    spacing: 1
+                                    Label { text: title; color: "#9a9ca8"; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Label { text: val; color: accent; font.pixelSize: 17; font.bold: true; font.family: "monospace" }
+                                    Label { text: sub; color: "#6f7382"; font.pixelSize: 9; elide: Text.ElideRight; Layout.fillWidth: true }
+                                }
+                            }
+
+                            FunnelCard {
+                                title: pm.isRu ? "1. DNS (до IP)" : "1. DNS (pre-IP)"
+                                val: "" + (analyticsCard.funnel.dnsBlocked || 0)
+                                sub: pm.isRu ? "Остановлено до резолва" : "Stopped before IP lookup"
+                                accent: "#a78bfa"
+                            }
+                            FunnelCard {
+                                title: pm.isRu ? "2. Ядро / Рукопожатие" : "2. Kernel / Handshake"
+                                val: "" + ((Number(analyticsCard.funnel.kernelPreHandshakeBlocked) || 0)
+                                           + (Number(analyticsCard.funnel.handshakeSynBlocked) || 0))
+                                sub: (pm.isRu ? "До SYN: " : "Pre-SYN: ") + (analyticsCard.funnel.kernelPreHandshakeBlocked || 0)
+                                     + " • SYN: " + (analyticsCard.funnel.handshakeSynBlocked || 0)
+                                accent: "#f03c3c"
+                            }
+                            FunnelCard {
+                                title: pm.isRu ? "3. Пытались отправить (сорвано)" : "3. Blocked Attempted Load"
+                                val: pm.formatBytesShort(Number(analyticsCard.totals.blockedBytes) || 0)
+                                sub: (analyticsCard.totals.blockedPackets || 0) + (pm.isRu ? " пак. • " : " pkts • ")
+                                     + (analyticsCard.totals.blockedPerMin || 0) + (pm.isRu ? " поп/мин" : " att/min")
+                                accent: "#f59e0b"
+                            }
+                            FunnelCard {
+                                title: pm.isRu ? "4. Реально прошло / Ретрансмиты" : "4. Real Traffic / Retransmits"
+                                val: pm.formatBytesShort((Number(analyticsCard.totals.allowedRxBytes) || 0)
+                                                         + (Number(analyticsCard.totals.allowedTxBytes) || 0))
+                                sub: (pm.isRu ? "TCP ретрансмиты: " : "TCP retransmits: ") + (analyticsCard.totals.tcpRetransmits || 0)
+                                     + ((Number(analyticsCard.totals.retryStormApps) || 0) > 0
+                                        ? (" • " + analyticsCard.totals.retryStormApps + " storm") : "")
+                                accent: "#1de966"
+                            }
+                        }
+                    }
+
+                    // Dual-Layer Timeline Chart (Attempted/Blocked vs Real)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 156
+                        radius: 6
+                        color: "#131418"
+                        border.color: "#242630"
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 10
+                            spacing: 6
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    text: root.analyticsBytesMode
+                                          ? (pm.isRu ? "Таймлайн объёма: Реальный трафик vs Сорванные байты" : "Volume Timeline: Real Traffic vs Blocked Attempted Bytes")
+                                          : (pm.isRu ? "Таймлайн попыток: Ядро (до SYN) / SYN / DNS / Пропущено" : "Attempt Timeline: Kernel (pre-SYN) / SYN / DNS / Allowed")
+                                    color: "#cfd2dc"; font.pixelSize: 11; font.bold: true
+                                    Layout.fillWidth: true
+                                }
+
+                                // Mode Switcher
+                                Row {
+                                    spacing: 4
+                                    Rectangle {
+                                        height: 20; radius: 4
+                                        implicitWidth: mAttLbl.implicitWidth + 12
+                                        color: !root.analyticsBytesMode ? "#1f3557" : "#1e2028"
+                                        border.color: !root.analyticsBytesMode ? "#4e97fa" : "#2f323e"
+                                        Label { id: mAttLbl; anchors.centerIn: parent; text: pm.isRu ? "Попытки" : "Attempts"; color: !root.analyticsBytesMode ? "#fff" : "#989aa6"; font.pixelSize: 9; font.bold: true }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.analyticsBytesMode = false }
+                                    }
+                                    Rectangle {
+                                        height: 20; radius: 4
+                                        implicitWidth: mBytLbl.implicitWidth + 12
+                                        color: root.analyticsBytesMode ? "#1f3557" : "#1e2028"
+                                        border.color: root.analyticsBytesMode ? "#4e97fa" : "#2f323e"
+                                        Label { id: mBytLbl; anchors.centerIn: parent; text: pm.isRu ? "Байты" : "Bytes"; color: root.analyticsBytesMode ? "#fff" : "#989aa6"; font.pixelSize: 9; font.bold: true }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.analyticsBytesMode = true }
+                                    }
+                                }
+
+                                // Window Switcher (6m vs 30m)
+                                Row {
+                                    spacing: 4
+                                    Rectangle {
+                                        height: 20; radius: 4
+                                        implicitWidth: w6Lbl.implicitWidth + 10
+                                        color: !root.analyticsWindow30m ? "#1d382a" : "#1e2028"
+                                        border.color: !root.analyticsWindow30m ? "#1de966" : "#2f323e"
+                                        Label { id: w6Lbl; anchors.centerIn: parent; text: pm.isRu ? "6 мин" : "6m"; color: !root.analyticsWindow30m ? "#1de966" : "#989aa6"; font.pixelSize: 9; font.bold: true }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.analyticsWindow30m = false }
+                                    }
+                                    Rectangle {
+                                        height: 20; radius: 4
+                                        implicitWidth: w30Lbl.implicitWidth + 10
+                                        color: root.analyticsWindow30m ? "#1d382a" : "#1e2028"
+                                        border.color: root.analyticsWindow30m ? "#1de966" : "#2f323e"
+                                        Label { id: w30Lbl; anchors.centerIn: parent; text: pm.isRu ? "30 мин" : "30m"; color: root.analyticsWindow30m ? "#1de966" : "#989aa6"; font.pixelSize: 9; font.bold: true }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.analyticsWindow30m = true }
+                                    }
+                                }
+                            }
+
+                            AttemptChartCanvas {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                bytesMode: root.analyticsBytesMode
+                                buckets: root.analyticsWindow30m
+                                         ? (analyticsCard.an.timeline1m || [])
+                                         : (analyticsCard.an.timeline10s || [])
+                            }
+                        }
+                    }
+
+                    // Per-App Attempted vs Actual Breakdown (Noisy Apps & Hidden Load)
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                text: pm.isRu
+                                      ? "Приложения: Скрытая нагрузка попыток vs Реальный трафик"
+                                      : "Applications: Attempted Blocked Load vs Real Traffic"
+                                color: "#dcdce4"; font.pixelSize: 11; font.bold: true
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: pm.isRu ? "Нажмите на приложение для подробностей" : "Click an app to inspect rules"
+                                color: "#6c707e"; font.pixelSize: 10
+                            }
+                        }
+
+                        Label {
+                            visible: analyticsCard.noisyApps.length === 0
+                            text: pm.isRu
+                                  ? "Пока нет зафиксированных попыток — как только приложения начнут стучаться в сеть, здесь появится разбивка по этапам."
+                                  : "No attempts recorded yet — per-app breakdown will appear here as soon as apps initiate connections."
+                            color: "#6c707e"; font.pixelSize: 11
+                        }
+
+                        Repeater {
+                            model: analyticsCard.noisyApps.slice(0, 8)
+                            delegate: Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: appAnRow.implicitHeight + 14
+                                radius: 5
+                                color: anAppMa.containsMouse ? "#21232d" : "#14151a"
+                                border.color: modelData.retryStorm ? "#7f1d1d" : (anAppMa.containsMouse ? "#4e97fa" : "#242630")
+
+                                RowLayout {
+                                    id: appAnRow
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10; anchors.rightMargin: 10; anchors.topMargin: 7; anchors.bottomMargin: 7
+                                    spacing: 10
+
+                                    // App Name + Storm / Beacon Alerts + Top Targets
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        Layout.preferredWidth: 2.2
+                                        spacing: 2
+                                        RowLayout {
+                                            spacing: 6
+                                            Label {
+                                                text: modelData.profileName || modelData.profileKey
+                                                color: "#ffffff"; font.pixelSize: 11; font.bold: true
+                                                elide: Text.ElideRight; Layout.maximumWidth: 210
+                                            }
+                                            Rectangle {
+                                                visible: !!modelData.retryStorm
+                                                height: 16; radius: 3; color: "#5c1414"; border.color: "#f03c3c"
+                                                implicitWidth: stBadge.implicitWidth + 8
+                                                Label { id: stBadge; anchors.centerIn: parent; text: "RETRY STORM"; color: "#ff9999"; font.pixelSize: 8; font.bold: true }
+                                            }
+                                            Rectangle {
+                                                visible: (Number(modelData.beaconIntervalSec) || 0) > 0
+                                                height: 16; radius: 3; color: "#2d1f4d"; border.color: "#a78bfa"
+                                                implicitWidth: bcBadge.implicitWidth + 8
+                                                Label { id: bcBadge; anchors.centerIn: parent; text: "BEACON ~" + (modelData.beaconIntervalSec || 0) + "s"; color: "#ddd6fe"; font.pixelSize: 8; font.bold: true }
+                                            }
+                                        }
+                                        Label {
+                                            visible: (modelData.topBlockedTargets || []).length > 0
+                                            text: {
+                                                var ts = modelData.topBlockedTargets || []
+                                                var parts = []
+                                                for (var k = 0; k < Math.min(3, ts.length); k++) {
+                                                    parts.push(ts[k].target + " (" + ts[k].attempts + ")")
+                                                }
+                                                return parts.join("  •  ")
+                                            }
+                                            color: "#7f8394"; font.pixelSize: 9; font.family: "monospace"
+                                            elide: Text.ElideRight; Layout.fillWidth: true
+                                        }
+                                    }
+
+                                    // Stage breakdown pills (Kernel / SYN / DNS)
+                                    ColumnLayout {
+                                        Layout.preferredWidth: 165
+                                        spacing: 1
+                                        Label {
+                                            text: (pm.isRu ? "Сорвано: " : "Blocked: ") + (modelData.blockedAttempts || 0)
+                                                  + " (" + (modelData.blockedPerMin || 0) + (pm.isRu ? "/мин)" : "/m)")
+                                            color: (Number(modelData.blockedAttempts) || 0) > 0 ? "#ff7676" : "#7e8290"
+                                            font.pixelSize: 10; font.bold: true; font.family: "monospace"
+                                        }
+                                        Label {
+                                            text: (pm.isRu ? "Ядро:" : "Kern:") + (modelData.kernelPreHandshakeBlocked || 0)
+                                                  + " SYN:" + (modelData.handshakeSynBlocked || 0)
+                                                  + " DNS:" + (modelData.dnsBlocked || 0)
+                                            color: "#8a8d9b"; font.pixelSize: 9; font.family: "monospace"
+                                        }
+                                    }
+
+                                    // Attempted Blocked Bytes vs Real RX/TX
+                                    ColumnLayout {
+                                        Layout.preferredWidth: 175
+                                        spacing: 1
+                                        Label {
+                                            text: (pm.isRu ? "Пыталось: " : "Attempted: ")
+                                                  + pm.formatBytesShort(Number(modelData.blockedBytes) || 0)
+                                                  + " (" + (modelData.blockedPackets || 0) + "p)"
+                                            color: (Number(modelData.blockedBytes) || 0) > 0 ? "#fbbf24" : "#7e8290"
+                                            font.pixelSize: 10; font.bold: true; font.family: "monospace"
+                                        }
+                                        Label {
+                                            text: (pm.isRu ? "Прошло: " : "Actual: ")
+                                                  + pm.formatBytesShort((Number(modelData.allowedRxBytes) || 0)
+                                                                        + (Number(modelData.allowedTxBytes) || 0))
+                                                  + ((Number(modelData.tcpRetransmits) || 0) > 0
+                                                     ? (" • retx:" + modelData.tcpRetransmits) : "")
+                                            color: "#6ee7b7"; font.pixelSize: 9; font.family: "monospace"
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: anAppMa
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (modelData.profileKey) root.openApp(modelData.profileKey)
+                                }
+                            }
+                        }
                     }
                 }
             }

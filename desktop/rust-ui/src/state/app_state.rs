@@ -82,6 +82,191 @@ pub enum Page {
 }
 
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedTargetInfo {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub attempts: u64,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppAttemptSummary {
+    #[serde(default)]
+    pub profile_key: String,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub binary_path: String,
+    #[serde(default)]
+    pub allowed_attempts: u64,
+    #[serde(default)]
+    pub blocked_attempts: u64,
+    #[serde(default)]
+    pub dns_blocked: u64,
+    #[serde(default)]
+    pub kernel_pre_handshake_blocked: u64,
+    #[serde(default)]
+    pub handshake_syn_blocked: u64,
+    #[serde(default)]
+    pub udp_blocked: u64,
+    #[serde(default)]
+    pub inspect_blocked: u64,
+    #[serde(default)]
+    pub active_blocked: u64,
+    #[serde(default)]
+    pub allowed_rx_bytes: u64,
+    #[serde(default)]
+    pub allowed_tx_bytes: u64,
+    #[serde(default)]
+    pub blocked_bytes: u64,
+    #[serde(default)]
+    pub blocked_packets: u64,
+    #[serde(default)]
+    pub tcp_retransmits: u64,
+    #[serde(default)]
+    pub blocked_per_min: u64,
+    #[serde(default)]
+    pub retry_storm: bool,
+    #[serde(default)]
+    pub beacon_interval_sec: Option<u32>,
+    #[serde(default)]
+    pub last_attempt_ts: i64,
+    #[serde(default)]
+    pub top_blocked_targets: Vec<BlockedTargetInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FunnelSummary {
+    #[serde(default)]
+    pub dns_blocked: u64,
+    #[serde(default)]
+    pub kernel_pre_handshake_blocked: u64,
+    #[serde(default)]
+    pub handshake_syn_blocked: u64,
+    #[serde(default)]
+    pub udp_blocked: u64,
+    #[serde(default)]
+    pub inspect_blocked: u64,
+    #[serde(default)]
+    pub active_blocked: u64,
+    #[serde(default)]
+    pub allowed_attempts: u64,
+    #[serde(default)]
+    pub total_blocked: u64,
+    #[serde(default)]
+    pub total_attempts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EbpfAnalyticsInfo {
+    #[serde(default)]
+    pub enabled_setting: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub rules_synced: usize,
+    #[serde(default)]
+    pub connect_attempts: u64,
+    #[serde(default)]
+    pub connect_blocked: u64,
+    #[serde(default)]
+    pub sendmsg_attempts: u64,
+    #[serde(default)]
+    pub sendmsg_blocked: u64,
+    #[serde(default)]
+    pub egress_blocked_packets: u64,
+    #[serde(default)]
+    pub egress_blocked_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsTotals {
+    #[serde(default)]
+    pub allowed_attempts: u64,
+    #[serde(default)]
+    pub blocked_attempts: u64,
+    #[serde(default)]
+    pub blocked_bytes: u64,
+    #[serde(default)]
+    pub blocked_packets: u64,
+    #[serde(default)]
+    pub allowed_rx_bytes: u64,
+    #[serde(default)]
+    pub allowed_tx_bytes: u64,
+    #[serde(default)]
+    pub tcp_retransmits: u64,
+    #[serde(default)]
+    pub retry_storm_apps: usize,
+    #[serde(default)]
+    pub beacon_apps: usize,
+    #[serde(default)]
+    pub blocked_per_min: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsBucket {
+    #[serde(default)]
+    pub ts: i64,
+    #[serde(default)]
+    pub allowed_attempts: u64,
+    #[serde(default)]
+    pub blocked_attempts: u64,
+    #[serde(default)]
+    pub kernel_aborts: u64,
+    #[serde(default)]
+    pub dns_blocked: u64,
+    #[serde(default)]
+    pub handshake_blocked: u64,
+    #[serde(default)]
+    pub udp_blocked: u64,
+    #[serde(default)]
+    pub inspect_blocked: u64,
+    #[serde(default)]
+    pub blocked_packets: u64,
+    #[serde(default)]
+    pub blocked_bytes: u64,
+    #[serde(default)]
+    pub allowed_rx_bytes: u64,
+    #[serde(default)]
+    pub allowed_tx_bytes: u64,
+    #[serde(default)]
+    pub tcp_retransmits: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkAnalyticsSnapshot {
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub totals: AnalyticsTotals,
+    #[serde(default)]
+    pub funnel: FunnelSummary,
+    #[serde(default)]
+    pub ebpf: EbpfAnalyticsInfo,
+    #[serde(default)]
+    pub timeline_10s: Vec<AnalyticsBucket>,
+    #[serde(default)]
+    pub timeline_1m: Vec<AnalyticsBucket>,
+    #[serde(default)]
+    pub apps: Vec<AppAttemptSummary>,
+}
+
 /// A notification item for the notification drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppNotification {
@@ -552,6 +737,8 @@ pub struct AppState {
     pub set_self_test_report: WriteSignal<Option<SelfTestReport>>,
     pub self_test_busy: ReadSignal<bool>,
     pub set_self_test_busy: WriteSignal<bool>,
+    pub network_analytics: ReadSignal<Option<NetworkAnalyticsSnapshot>>,
+    pub set_network_analytics: WriteSignal<Option<NetworkAnalyticsSnapshot>>,
     pub toast: ReadSignal<Option<ToastBanner>>,
     pub set_toast: WriteSignal<Option<ToastBanner>>,
     pub theme_id: ReadSignal<String>,
@@ -612,6 +799,7 @@ impl AppState {
         let (scenarios, set_scenarios) = signal(Vec::<ScenarioInfo>::new());
         let (self_test_report, set_self_test_report) = signal(None::<SelfTestReport>);
         let (self_test_busy, set_self_test_busy) = signal(false);
+        let (network_analytics, set_network_analytics) = signal(None::<NetworkAnalyticsSnapshot>);
         let (toast, set_toast) = signal(None::<ToastBanner>);
 
         let state = Self {
@@ -679,6 +867,8 @@ impl AppState {
             set_self_test_report,
             self_test_busy,
             set_self_test_busy,
+            network_analytics,
+            set_network_analytics,
             toast,
             set_toast,
             theme_id,
@@ -2934,6 +3124,55 @@ impl AppState {
                         if let Ok(list) = serde_json::from_value::<Vec<ScenarioInfo>>(arr) {
                             set_sc.set(list);
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn refresh_network_analytics(&self) {
+        let url = format!("{}/api/v1/analytics/network", api_base_url());
+        let set_an = self.set_network_analytics;
+        spawn_local(async move {
+            if let Ok(resp) = gloo_net::http::Request::get(&url).send().await {
+                if resp.ok() {
+                    if let Ok(snap) = resp.json::<NetworkAnalyticsSnapshot>().await {
+                        set_an.set(Some(snap));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn reset_network_analytics(&self) {
+        let url = format!("{}/api/v1/analytics/reset", api_base_url());
+        let state = self.clone();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url)
+                .header("Content-Type", "application/json")
+                .body("{}")
+            {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        state.refresh_network_analytics();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn set_ebpf_pre_handshake(&self, enabled: bool) {
+        let url = format!("{}/api/v1/analytics/ebpf", api_base_url());
+        let state = self.clone();
+        let body = serde_json::json!({ "enabled": enabled }).to_string();
+        spawn_local(async move {
+            if let Ok(req) = gloo_net::http::Request::post(&url)
+                .header("Content-Type", "application/json")
+                .body(body)
+            {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        state.refresh_network_analytics();
                     }
                 }
             }

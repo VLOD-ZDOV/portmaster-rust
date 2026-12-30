@@ -777,13 +777,77 @@ impl Service {
 
         // DNS firewall filtering and rogue-DNS detection, wired after the
         // firewall owns the shared pieces.
-        if let Err(error) = dns.set_firewall_dns_hook(
+        if let Err(error) = dns.set_firewall_dns_hook_with_analytics(
             Arc::clone(&firewall.env) as Arc<dyn pm_firewall::packet::PacketEnv>,
             Arc::clone(&firewall.profiles) as Arc<dyn pm_firewall::packet::LayeredProfileLookup>,
             dns_ip_info,
             Some(Arc::clone(&firewall.network)),
+            Some(Arc::clone(&firewall.analytics)),
         ) {
             tracing::warn!(%error, "dns: firewall DNS hook was already set");
+        }
+
+        // Network attempt, interception funnel, and eBPF kernel analytics endpoints.
+        {
+            let fw_read = Arc::clone(&firewall);
+            api.register_endpoint(
+                pm_api::Endpoint::new(
+                    "analytics/network",
+                    "Network Attempt & Kernel Interception Analytics",
+                    "Returns attempted vs actual network traffic, interception stage funnel, retry-storm/beacon alerts, and eBPF pre-handshake kernel telemetry.",
+                )
+                .with_read(pm_api::PERMIT_USER)
+                .with_struct(move |request| {
+                    let profile = request.query_param("profile");
+                    let now = pm_database::now();
+                    let snap = fw_read.analytics.snapshot(now, profile);
+                    serde_json::to_value(snap).map_err(pm_api::ApiError::Json)
+                }),
+            )
+            .map_err(|error| anyhow::anyhow!("register analytics/network api: {error}"))?;
+
+            let fw_reset = Arc::clone(&firewall);
+            api.register_endpoint(
+                pm_api::Endpoint::new(
+                    "analytics/reset",
+                    "Reset Network Analytics",
+                    "Clears in-memory attempt analytics and eBPF kernel counters.",
+                )
+                .with_write(pm_api::PERMIT_ADMIN)
+                .with_write_method("POST")
+                .with_struct(move |_| {
+                    fw_reset.reset_analytics();
+                    Ok(serde_json::json!({ "ok": true }))
+                }),
+            )
+            .map_err(|error| anyhow::anyhow!("register analytics/reset api: {error}"))?;
+
+            let fw_ebpf = Arc::clone(&firewall);
+            api.register_endpoint(
+                pm_api::Endpoint::new(
+                    "analytics/ebpf",
+                    "Toggle eBPF Pre-Handshake Interception",
+                    "Enables or disables Linux cgroup v2 eBPF pre-handshake connect/sendmsg enforcement at runtime.",
+                )
+                .with_write(pm_api::PERMIT_ADMIN)
+                .with_write_method("POST")
+                .with_struct(move |request| {
+                    let payload: serde_json::Value = request.body_json()?;
+                    let enabled = payload
+                        .get("enabled")
+                        .and_then(|v| v.as_bool())
+                        .ok_or_else(|| {
+                            pm_api::ApiError::Message("expected boolean 'enabled'".into())
+                                .with_status(400)
+                        })?;
+                    fw_ebpf
+                        .set_ebpf_enabled(enabled)
+                        .map_err(|e| pm_api::ApiError::Message(e).with_status(500))?;
+                    let snap = fw_ebpf.analytics.snapshot(pm_database::now(), None);
+                    serde_json::to_value(snap.ebpf).map_err(pm_api::ApiError::Json)
+                }),
+            )
+            .map_err(|error| anyhow::anyhow!("register analytics/ebpf api: {error}"))?;
         }
         let matcher_handler = Arc::clone(&firewall);
         dns.set_matcher_sink(Arc::new(move |matcher| {
@@ -2349,6 +2413,19 @@ fn register_options(config: &Config, options: &Options) -> anyhow::Result<()> {
         .with_expertise_level(pm_config::EXPERTISE_LEVEL_EXPERT)
         .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(515))
         .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("Development")),
+    )?;
+
+    config.register(
+        ConfigOption::new(
+            "Kernel Pre-Handshake Interception (eBPF)",
+            crate::firewall::CFG_FILTER_EBPF_PREHANDSHAKE,
+            "Abort blocked outbound connections inside the Linux kernel (cgroup/connect & sendmsg) before TCP SYN packets are created and account blocked attempts/bytes.",
+            pm_config::OPT_TYPE_BOOL,
+            Value::Bool(cfg!(target_os = "linux")),
+        )
+        .with_expertise_level(pm_config::EXPERTISE_LEVEL_EXPERT)
+        .with_annotation(pm_config::DISPLAY_ORDER_ANNOTATION, json!(514))
+        .with_annotation(pm_config::CATEGORY_ANNOTATION, json!("Privacy Filter")),
     )?;
 
     let default_ui_flavor = if cfg!(windows) { "angular" } else { "qt" };

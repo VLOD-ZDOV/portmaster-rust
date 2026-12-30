@@ -77,6 +77,21 @@ pub trait QueuedPacket: Send + Sync {
     /// The complete IP packet, for ICMP listeners.
     fn raw(&self) -> &[u8];
 
+    /// TCP flags byte (header offset 13), or 0 for non-TCP packets.
+    fn tcp_flags(&self) -> u8 {
+        0
+    }
+
+    /// Total IP packet length in bytes (falls back to `raw().len()`).
+    fn packet_len(&self) -> usize {
+        self.raw().len()
+    }
+
+    /// True if this packet originated from an OS pre-handshake hook (e.g. Windows WFP ALE).
+    fn is_pre_handshake_hook(&self) -> bool {
+        false
+    }
+
     /// The ICMP/ICMPv6 type of the packet.
     fn icmp_type(&self) -> IcmpType;
 
@@ -89,6 +104,8 @@ pub struct NfqPacket {
     info: PacketInfo,
     facts: PacketFacts,
     payload_offset: Option<usize>,
+    tcp_flags: u8,
+    packet_len: usize,
     raw: Vec<u8>,
     cached_icmp: IcmpType,
     verdict: Mutex<Option<VerdictHandle>>,
@@ -109,10 +126,14 @@ impl NfqPacket {
             dst: packet.info.dst,
         };
         let cached_icmp = icmp_type(&packet.payload).map_or(IcmpType::NoLayer, IcmpType::Type);
+        let tcp_flags = packet.info.tcp_flags;
+        let packet_len = packet.info.packet_len.max(packet.payload.len());
         NfqPacket {
             info,
             facts,
             payload_offset: packet.info.payload_offset,
+            tcp_flags,
+            packet_len,
             raw: packet.payload,
             cached_icmp,
             verdict: Mutex::new(Some(packet.verdict)),
@@ -154,6 +175,14 @@ impl QueuedPacket for NfqPacket {
 
     fn raw(&self) -> &[u8] {
         &self.raw
+    }
+
+    fn tcp_flags(&self) -> u8 {
+        self.tcp_flags
+    }
+
+    fn packet_len(&self) -> usize {
+        self.packet_len
     }
 
     fn icmp_type(&self) -> IcmpType {

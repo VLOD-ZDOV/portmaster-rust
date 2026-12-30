@@ -532,6 +532,84 @@ Item {
             }
         }
 
+        // Per-App Attempted vs Actual Analytics Strip
+        Rectangle {
+            id: appAnStrip
+            property var an: pm.selectedAppAnalytics || ({})
+            visible: (an.profileKey || "") !== ""
+            Layout.fillWidth: true
+            height: 54
+            radius: 6
+            color: "#15161b"
+            border.color: !!an.retryStorm ? "#7f1d1d" : "#262834"
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 14; anchors.rightMargin: 14
+                spacing: 16
+
+                ColumnLayout {
+                    spacing: 1
+                    RowLayout {
+                        spacing: 6
+                        Label {
+                            text: pm.isRu ? "АНАЛИТИКА ПОПЫТОК" : "ATTEMPT ANALYTICS"
+                            color: "#8e909c"; font.pixelSize: 9; font.bold: true
+                        }
+                        Rectangle {
+                            visible: !!appAnStrip.an.retryStorm
+                            height: 15; radius: 3; color: "#5c1414"; border.color: "#f03c3c"
+                            implicitWidth: adStormLbl.implicitWidth + 8
+                            Label { id: adStormLbl; anchors.centerIn: parent; text: "RETRY STORM"; color: "#ff9999"; font.pixelSize: 8; font.bold: true }
+                        }
+                        Rectangle {
+                            visible: (Number(appAnStrip.an.beaconIntervalSec) || 0) > 0
+                            height: 15; radius: 3; color: "#2d1f4d"; border.color: "#a78bfa"
+                            implicitWidth: adBeaconLbl.implicitWidth + 8
+                            Label { id: adBeaconLbl; anchors.centerIn: parent; text: "BEACON ~" + (appAnStrip.an.beaconIntervalSec || 0) + "s"; color: "#ddd6fe"; font.pixelSize: 8; font.bold: true }
+                        }
+                    }
+                    Label {
+                        text: (pm.isRu ? "Ядро (до SYN): " : "Kernel (pre-SYN): ") + (appAnStrip.an.kernelPreHandshakeBlocked || 0)
+                              + "  •  SYN: " + (appAnStrip.an.handshakeSynBlocked || 0)
+                              + "  •  DNS: " + (appAnStrip.an.dnsBlocked || 0)
+                              + "  •  UDP/DPI: " + ((Number(appAnStrip.an.udpBlocked) || 0) + (Number(appAnStrip.an.inspectBlocked) || 0))
+                        color: "#c8cad4"; font.pixelSize: 10; font.family: "monospace"
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                ColumnLayout {
+                    spacing: 1
+                    Label { text: pm.isRu ? "Сорвано попыток" : "Blocked Attempts"; color: "#7c7f8c"; font.pixelSize: 9 }
+                    Label {
+                        text: (appAnStrip.an.blockedAttempts || 0) + " (" + (appAnStrip.an.blockedPerMin || 0) + (pm.isRu ? "/мин)" : "/m)")
+                        color: "#ff6b6b"; font.pixelSize: 12; font.bold: true; font.family: "monospace"
+                    }
+                }
+
+                ColumnLayout {
+                    spacing: 1
+                    Label { text: pm.isRu ? "Пыталось отправить" : "Blocked Attempted"; color: "#7c7f8c"; font.pixelSize: 9 }
+                    Label {
+                        text: pm.formatBytesShort(Number(appAnStrip.an.blockedBytes) || 0) + " (" + (appAnStrip.an.blockedPackets || 0) + "p)"
+                        color: "#fbbf24"; font.pixelSize: 12; font.bold: true; font.family: "monospace"
+                    }
+                }
+
+                ColumnLayout {
+                    spacing: 1
+                    Label { text: pm.isRu ? "Прошло (RX+TX)" : "Actual (RX+TX)"; color: "#7c7f8c"; font.pixelSize: 9 }
+                    Label {
+                        text: pm.formatBytesShort((Number(appAnStrip.an.allowedRxBytes) || 0) + (Number(appAnStrip.an.allowedTxBytes) || 0))
+                              + ((Number(appAnStrip.an.tcpRetransmits) || 0) > 0 ? (" • retx:" + appAnStrip.an.tcpRetransmits) : "")
+                        color: "#3df57f"; font.pixelSize: 12; font.bold: true; font.family: "monospace"
+                    }
+                }
+            }
+        }
+
         // Per-App Zapret DPI Control Strip
         Rectangle {
             Layout.fillWidth: true

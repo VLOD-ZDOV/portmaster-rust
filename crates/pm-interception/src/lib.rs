@@ -16,10 +16,15 @@ pub mod packet;
 #[cfg(target_os = "linux")]
 pub mod conntrack;
 #[cfg(target_os = "linux")]
+pub mod ebpf;
+#[cfg(target_os = "linux")]
 pub mod sockdiag;
 #[cfg(not(target_os = "linux"))]
 #[path = "conntrack_unsupported.rs"]
 pub mod conntrack;
+#[cfg(not(target_os = "linux"))]
+#[path = "ebpf_unsupported.rs"]
+pub mod ebpf;
 
 #[cfg(target_os = "linux")]
 pub mod queue;

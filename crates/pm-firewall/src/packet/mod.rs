@@ -29,6 +29,7 @@
 //!   connection; Go deletes it twice for IP connections and once for DNS
 //!   connections, where it cannot match anything.
 
+mod analytics;
 mod bandwidth;
 mod dispatch;
 mod dns;
@@ -39,6 +40,10 @@ mod pid_hints;
 mod queued;
 mod reset;
 
+pub use analytics::{
+    AnalyticsBucket, AnalyticsTotals, AppAttemptSummary, AttemptAnalytics, AttemptEvent,
+    BlockStage, BlockedTargetStat, EbpfAnalyticsInfo, FunnelSummary, NetworkAnalyticsSnapshot,
+};
 pub use bandwidth::{BandwidthMethod, BandwidthUpdate};
 pub use env::{
     BandwidthSink, ConnectionTuple, ConntrackControl, ExternalVerdict, LayeredProfileLookup,

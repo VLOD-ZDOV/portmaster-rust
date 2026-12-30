@@ -33,6 +33,7 @@ const CTA_COUNTERS_REPLY: u16 = 10;
 const CTA_MARK_MASK: u16 = 21;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
+const CTA_COUNTERS_PACKETS: u16 = 1;
 const CTA_COUNTERS_BYTES: u16 = 2;
 const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_SRC_PORT: u16 = 2;
@@ -123,11 +124,14 @@ impl Entry {
     }
 }
 
-/// Per-flow byte counters returned by a conntrack table dump.
+/// Per-flow byte and packet counters returned by a conntrack table dump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CounterEntry {
     pub orig: ConnTuple,
     pub reply: Option<ConnTuple>,
+    pub mark: u32,
+    pub orig_packets: u64,
+    pub reply_packets: u64,
     pub orig_bytes: u64,
     pub reply_bytes: u64,
 }
@@ -245,7 +249,11 @@ impl Conntrack {
     ) -> io::Result<()> {
         self.dump_messages(family, &[], |payload| {
             if let Some(entry) = parse_counter_entry(payload) {
-                if entry.orig_bytes > 0 || entry.reply_bytes > 0 {
+                if entry.orig_bytes > 0
+                    || entry.reply_bytes > 0
+                    || entry.orig_packets > 0
+                    || entry.reply_packets > 0
+                {
                     entries.push(entry);
                 }
             }
@@ -591,21 +599,34 @@ fn parse_tuple(tuple: &[u8]) -> Option<ConnTuple> {
     })
 }
 
-fn parse_counter_bytes(counter_attr: &[u8]) -> u64 {
+fn parse_counter_pair(counter_attr: &[u8]) -> (u64, u64) {
+    let mut packets = 0u64;
+    let mut bytes = 0u64;
     for (kind, value, _) in attrs(counter_attr) {
-        if kind == CTA_COUNTERS_BYTES {
-            if let Ok(b) = <[u8; 8]>::try_from(value) {
-                return u64::from_be_bytes(b);
+        match kind {
+            CTA_COUNTERS_PACKETS => {
+                if let Ok(b) = <[u8; 8]>::try_from(value) {
+                    packets = u64::from_be_bytes(b);
+                }
             }
+            CTA_COUNTERS_BYTES => {
+                if let Ok(b) = <[u8; 8]>::try_from(value) {
+                    bytes = u64::from_be_bytes(b);
+                }
+            }
+            _ => {}
         }
     }
-    0
+    (packets, bytes)
 }
 
 fn parse_counter_entry(payload: &[u8]) -> Option<CounterEntry> {
     let body = payload.get(4..)?;
     let mut orig = None;
     let mut reply = None;
+    let mut mark = 0u32;
+    let mut orig_packets = 0u64;
+    let mut reply_packets = 0u64;
     let mut orig_bytes = 0u64;
     let mut reply_bytes = 0u64;
 
@@ -613,8 +634,21 @@ fn parse_counter_entry(payload: &[u8]) -> Option<CounterEntry> {
         match kind {
             CTA_TUPLE_ORIG => orig = parse_tuple(value),
             CTA_TUPLE_REPLY => reply = parse_tuple(value),
-            CTA_COUNTERS_ORIG => orig_bytes = parse_counter_bytes(value),
-            CTA_COUNTERS_REPLY => reply_bytes = parse_counter_bytes(value),
+            CTA_MARK => {
+                if let Ok(b) = <[u8; 4]>::try_from(value) {
+                    mark = u32::from_be_bytes(b);
+                }
+            }
+            CTA_COUNTERS_ORIG => {
+                let (p, b) = parse_counter_pair(value);
+                orig_packets = p;
+                orig_bytes = b;
+            }
+            CTA_COUNTERS_REPLY => {
+                let (p, b) = parse_counter_pair(value);
+                reply_packets = p;
+                reply_bytes = b;
+            }
             _ => {}
         }
     }
@@ -622,6 +656,9 @@ fn parse_counter_entry(payload: &[u8]) -> Option<CounterEntry> {
     Some(CounterEntry {
         orig: orig?,
         reply,
+        mark,
+        orig_packets,
+        reply_packets,
         orig_bytes,
         reply_bytes,
     })

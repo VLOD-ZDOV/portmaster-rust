@@ -329,6 +329,8 @@ class PortmasterBackend : public QObject {
     Q_PROPERTY(QVariantList topTrafficApps READ topTrafficApps NOTIFY appsChanged)
     Q_PROPERTY(QString liveRxSpeedStr READ liveRxSpeedStr NOTIFY connectionsChanged)
     Q_PROPERTY(QString liveTxSpeedStr READ liveTxSpeedStr NOTIFY connectionsChanged)
+    Q_PROPERTY(QVariantMap networkAnalytics READ networkAnalytics NOTIFY networkAnalyticsChanged)
+    Q_PROPERTY(QVariantMap selectedAppAnalytics READ selectedAppAnalytics NOTIFY networkAnalyticsChanged)
 
     Q_PROPERTY(QString modalTitle READ modalTitle NOTIFY modalChanged)
     Q_PROPERTY(QString modalBody READ modalBody NOTIFY modalChanged)
@@ -610,6 +612,13 @@ public:
     Q_INVOKABLE void shutdownCore();
     Q_INVOKABLE void quitApp();
 
+    QVariantMap networkAnalytics() const { return m_networkAnalyticsMap; }
+    QVariantMap selectedAppAnalytics() const { return m_selectedAppAnalyticsMap; }
+    Q_INVOKABLE void refreshNetworkAnalytics();
+    Q_INVOKABLE void resetNetworkAnalytics();
+    Q_INVOKABLE void setEbpfPreHandshake(bool enabled);
+    Q_INVOKABLE QString formatBytesShort(qint64 bytes) const;
+
 signals:
     void connectionChanged();
     void langChanged();
@@ -618,6 +627,7 @@ signals:
     void appsChanged();
     void selectedAppChanged();
     void connectionsChanged();
+    void networkAnalyticsChanged();
     void chartDataModeChanged();
     void settingsChanged();
     void notificationsChanged();
@@ -666,6 +676,7 @@ private:
     void rebuildAppsCache();
     void syncAppsModels();
     void rebuildSelectedAppCache();
+    void rebuildSelectedAppAnalytics();
     void rebuildConnectionsCache();
     void rebuildChartBinsOnly();
     void rebuildSettingsCache();
@@ -862,4 +873,7 @@ private:
     bool m_sideDashOpen = false;
     QVariantMap m_cleanupPreview;
     bool m_cleanupBusy = false;
+    QByteArray m_lastAnalyticsBytes;
+    QVariantMap m_networkAnalyticsMap;
+    QVariantMap m_selectedAppAnalyticsMap;
 };

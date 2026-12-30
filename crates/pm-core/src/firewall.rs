@@ -15,9 +15,12 @@ use std::time::Duration;
 use pm_config::Config;
 use pm_firewall::inspection::InspectorRegistry;
 use pm_firewall::packet::{
-    BandwidthMethod, BandwidthSink, BandwidthUpdate, ConntrackControl, ExternalVerdict,
-    LayeredProfileLookup, PacketEnv, PacketHandler, QueuedPacket, SystemConntrack,
+    AttemptAnalytics, BandwidthMethod, BandwidthSink, BandwidthUpdate, ConntrackControl,
+    ExternalVerdict, LayeredProfileLookup, PacketEnv, PacketHandler, QueuedPacket, SystemConntrack,
 };
+
+/// Config key enabling Linux cgroup v2 eBPF pre-handshake interception and accounting.
+pub const CFG_FILTER_EBPF_PREHANDSHAKE: &str = "filter/ebpfPreHandshake";
 #[cfg(target_os = "linux")]
 use pm_firewall::packet::NfqPacket;
 use pm_firewall::{
@@ -1719,11 +1722,15 @@ pub struct Firewall {
     pub profiles: Arc<CoreProfiles>,
     pub network: Arc<Network>,
     pub handler: Arc<PacketHandler>,
+    pub analytics: Arc<AttemptAnalytics>,
     pub netquery: Arc<pm_netquery::Manager>,
     pub netquery_db: Arc<pm_netquery::Database>,
     pub conntrack: Arc<dyn ConntrackControl>,
     pub metrics: Arc<pm_firewall::PacketMetrics>,
     pub netstate: Arc<pm_netstate::NetState>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    process_cache: Arc<ProcessCache>,
+    ebpf: Arc<Mutex<Option<pm_interception::ebpf::EbpfGuard>>>,
     feed_cancel: CancellationToken,
     feed_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub cancel: Mutex<CancellationToken>,
@@ -1799,7 +1806,7 @@ impl Firewall {
         profiles.set_process_cache(Arc::clone(&process_cache));
         let netstate = Arc::new(pm_netstate::NetState::system());
         let processes: Arc<dyn ProcessResolver> = Arc::new(SystemProcessResolver::new(
-            process_cache,
+            Arc::clone(&process_cache),
             Arc::clone(&netstate),
         ));
         let lists = Arc::clone(&filter_lists);
@@ -1845,6 +1852,7 @@ impl Firewall {
             .map_err(|error| anyhow::anyhow!("register netquery push: {error}"))?,
         );
 
+        let analytics = Arc::new(AttemptAnalytics::new());
         let handler = Arc::new(
             PacketHandler::new(
                 Arc::clone(&network),
@@ -1854,6 +1862,7 @@ impl Firewall {
                 Arc::new(SystemConntrack::new()) as Arc<dyn ConntrackControl>,
             )
             .with_bandwidth_sink(Arc::new(NetqueryBandwidth::new(Arc::clone(&db))))
+            .with_analytics(Arc::clone(&analytics))
             .with_executor(Arc::new(|job| {
                 tokio::task::spawn_blocking(job);
             })),
@@ -1864,6 +1873,7 @@ impl Firewall {
             profiles: Arc::clone(&profiles),
             network,
             handler,
+            analytics,
             netquery: manager,
             netquery_db: db,
             conntrack: Arc::new(SystemConntrack::new()),
@@ -1874,6 +1884,8 @@ impl Firewall {
             )),
             metrics_enabled: packet_metrics_file.is_some(),
             netstate,
+            process_cache,
+            ebpf: Arc::new(Mutex::new(None)),
             feed_cancel: CancellationToken::new(),
             feed_task: Mutex::new(None),
             cancel: Mutex::new(CancellationToken::new()),
@@ -2159,6 +2171,8 @@ impl Firewall {
             "filter: nfqueue interception started"
         );
 
+        self.refresh_ebpf_attachment();
+
         let handler = Arc::clone(&self.handler);
         let cancel_dispatch = cancel.clone();
         let metrics = Arc::clone(&self.metrics);
@@ -2258,6 +2272,11 @@ impl Firewall {
             let network = Arc::clone(&self.network);
             let handler = Arc::clone(&self.handler);
             let netquery = Arc::clone(&self.netquery);
+            let analytics = Arc::clone(&self.analytics);
+            let ebpf = Arc::clone(&self.ebpf);
+            let process_cache = Arc::clone(&self.process_cache);
+            let profiles = Arc::clone(&self.profiles);
+            let env = Arc::clone(&self.env);
             let poller = Arc::new(Mutex::new(BandwidthPoller::default()));
             let cancel_bw = cancel.clone();
             tokio::spawn(async move {
@@ -2269,10 +2288,26 @@ impl Firewall {
                             let network = Arc::clone(&network);
                             let handler = Arc::clone(&handler);
                             let netquery = Arc::clone(&netquery);
+                            let analytics = Arc::clone(&analytics);
+                            let ebpf = Arc::clone(&ebpf);
+                            let process_cache = Arc::clone(&process_cache);
+                            let profiles = Arc::clone(&profiles);
+                            let env = Arc::clone(&env);
                             let poller = Arc::clone(&poller);
                             let _ = tokio::task::spawn_blocking(move || {
                                 if let Ok(mut p) = poller.try_lock() {
-                                    poll_linux_bandwidth(&mut p, &network, &handler, &netquery, ipv6);
+                                    poll_linux_bandwidth(
+                                        &mut p,
+                                        &network,
+                                        &handler,
+                                        &netquery,
+                                        &analytics,
+                                        &ebpf,
+                                        &process_cache,
+                                        &profiles,
+                                        &env,
+                                        ipv6,
+                                    );
                                 }
                             })
                             .await;
@@ -2304,6 +2339,7 @@ impl Firewall {
             .unwrap_or_else(|error| error.into_inner())
             .cancel();
         self.metrics.disable();
+        self.detach_ebpf();
         let tasks: Vec<_> = std::mem::take(
             &mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()),
         );
@@ -2338,6 +2374,7 @@ impl Firewall {
             .unwrap_or_else(|error| error.into_inner())
             .cancel();
         self.metrics.disable();
+        self.detach_ebpf();
         let tasks: Vec<_> = std::mem::take(
             &mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()),
         );
@@ -2355,6 +2392,146 @@ impl Firewall {
         }
         if let Err(error) = self.conntrack.delete_all_marked(self.env.ipv6_enabled()) {
             tracing::warn!(%error, "filter: failed to delete marked conntrack entries on stop");
+        }
+    }
+
+    /// Detaches any active Linux eBPF programs and updates analytics status.
+    pub fn detach_ebpf(&self) {
+        let mut guard = self.ebpf.lock().unwrap_or_else(|e| e.into_inner());
+        let had = guard.take().is_some();
+        let enabled = self
+            .env
+            .config
+            .get_as_bool(CFG_FILTER_EBPF_PREHANDSHAKE, cfg!(target_os = "linux"))();
+        self.analytics.set_ebpf_status(
+            enabled,
+            pm_interception::ebpf::EbpfStatus {
+                active: false,
+                mode: if cfg!(windows) {
+                    "Windows WFP ALE (pre-handshake)".to_string()
+                } else {
+                    "NFQUEUE + conntrack".to_string()
+                },
+                hooks: Vec::new(),
+                reason: if had {
+                    Some("Detached".to_string())
+                } else {
+                    None
+                },
+                rules_synced: 0,
+            },
+        );
+    }
+
+    /// Attaches or detaches Linux cgroup v2 eBPF pre-handshake hooks based on config.
+    pub fn refresh_ebpf_attachment(&self) {
+        let enabled = self
+            .env
+            .config
+            .get_as_bool(CFG_FILTER_EBPF_PREHANDSHAKE, cfg!(target_os = "linux"))();
+        #[cfg(target_os = "linux")]
+        {
+            let mut guard = self.ebpf.lock().unwrap_or_else(|e| e.into_inner());
+            if !enabled {
+                if let Some(mut g) = guard.take() {
+                    g.set_global_config(false, false, self.env.own_pid as u32, 0);
+                    g.sync_blocked_pids(&[]);
+                    g.sync_blocked_v4(&[]);
+                    g.sync_blocked_v6(&[]);
+                }
+                self.analytics.set_ebpf_status(
+                    false,
+                    pm_interception::ebpf::EbpfStatus {
+                        active: false,
+                        mode: "NFQUEUE + conntrack".to_string(),
+                        hooks: Vec::new(),
+                        reason: Some("Disabled by user setting".to_string()),
+                        rules_synced: 0,
+                    },
+                );
+                return;
+            }
+            if let Some(existing) = guard.as_ref() {
+                existing.set_global_config(
+                    true,
+                    self.env.config.get_as_bool("filter/blockInternet", false)(),
+                    self.env.own_pid as u32,
+                    self.profiles.xray_pid.load(Ordering::Acquire),
+                );
+                self.analytics.set_ebpf_status(true, existing.status());
+                return;
+            }
+            match pm_interception::ebpf::EbpfGuard::try_attach(
+                "/sys/fs/cgroup",
+                self.env.own_pid as u32,
+            ) {
+                Ok(attached) => {
+                    let st = attached.status();
+                    tracing::info!(hooks = ?st.hooks, "filter: eBPF cgroup pre-handshake guard attached");
+                    self.analytics.set_ebpf_status(true, st);
+                    *guard = Some(attached);
+                }
+                Err(reason) => {
+                    tracing::info!(%reason, "filter: eBPF cgroup pre-handshake unavailable, using NFQUEUE + conntrack");
+                    self.analytics.set_ebpf_status(
+                        true,
+                        pm_interception::ebpf::EbpfStatus {
+                            active: false,
+                            mode: "NFQUEUE + conntrack".to_string(),
+                            hooks: Vec::new(),
+                            reason: Some(reason),
+                            rules_synced: 0,
+                        },
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.analytics.set_ebpf_status(
+                enabled,
+                pm_interception::ebpf::EbpfStatus {
+                    active: cfg!(windows) && self.started.load(Ordering::Relaxed),
+                    mode: if cfg!(windows) {
+                        "Windows WFP ALE (pre-handshake)".to_string()
+                    } else {
+                        "Unsupported".to_string()
+                    },
+                    hooks: if cfg!(windows) && self.started.load(Ordering::Relaxed) {
+                        vec![
+                            "FWPM_LAYER_ALE_AUTH_CONNECT_V4".to_string(),
+                            "FWPM_LAYER_ALE_AUTH_CONNECT_V6".to_string(),
+                        ]
+                    } else {
+                        Vec::new()
+                    },
+                    reason: None,
+                    rules_synced: 0,
+                },
+            );
+        }
+    }
+
+    /// Toggles eBPF pre-handshake interception at runtime and persists the config option.
+    pub fn set_ebpf_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.env
+            .config
+            .set_config_option(
+                CFG_FILTER_EBPF_PREHANDSHAKE,
+                serde_json::Value::Bool(enabled),
+            )
+            .map_err(|e| e.to_string())?;
+        self.refresh_ebpf_attachment();
+        Ok(())
+    }
+
+    /// Resets in-memory analytics and any kernel eBPF counters.
+    pub fn reset_analytics(&self) {
+        self.analytics.reset();
+        if let Ok(guard) = self.ebpf.lock() {
+            if let Some(ref g) = *guard {
+                g.reset_stats();
+            }
         }
     }
 
@@ -2409,9 +2586,21 @@ impl Firewall {
         let metrics = Arc::clone(&self.metrics);
         let recorder = self.metrics_enabled.then(|| metrics.recorder());
 
-        let loop_handle = tokio::task::spawn_blocking(move || {
-            windows_verdict_loop(kext_worker, handler, network, netquery, cancel_loop, recorder);
-        });
+        let loop_handle = {
+            let analytics = Arc::clone(&self.analytics);
+            self.refresh_ebpf_attachment();
+            tokio::task::spawn_blocking(move || {
+                windows_verdict_loop(
+                    kext_worker,
+                    handler,
+                    network,
+                    netquery,
+                    analytics,
+                    cancel_loop,
+                    recorder,
+                );
+            })
+        };
 
         let bw_poller = matches!(kext.backend(), Some(pm_winkext::Backend::V2)).then(|| {
             let kext_bw = Arc::clone(&kext);
@@ -2658,22 +2847,37 @@ struct BandwidthPoller {
     ct_entries: Vec<pm_interception::conntrack::CounterEntry>,
     sock_entries: Vec<pm_interception::sockdiag::TcpCounter>,
     ct_table: std::collections::HashMap<ConntrackKey, ConntrackBytes>,
-    sock_table: std::collections::HashMap<(IpAddr, u16, IpAddr, u16), (u64, u64)>,
+    blocked_ct_table: std::collections::HashMap<ConntrackKey, (u64, u64)>,
+    prev_blocked_ct: std::collections::HashMap<ConntrackKey, (u64, u64)>,
+    sock_table: std::collections::HashMap<(IpAddr, u16, IpAddr, u16), (u64, u64, u32)>,
+    prev_retrans: std::collections::HashMap<(IpAddr, u16, IpAddr, u16), u32>,
+    prev_ebpf: std::collections::HashMap<u32, pm_interception::ebpf::EbpfPidStats>,
+    tick: u64,
     updates: Vec<BandwidthUpdate>,
     dirty: Vec<pm_network::SharedConnection>,
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn poll_linux_bandwidth(
     p: &mut BandwidthPoller,
     network: &Network,
     handler: &PacketHandler,
     netquery: &pm_netquery::Manager,
+    analytics: &AttemptAnalytics,
+    ebpf: &Mutex<Option<pm_interception::ebpf::EbpfGuard>>,
+    process_cache: &Arc<ProcessCache>,
+    profiles: &CoreProfiles,
+    env: &CoreFirewallEnv,
     ipv6: bool,
 ) {
     use pm_interception::conntrack::{Conntrack, Family};
+    use pm_interception::marks::Mark;
     use pm_interception::sockdiag::SockDiag;
     use pm_network::canonical_ip;
+
+    p.tick = p.tick.wrapping_add(1);
+    let now_unix = pm_database::now();
 
     if p.ct.is_none() {
         p.ct = Conntrack::open().ok();
@@ -2690,6 +2894,7 @@ fn poll_linux_bandwidth(
 
     p.ct_entries.clear();
     p.ct_table.clear();
+    p.blocked_ct_table.clear();
     if let Some(ct) = p.ct.as_mut() {
         for &family in families {
             if ct.dump_counters_into(family, &mut p.ct_entries).is_err() {
@@ -2698,16 +2903,26 @@ fn poll_linux_bandwidth(
             }
         }
         for e in &p.ct_entries {
-            p.ct_table.insert(
-                (
-                    e.orig.protocol,
-                    canonical_ip(e.orig.src),
-                    e.orig.src_port,
-                    canonical_ip(e.orig.dst),
-                    e.orig.dst_port,
-                ),
-                (e.orig_bytes, e.reply_bytes),
+            let key = (
+                e.orig.protocol,
+                canonical_ip(e.orig.src),
+                e.orig.src_port,
+                canonical_ip(e.orig.dst),
+                e.orig.dst_port,
             );
+            let is_blocked_mark = matches!(
+                e.mark,
+                m if m == Mark::Block as u32
+                    || m == Mark::Drop as u32
+                    || m == Mark::BlockAlways as u32
+                    || m == Mark::DropAlways as u32
+            );
+            if is_blocked_mark {
+                p.blocked_ct_table
+                    .insert(key, (e.orig_packets, e.orig_bytes));
+                continue;
+            }
+            p.ct_table.insert(key, (e.orig_bytes, e.reply_bytes));
             if let Some(reply) = e.reply {
                 p.ct_table
                     .entry((
@@ -2738,20 +2953,169 @@ fn poll_linux_bandwidth(
                 canonical_ip(s.remote),
                 s.remote_port,
             );
-            let slot = p.sock_table.entry(key).or_insert((0, 0));
+            let slot = p.sock_table.entry(key).or_insert((0, 0, 0));
             slot.0 = slot.0.max(s.bytes_received);
             slot.1 = slot.1.max(s.bytes_sent);
+            slot.2 = slot.2.max(s.retransmits);
         }
     }
 
-    if p.ct_table.is_empty() && p.sock_table.is_empty() {
+    // Sync eBPF kernel rules & collect monotonic per-PID attempt/egress stats.
+    let all_conns = network.get_all_connections();
+    if let Ok(mut guard) = ebpf.lock() {
+        if let Some(ref mut g) = *guard {
+            let ebpf_enabled = env
+                .config
+                .get_as_bool(CFG_FILTER_EBPF_PREHANDSHAKE, true)();
+            let global_block_internet = env.config.get_as_bool("filter/blockInternet", false)();
+            let xray_pid = profiles.xray_pid.load(Ordering::Acquire);
+
+            // Refresh per-PID / per-(PID, IP) block maps every 2 seconds.
+            if p.tick % 2 == 1 {
+                if ebpf_enabled {
+                    let mut blocked_pids = Vec::new();
+                    let mut has_allow_override = false;
+                    let mut allowed_pid_ips = std::collections::HashSet::new();
+                    let mut blocked_v4 = Vec::new();
+                    let mut blocked_v6 = Vec::new();
+
+                    for proc in process_cache.all().values() {
+                        if proc.pid <= 0 || proc.pid == env.own_pid {
+                            continue;
+                        }
+                        if let Some(layered) = profiles.layered_profile(proc) {
+                            let has_override = layered.local_endpoints().is_set()
+                                || layered.local_service_endpoints().is_set()
+                                || layered.spn_override() == Some(true)
+                                || !layered.block_scope_internet();
+                            if global_block_internet && has_override {
+                                has_allow_override = true;
+                            }
+                            if layered.block_scope_internet()
+                                && !layered.local_endpoints().is_set()
+                                && !layered.local_service_endpoints().is_set()
+                                && layered.spn_override() != Some(true)
+                            {
+                                blocked_pids.push(proc.pid as u32);
+                            }
+                        }
+                    }
+
+                    g.set_global_config(
+                        true,
+                        global_block_internet && !has_allow_override,
+                        env.own_pid as u32,
+                        xray_pid,
+                    );
+
+                    for shared in &all_conns {
+                        let Ok(conn) = shared.try_lock() else { continue };
+                        if conn.internal || conn.inbound || conn.pid <= 0 {
+                            continue;
+                        }
+                        let Some(ip) = conn.entity.as_ref().and_then(|e| e.ip).map(canonical_ip)
+                        else {
+                            continue;
+                        };
+                        if matches!(
+                            conn.verdict,
+                            pm_network::Verdict::Accept
+                                | pm_network::Verdict::RerouteToTunnel
+                                | pm_network::Verdict::RerouteToSplitTun
+                        ) {
+                            allowed_pid_ips.insert((conn.pid as u32, ip));
+                        }
+                    }
+
+                    for shared in &all_conns {
+                        let Ok(conn) = shared.try_lock() else { continue };
+                        if conn.internal || conn.inbound || conn.pid <= 0 {
+                            continue;
+                        }
+                        if !matches!(
+                            conn.verdict,
+                            pm_network::Verdict::Block | pm_network::Verdict::Drop
+                        ) {
+                            continue;
+                        }
+                        let Some(entity) = conn.entity.as_ref() else { continue };
+                        let Some(ip) = entity.ip.map(canonical_ip) else { continue };
+                        let pid = conn.pid as u32;
+                        // Never pre-block a shared CDN IP that the same PID also has an allowed connection to.
+                        if allowed_pid_ips.contains(&(pid, ip)) {
+                            continue;
+                        }
+                        let raw_ip_or_rule_block = entity.domain.is_empty()
+                            || conn.reason.option_key == "filter/blockInternet"
+                            || conn.reason.option_key == "filter/endpoints";
+                        if !raw_ip_or_rule_block {
+                            continue;
+                        }
+                        match ip {
+                            IpAddr::V4(v4) => blocked_v4.push((pid, v4)),
+                            IpAddr::V6(v6) => blocked_v6.push((pid, v6)),
+                        }
+                    }
+
+                    g.sync_blocked_pids(&blocked_pids);
+                    g.sync_blocked_v4(&blocked_v4);
+                    g.sync_blocked_v6(&blocked_v6);
+                } else {
+                    g.set_global_config(false, false, env.own_pid as u32, xray_pid);
+                    g.sync_blocked_pids(&[]);
+                    g.sync_blocked_v4(&[]);
+                    g.sync_blocked_v6(&[]);
+                }
+                analytics.set_ebpf_status(ebpf_enabled, g.status());
+            }
+
+            let stats_now = g.snapshot_stats();
+            for (&pid, &cur) in &stats_now {
+                let prev = p.prev_ebpf.get(&pid).copied().unwrap_or_default();
+                let d_conn_att = cur.connect_attempts.saturating_sub(prev.connect_attempts);
+                let d_conn_blk = cur.connect_blocked.saturating_sub(prev.connect_blocked);
+                let d_send_att = cur.sendmsg_attempts.saturating_sub(prev.sendmsg_attempts);
+                let d_send_blk = cur.sendmsg_blocked.saturating_sub(prev.sendmsg_blocked);
+                let d_eg_blk_pkts = cur
+                    .egress_blocked_packets
+                    .saturating_sub(prev.egress_blocked_packets);
+                let d_eg_blk_bytes = cur
+                    .egress_blocked_bytes
+                    .saturating_sub(prev.egress_blocked_bytes);
+                if d_conn_att > 0
+                    || d_conn_blk > 0
+                    || d_send_att > 0
+                    || d_send_blk > 0
+                    || d_eg_blk_pkts > 0
+                    || d_eg_blk_bytes > 0
+                {
+                    let (pkey, pname, bpath) =
+                        resolve_pid_analytics_meta(pid as i32, process_cache, profiles);
+                    analytics.record_ebpf_delta(
+                        now_unix,
+                        &pkey,
+                        &pname,
+                        &bpath,
+                        d_conn_att,
+                        d_conn_blk,
+                        d_send_att,
+                        d_send_blk,
+                        d_eg_blk_pkts,
+                        d_eg_blk_bytes,
+                    );
+                }
+            }
+            p.prev_ebpf = stats_now;
+        }
+    }
+
+    if p.ct_table.is_empty() && p.sock_table.is_empty() && p.blocked_ct_table.is_empty() {
         return;
     }
 
     p.updates.clear();
     p.dirty.clear();
-    let now_unix = pm_database::now();
-    for shared in network.get_all_connections() {
+    for shared in all_conns {
         let Ok(conn) = shared.try_lock() else {
             continue;
         };
@@ -2772,13 +3136,53 @@ fn poll_linux_bandwidth(
         let inbound = conn.inbound;
         let prev_rx = conn.bytes_received;
         let prev_tx = conn.bytes_sent;
+        let profile_key = if !conn.process_context.profile.is_empty() {
+            format!(
+                "{}/{}",
+                conn.process_context.source, conn.process_context.profile
+            )
+        } else {
+            "local/unidentified".to_string()
+        };
+        let profile_name = if !conn.process_context.profile_name.is_empty() {
+            conn.process_context.profile_name.clone()
+        } else {
+            conn.process_context.process_name.clone()
+        };
+        let binary_path = conn.process_context.binary_path.clone();
+        let target = if !entity.domain.is_empty() {
+            entity.domain.clone()
+        } else {
+            format!("{remote_ip}:{remote_port}")
+        };
+
+        let ct_key = if inbound {
+            (proto, remote_ip, remote_port, local_ip, local_port)
+        } else {
+            (proto, local_ip, local_port, remote_ip, remote_port)
+        };
+
+        // Account extra packets/bytes dropped on permanently-blocked conntrack flows.
+        if let Some(&(cur_pkts, cur_bytes)) = p.blocked_ct_table.get(&ct_key) {
+            let (prev_pkts, prev_bytes) = p.prev_blocked_ct.get(&ct_key).copied().unwrap_or((1, 0));
+            let d_pkts = cur_pkts.saturating_sub(prev_pkts);
+            let d_bytes = cur_bytes.saturating_sub(prev_bytes);
+            if d_pkts > 0 || d_bytes > 0 {
+                analytics.record_blocked_flow_delta(
+                    now_unix,
+                    &profile_key,
+                    &profile_name,
+                    &binary_path,
+                    &target,
+                    d_pkts,
+                    d_bytes,
+                );
+            }
+            p.prev_blocked_ct.insert(ct_key, (cur_pkts, cur_bytes));
+            continue;
+        }
 
         let (ct_rx, ct_tx) = if !p.ct_table.is_empty() {
-            let ct_key = if inbound {
-                (proto, remote_ip, remote_port, local_ip, local_port)
-            } else {
-                (proto, local_ip, local_port, remote_ip, remote_port)
-            };
             if let Some(&(orig_bytes, reply_bytes)) = p.ct_table.get(&ct_key) {
                 if inbound {
                     (orig_bytes, reply_bytes)
@@ -2792,22 +3196,52 @@ fn poll_linux_bandwidth(
             (0, 0)
         };
 
-        let (sock_rx, sock_tx) = if proto == 6 && !p.sock_table.is_empty() {
+        let (sock_rx, sock_tx, sock_retrans) = if proto == 6 && !p.sock_table.is_empty() {
             p.sock_table
                 .get(&(local_ip, local_port, remote_ip, remote_port))
                 .copied()
-                .unwrap_or((0, 0))
+                .unwrap_or((0, 0, 0))
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
+
+        if proto == 6 && sock_retrans > 0 {
+            let skey = (local_ip, local_port, remote_ip, remote_port);
+            let prev_r = p.prev_retrans.get(&skey).copied().unwrap_or(0);
+            let delta_r = sock_retrans.saturating_sub(prev_r);
+            if delta_r > 0 && !conn.internal {
+                analytics.record_retransmits(
+                    now_unix,
+                    &profile_key,
+                    &profile_name,
+                    &binary_path,
+                    u64::from(delta_r),
+                );
+            }
+            p.prev_retrans.insert(skey, sock_retrans);
+        }
 
         let bytes_received = ct_rx.max(sock_rx);
         let bytes_sent = ct_tx.max(sock_tx);
         if bytes_received <= prev_rx && bytes_sent <= prev_tx {
             continue;
         }
+        let d_rx = bytes_received.saturating_sub(prev_rx);
+        let d_tx = bytes_sent.saturating_sub(prev_tx);
+        let is_internal = conn.internal;
         let conn_id = conn.id.clone();
         drop(conn);
+
+        if !is_internal {
+            analytics.record_allowed_bandwidth(
+                now_unix,
+                &profile_key,
+                &profile_name,
+                &binary_path,
+                d_rx,
+                d_tx,
+            );
+        }
 
         p.updates.push(BandwidthUpdate {
             conn_id,
@@ -2818,12 +3252,51 @@ fn poll_linux_bandwidth(
         p.dirty.push(shared);
     }
 
+    // Periodically prune closed flow entries from delta caches.
+    if p.tick % 60 == 0 {
+        p.prev_blocked_ct
+            .retain(|k, _| p.blocked_ct_table.contains_key(k));
+        p.prev_retrans.retain(|k, _| p.sock_table.contains_key(k));
+    }
+
     if !p.updates.is_empty() {
         handler.update_bandwidth_batch(&p.updates);
         for shared in &p.dirty {
             netquery.push_connection(shared);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_pid_analytics_meta(
+    pid: i32,
+    process_cache: &Arc<ProcessCache>,
+    profiles: &CoreProfiles,
+) -> (String, String, String) {
+    if let Ok(proc) = process_cache.get_or_find(pid) {
+        if let Some(layered) = profiles.layered_profile(&proc) {
+            let local = layered.local_profile();
+            let key = format!("{}/{}", local.source, local.id);
+            let name = if local.name.is_empty() {
+                proc.name.clone()
+            } else {
+                local.name.clone()
+            };
+            return (key, name, proc.path.clone());
+        }
+        return (
+            format!("local/pid-{pid}"),
+            proc.name.clone(),
+            proc.path.clone(),
+        );
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| format!("PID {pid}"));
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (format!("local/pid-{pid}"), comm, exe)
 }
 
 #[cfg(target_os = "linux")]
@@ -2969,6 +3442,10 @@ impl pm_firewall::packet::QueuedPacket for WinPacket {
         }
     }
 
+    fn is_pre_handshake_hook(&self) -> bool {
+        !self.info_only && !self.fast_tracked
+    }
+
     fn icmp_type(&self) -> pm_firewall::packet::IcmpType {
         self.cached_icmp
     }
@@ -3099,8 +3576,10 @@ fn handle_windows_bandwidth_stats(
     network: &Network,
     handler: &PacketHandler,
     netquery: &pm_netquery::Manager,
+    analytics: &AttemptAnalytics,
     stats: &pm_winkext::BandwidthStatsArray,
 ) {
+    let now_unix = pm_database::now();
     let mut updates = Vec::with_capacity(stats.values_v4.len() + stats.values_v6.len());
     let mut dirty = Vec::with_capacity(stats.values_v4.len() + stats.values_v6.len());
     for v in &stats.values_v4 {
@@ -3115,6 +3594,19 @@ fn handle_windows_bandwidth_stats(
             IpAddr::V4(v.remote_ip.into()),
             v.remote_port,
         ) {
+            if let Ok(conn) = shared.try_lock() {
+                if !conn.internal {
+                    let pkey = format!("{}/{}", conn.process_context.source, conn.process_context.profile);
+                    analytics.record_allowed_bandwidth(
+                        now_unix,
+                        &pkey,
+                        &conn.process_context.profile_name,
+                        &conn.process_context.binary_path,
+                        v.received_bytes,
+                        v.transmitted_bytes,
+                    );
+                }
+            }
             updates.push(BandwidthUpdate {
                 conn_id,
                 bytes_received: v.received_bytes,
@@ -3136,6 +3628,19 @@ fn handle_windows_bandwidth_stats(
             IpAddr::V6(v.remote_ip.into()),
             v.remote_port,
         ) {
+            if let Ok(conn) = shared.try_lock() {
+                if !conn.internal {
+                    let pkey = format!("{}/{}", conn.process_context.source, conn.process_context.profile);
+                    analytics.record_allowed_bandwidth(
+                        now_unix,
+                        &pkey,
+                        &conn.process_context.profile_name,
+                        &conn.process_context.binary_path,
+                        v.received_bytes,
+                        v.transmitted_bytes,
+                    );
+                }
+            }
             updates.push(BandwidthUpdate {
                 conn_id,
                 bytes_received: v.received_bytes,
@@ -3159,6 +3664,7 @@ fn windows_verdict_loop(
     handler: Arc<PacketHandler>,
     network: Arc<Network>,
     netquery: Arc<pm_netquery::Manager>,
+    analytics: Arc<AttemptAnalytics>,
     cancel: CancellationToken,
     recorder: Option<pm_firewall::packet::VerdictRecorder>,
 ) {
@@ -3274,7 +3780,7 @@ fn windows_verdict_loop(
                     );
                 }
                 Ok(Some(pm_winkext::Info::BandwidthStats(stats))) => {
-                    handle_windows_bandwidth_stats(&network, &handler, &netquery, &stats);
+                    handle_windows_bandwidth_stats(&network, &handler, &netquery, &analytics, &stats);
                 }
                 Ok(None) => {
                     tracing::info!("filter: windows kext connection closed");

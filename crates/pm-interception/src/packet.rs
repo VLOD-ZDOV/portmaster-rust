@@ -10,6 +10,12 @@ pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMPV6: u8 = 58;
 
+pub const TCP_FLAG_FIN: u8 = 0x01;
+pub const TCP_FLAG_SYN: u8 = 0x02;
+pub const TCP_FLAG_RST: u8 = 0x04;
+pub const TCP_FLAG_PSH: u8 = 0x08;
+pub const TCP_FLAG_ACK: u8 = 0x10;
+
 /// Why a packet could not be parsed; such packets are dropped (like Go).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
@@ -33,9 +39,25 @@ pub struct Parsed {
     pub dst_port: u16,
     /// Offset of the transport payload (layer 5 data) in the packet, if any.
     pub payload_offset: Option<usize>,
+    /// TCP flags byte (header offset 13), 0 for non-TCP packets.
+    pub tcp_flags: u8,
+    /// Total IP packet length in bytes.
+    pub packet_len: usize,
 }
 
 impl Parsed {
+    /// True for an initial TCP SYN packet (SYN set, ACK clear).
+    pub fn is_tcp_syn(&self) -> bool {
+        self.protocol == PROTO_TCP
+            && (self.tcp_flags & TCP_FLAG_SYN) != 0
+            && (self.tcp_flags & TCP_FLAG_ACK) == 0
+    }
+
+    /// True when the TCP RST flag is set.
+    pub fn is_tcp_rst(&self) -> bool {
+        self.protocol == PROTO_TCP && (self.tcp_flags & TCP_FLAG_RST) != 0
+    }
+
     /// Protocol in the form used by the netstate lookups.
     pub fn ip_protocol(&self) -> IpProtocol {
         match self.protocol {
@@ -76,6 +98,8 @@ fn parse_ipv4(data: &[u8]) -> Result<Parsed, ParseError> {
         src_port: 0,
         dst_port: 0,
         payload_offset: None,
+        tcp_flags: 0,
+        packet_len: data.len(),
     };
     // Non-first fragments carry no transport header.
     if fragment_offset == 0 {
@@ -104,6 +128,8 @@ fn parse_ipv6(data: &[u8]) -> Result<Parsed, ParseError> {
         src_port: 0,
         dst_port: 0,
         payload_offset: None,
+        tcp_flags: 0,
+        packet_len: data.len(),
     };
     if first_fragment {
         parse_transport(&mut parsed, data, offset)?;
@@ -212,6 +238,7 @@ fn parse_transport(parsed: &mut Parsed, data: &[u8], offset: usize) -> Result<()
             }
             parsed.src_port = u16::from_be_bytes([rest[0], rest[1]]);
             parsed.dst_port = u16::from_be_bytes([rest[2], rest[3]]);
+            parsed.tcp_flags = rest[13];
             parsed.payload_offset = Some(offset + data_offset);
         }
         PROTO_UDP => {

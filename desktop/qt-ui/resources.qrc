@@ -14,6 +14,7 @@
         <file alias="FlagBadge.qml">qml/FlagBadge.qml</file>
         <file alias="SecurityShield.qml">qml/SecurityShield.qml</file>
         <file alias="ConnChartCanvas.qml">qml/ConnChartCanvas.qml</file>
+        <file alias="AttemptChartCanvas.qml">qml/AttemptChartCanvas.qml</file>
         <file alias="PmChartHeader.qml">qml/PmChartHeader.qml</file>
         <file alias="cfg_i18n.json">cfg_i18n.json</file>
         <file alias="PmSwitch.qml">qml/PmSwitch.qml</file>
