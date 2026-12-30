@@ -661,9 +661,20 @@ impl FirewallHook for FirewallDnsHook {
         rr_cache: RRCache,
     ) -> (Option<RRCache>, FilterOutcome) {
         let mut guard = lock(conn);
+        let was_blocked = matches!(
+            guard.verdict,
+            Verdict::Block | Verdict::Drop | Verdict::Failed
+        );
         let profile = self.profile_of(&guard);
         let result =
             filter_resolved_dns(&mut guard, profile.as_deref(), rr_cache, self.env.as_ref());
+        let now_blocked = matches!(
+            guard.verdict,
+            Verdict::Block | Verdict::Drop | Verdict::Failed
+        );
+        if !was_blocked && now_blocked {
+            self.record_dns_analytics(&guard);
+        }
         (result, FilterOutcome::default())
     }
 

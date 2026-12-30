@@ -60,6 +60,7 @@ const BPF_FUNC_GET_SOCKET_COOKIE: i32 = 46;
 // struct bpf_sock_addr UAPI offsets.
 const SOCK_ADDR_USER_IP4_OFF: i16 = 4;
 const SOCK_ADDR_USER_IP6_OFF: i16 = 8;
+const SOCK_ADDR_USER_PORT_OFF: i16 = 24;
 
 // struct __sk_buff UAPI offsets.
 const SKB_LEN_OFF: i16 = 0;
@@ -409,6 +410,12 @@ fn build_sock_addr_v4_prog(
     // R6 = ctx
     asm.mov64_reg(R6, R1);
 
+    // Let port 53 (DNS) pass through to Portmaster's nameserver / rogue-DNS redirect
+    // so domain-level filtering and DNS-stage analytics stay intact.
+    let dns_port_be = u32::from_ne_bytes([0, 53, 0, 0]) as i32;
+    asm.ldx_w(R2, R6, SOCK_ADDR_USER_PORT_OFF);
+    asm.jeq_imm(R2, dns_port_be, allow);
+
     // Skip unspecified (0.0.0.0), loopback (127.0.0.0/8), and RFC1918/link-local LAN
     // so local network traffic always uses full NFQUEUE LAN/P2P rules.
     asm.ldx_w(R2, R6, SOCK_ADDR_USER_IP4_OFF);
@@ -553,6 +560,11 @@ fn build_sock_addr_v6_prog(
 
     // R6 = ctx
     asm.mov64_reg(R6, R1);
+
+    // Let port 53 (DNS) pass through to Portmaster's nameserver / rogue-DNS redirect.
+    let dns_port_be = u32::from_ne_bytes([0, 53, 0, 0]) as i32;
+    asm.ldx_w(R2, R6, SOCK_ADDR_USER_PORT_OFF);
+    asm.jeq_imm(R2, dns_port_be, allow);
 
     // Check IPv6 link-local (fe80::/10), ULA (fc00::/7), unspecified (::),
     // loopback (::1), and v4-mapped loopback (::ffff:127.0.0.0/8).

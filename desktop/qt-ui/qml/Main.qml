@@ -12,8 +12,8 @@ ApplicationWindow {
     title: "Portmaster"
     color: pm.theme.bg || "#121213"
 
-    property string currentPage: "apps" // "apps" | "appDetail" | "monitor" | "xray" | "settings"
-    property string returnPage: "apps"
+    property string currentPage: "dashboard" // "dashboard" | "apps" | "appDetail" | "monitor" | "xray" | "zapret" | "settings"
+    property string returnPage: "dashboard"
     property bool sideDashOpen: pm.sideDashOpen
     property string toastBanner: ""
     property bool toastErr: false

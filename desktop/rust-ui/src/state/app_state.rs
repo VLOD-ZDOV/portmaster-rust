@@ -70,9 +70,9 @@ pub enum ViewTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[derive(Default)]
 pub enum Page {
+    #[default]
     Dashboard,
     Monitor,
-    #[default]
     Apps,
     AppDetail(String),
     Xray,
@@ -759,7 +759,7 @@ impl AppState {
         let (ui_report, set_ui_report) = signal(None);
         let (xray_subscriptions, set_xray_subscriptions) = signal(Vec::<XraySubscription>::new());
         let (sync_modal_text, set_sync_modal_text) = signal(None);
-        let (current_page, set_current_page) = signal(Page::Apps);
+        let (current_page, set_current_page) = signal(Page::Dashboard);
         let (active_view, set_active_view) = signal(ViewTab::Apps);
         let (selected_app, set_selected_app) = signal(None);
         let saved_side_open = load_storage_str("pm_side_dash_open")

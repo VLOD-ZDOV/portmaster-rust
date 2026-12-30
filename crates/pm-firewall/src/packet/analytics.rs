@@ -301,32 +301,33 @@ impl ProfileAcc {
         let mut diffs = Vec::with_capacity(self.beacon_ts.len() - 1);
         for pair in self.beacon_ts.iter().zip(self.beacon_ts.iter().skip(1)) {
             let d = pair.1.saturating_sub(*pair.0);
-            if (2..=1800).contains(&d) {
-                diffs.push(d as f64);
+            diffs.push(d as f64);
+        }
+        // Check trailing contiguous windows (longest first, down to 4 intervals) so an
+        // earlier burst or pause between sessions does not mask a current periodic beacon.
+        for win_len in (4..=diffs.len()).rev() {
+            let slice = &diffs[diffs.len() - win_len..];
+            if slice.iter().any(|&d| !(2.0..=1800.0).contains(&d)) {
+                continue;
+            }
+            let mean = slice.iter().sum::<f64>() / (slice.len() as f64);
+            if mean < 2.0 {
+                continue;
+            }
+            let variance = slice
+                .iter()
+                .map(|d| {
+                    let delta = d - mean;
+                    delta * delta
+                })
+                .sum::<f64>()
+                / (slice.len() as f64);
+            let stddev = variance.sqrt();
+            if (stddev / mean) <= 0.25 {
+                return Some(mean.round().clamp(2.0, 1800.0) as u32);
             }
         }
-        if diffs.len() < 4 {
-            return None;
-        }
-        let mean = diffs.iter().sum::<f64>() / (diffs.len() as f64);
-        if mean < 2.0 {
-            return None;
-        }
-        let variance = diffs
-            .iter()
-            .map(|d| {
-                let delta = d - mean;
-                delta * delta
-            })
-            .sum::<f64>()
-            / (diffs.len() as f64);
-        let stddev = variance.sqrt();
-        // Periodic beacon: coefficient of variation under 25%.
-        if (stddev / mean) <= 0.25 {
-            Some(mean.round().clamp(2.0, 1800.0) as u32)
-        } else {
-            None
-        }
+        None
     }
 
     fn to_summary(&self, now: i64) -> AppAttemptSummary {
@@ -866,5 +867,48 @@ mod tests {
         assert_eq!(snap.apps.len(), 1);
         assert_eq!(snap.apps[0].beacon_interval_sec, Some(10));
         assert_eq!(snap.totals.beacon_apps, 1);
+    }
+
+    #[test]
+    fn detects_trailing_beacon_after_burst_and_pause() {
+        let analytics = AttemptAnalytics::new();
+        let base = 1_700_000_000i64;
+        // Initial 1s retry burst
+        for i in 0..8 {
+            analytics.record_attempt(
+                base + i,
+                AttemptEvent {
+                    profile_key: "local/curl".into(),
+                    profile_name: "Curl".into(),
+                    binary_path: "/usr/bin/curl".into(),
+                    target: "1.1.1.1:443".into(),
+                    allowed: false,
+                    stage: Some(BlockStage::KernelPreHandshake),
+                    packets: 1,
+                    bytes: 60,
+                },
+            );
+        }
+        // 25s pause, then 6 periodic 5s DNS blocks
+        let t2 = base + 33;
+        for step in 0..6 {
+            analytics.record_attempt(
+                t2 + step * 5,
+                AttemptEvent {
+                    profile_key: "local/curl".into(),
+                    profile_name: "Curl".into(),
+                    binary_path: "/usr/bin/curl".into(),
+                    target: "doubleclick.net".into(),
+                    allowed: false,
+                    stage: Some(BlockStage::Dns),
+                    packets: 1,
+                    bytes: 72,
+                },
+            );
+        }
+        let snap = analytics.snapshot(t2 + 30, Some("local/curl"));
+        assert_eq!(snap.apps.len(), 1);
+        assert_eq!(snap.apps[0].beacon_interval_sec, Some(5));
+        assert_eq!(snap.apps[0].dns_blocked, 6);
     }
 }

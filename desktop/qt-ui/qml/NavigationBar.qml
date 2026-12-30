@@ -177,7 +177,12 @@ Rectangle {
                     ctx.lineCap = "round"
                     ctx.lineJoin = "round"
 
-                    if (iconKind === 0) {
+                    if (iconKind === 5) {
+                        // Dashboard / Analytics bar chart
+                        ctx.fillRect(2.5, 9.5, 3.2, 6.0)
+                        ctx.fillRect(7.4, 5.5, 3.2, 10.0)
+                        ctx.fillRect(12.3, 2.5, 3.2, 13.0)
+                    } else if (iconKind === 0) {
                         // Radar / Monitor
                         ctx.beginPath(); ctx.arc(9, 9, 6.8, 0.9, 5.2); ctx.stroke()
                         ctx.beginPath(); ctx.arc(9, 9, 3.6, 1.3, 4.7); ctx.stroke()
@@ -231,6 +236,7 @@ Rectangle {
             }
         }
 
+        NavLinkBtn { pageId: "dashboard"; tip: pm.isRu ? "Обзор и аналитика" : "Dashboard & Analytics"; iconKind: 5 }
         NavLinkBtn { pageId: "monitor"; tip: pm.t("nav.monitor", pm.lang); iconKind: 0 }
         NavLinkBtn { pageId: "apps"; tip: pm.t("nav.apps", pm.lang); iconKind: 1 }
         NavLinkBtn { pageId: "xray"; tip: pm.t("nav.xray", pm.lang); iconKind: 2 }

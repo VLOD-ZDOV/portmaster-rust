@@ -2884,7 +2884,26 @@ void PortmasterBackend::syncAppsModels() {
 }
 
 void PortmasterBackend::selectApp(const QString& scopedKey) {
-    m_selectedProfileKey = scopedKey;
+    QString resolved = scopedKey;
+    if (!resolved.isEmpty() && !m_profiles.contains(resolved)) {
+        const QString prefixed = QStringLiteral("core:profiles/") + resolved;
+        if (m_profiles.contains(prefixed)) {
+            resolved = prefixed;
+        } else {
+            const QString idPart = resolved.contains(QLatin1Char('/'))
+                ? resolved.section(QLatin1Char('/'), -1)
+                : resolved;
+            for (auto it = m_profiles.cbegin(); it != m_profiles.cend(); ++it) {
+                const QJsonObject obj = it.value();
+                if (obj.value(QStringLiteral("ID")).toString().compare(idPart, Qt::CaseInsensitive) == 0
+                    || obj.value(QStringLiteral("Name")).toString().compare(idPart, Qt::CaseInsensitive) == 0) {
+                    resolved = it.key();
+                    break;
+                }
+            }
+        }
+    }
+    m_selectedProfileKey = resolved;
     rebuildSelectedAppCache();
     rebuildSelectedAppAnalytics();
 }
@@ -2896,10 +2915,18 @@ QString PortmasterBackend::formatBytesShort(qint64 bytes) const {
 void PortmasterBackend::rebuildSelectedAppAnalytics() {
     m_selectedAppAnalyticsMap.clear();
     if (!m_selectedProfileKey.isEmpty()) {
+        QString normSel = m_selectedProfileKey;
+        if (normSel.startsWith(QStringLiteral("core:profiles/"))) {
+            normSel = normSel.mid(QStringLiteral("core:profiles/").size());
+        }
         const QVariantList apps = m_networkAnalyticsMap.value(QStringLiteral("apps")).toList();
         for (const auto& item : apps) {
             const QVariantMap m = item.toMap();
-            if (m.value(QStringLiteral("profileKey")).toString() == m_selectedProfileKey) {
+            QString k = m.value(QStringLiteral("profileKey")).toString();
+            if (k.startsWith(QStringLiteral("core:profiles/"))) {
+                k = k.mid(QStringLiteral("core:profiles/").size());
+            }
+            if (k == normSel) {
                 m_selectedAppAnalyticsMap = m;
                 break;
             }

@@ -49,6 +49,14 @@ Item {
         return f === "flowseal" ? "flowseal" : "zapret2"
     }
 
+    function flavorLabel(fl) {
+        var f = (fl || "").toString().toLowerCase()
+        if (f === "native" || f === "rust" || f === "builtin") return "Rust DPI"
+        if (f === "byedpi" || f === "ciadpi") return "ByeDPI"
+        if (f === "flowseal") return "Flowseal"
+        return "Zapret2"
+    }
+
     function updateInfo(flavor) {
         var upd = pm.zapretUpdates || ({})
         return upd[flavor] || ({})
@@ -1132,10 +1140,10 @@ Item {
                             Rectangle {
                                 height: 26; radius: 4; width: edFlLbl.implicitWidth + 14
                                 color: "#222632"; border.color: "#4e97fa"
-                                Label { id: edFlLbl; anchors.centerIn: parent; text: root.editFlavor; color: "#ffffff"; font.pixelSize: 11 }
+                                Label { id: edFlLbl; anchors.centerIn: parent; text: root.flavorLabel(root.editFlavor); color: "#ffffff"; font.pixelSize: 11 }
                                 MouseArea {
                                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.editFlavor = (root.editFlavor === "byedpi" ? "zapret2" : (root.editFlavor === "zapret2" ? "flowseal" : "byedpi"))
+                                    onClicked: root.editFlavor = (root.editFlavor === "native" ? "byedpi" : (root.editFlavor === "byedpi" ? "zapret2" : (root.editFlavor === "zapret2" ? "flowseal" : "native")))
                                 }
                             }
                         }
@@ -1217,11 +1225,11 @@ Item {
                                         }
                                         Rectangle {
                                             height: 16; radius: 3; width: tagLbl.implicitWidth + 10
-                                            color: modelData.flavor === "byedpi" ? "#153629" : (modelData.flavor === "flowseal" ? "#2e233b" : "#1c2d3f")
-                                            border.color: modelData.flavor === "byedpi" ? "#2ab878" : (modelData.flavor === "flowseal" ? "#8b63c7" : "#3a5a80")
+                                            color: modelData.flavor === "native" ? "#3b2316" : (modelData.flavor === "byedpi" ? "#153629" : (modelData.flavor === "flowseal" ? "#2e233b" : "#1c2d3f"))
+                                            border.color: modelData.flavor === "native" ? "#f97316" : (modelData.flavor === "byedpi" ? "#2ab878" : (modelData.flavor === "flowseal" ? "#8b63c7" : "#3a5a80"))
                                             Label {
                                                 id: tagLbl; anchors.centerIn: parent
-                                                text: modelData.flavor === "byedpi" ? "ByeDPI" : (modelData.flavor === "flowseal" ? "Flowseal" : "Zapret2")
+                                                text: root.flavorLabel(modelData.flavor)
                                                 color: "#d8d8e6"; font.pixelSize: 9; font.bold: true
                                             }
                                         }
