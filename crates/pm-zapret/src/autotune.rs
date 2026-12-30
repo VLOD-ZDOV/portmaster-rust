@@ -23,6 +23,13 @@ const YOUTUBE_16K_URL: &str = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
 const CAP16K_MIN_BYTES: usize = 18_000;
 const CAP16K_READ_LIMIT: u64 = 48 * 1024;
 pub(crate) const DISCORD: &str = "discord.com";
+/// Public WebRTC STUN endpoints on UDP port 19302 (inside Discord's 19294-19344 voice range)
+/// used to automatically verify Discord/WebRTC UDP reachability without joining a voice channel.
+const STUN_VOICE_HOSTS: &[(&str, u16)] = &[
+    ("stun.l.google.com", 19302),
+    ("stun1.l.google.com", 19302),
+    ("stun2.l.google.com", 19302),
+];
 const ROUNDS: usize = 3;
 const BODY_LIMIT: u64 = 8192;
 const BYEDPI_PARALLELISM: usize = 4;
@@ -431,45 +438,53 @@ fn live_voice(ctrl: &AutoTuneController, flow: VoiceFlow, watchdog: bool) -> Res
     )
 }
 
+fn resolve_stun_voice_addr() -> Option<SocketAddr> {
+    for &(host, port) in STUN_VOICE_HOSTS {
+        if let Ok(mut addrs) = (host, port).to_socket_addrs() {
+            // Prefer IPv4 for broad ISP/SOCKS5 compatibility.
+            let mut v6_fallback = None;
+            for addr in addrs.by_ref() {
+                if addr.is_ipv4() {
+                    return Some(addr);
+                }
+                if v6_fallback.is_none() {
+                    v6_fallback = Some(addr);
+                }
+            }
+            if let Some(addr) = v6_fallback {
+                return Some(addr);
+            }
+        }
+    }
+    None
+}
+
 fn voice_check(
     ctrl: &AutoTuneController,
     proxy: Option<u16>,
     watchdog: bool,
     ports: &str,
 ) -> Result<(u64, bool), String> {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    #[cfg(target_os = "linux")]
-    let mut retries = 0;
     let in_scope = |addr: SocketAddr| {
         crate::port_matches_ranges(&crate::parse_port_ranges(ports), addr.port())
     };
-    loop {
-        if ctrl.cancel.load(Ordering::Acquire) {
-            return Err("cancelled".into());
-        }
-        let flow = ctrl.flow();
-        let target = *ctrl.voice.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(native) = target.filter(|t| flow.is_none_or(|f| f.remote == t.addr)) {
-            if !in_scope(native.addr) {
-                return Err("voice port outside strategy scope".into());
-            }
+    if ctrl.cancel.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
+    let flow = ctrl.flow();
+    let target = *ctrl.voice.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(native) = target.filter(|t| flow.is_none_or(|f| f.remote == t.addr)) {
+        if in_scope(native.addr) {
             ctrl.voice_state("discovery");
             return udp_check(proxy, watchdog, Probe::Voice(native)).map(|ms| (ms, false));
         }
-        if let Some(socket) = flow {
-            if !in_scope(socket.remote) {
-                return Err("voice port outside strategy scope".into());
-            }
+    }
+    if let Some(socket) = flow {
+        if in_scope(socket.remote) {
             #[cfg(target_os = "linux")]
             if proxy.is_none() && socket.direct {
                 ctrl.voice_state("live");
                 let sample = live_voice(ctrl, socket, watchdog);
-                if sample.as_ref().err().map(String::as_str) == Some("voice socket changed")
-                    && retries == 0
-                {
-                    retries += 1;
-                    continue;
-                }
                 return sample.map(|ms| (ms, true));
             }
             ctrl.voice_state("stun");
@@ -480,12 +495,15 @@ fn voice_check(
             )
             .map(|ms| (ms, false));
         }
-        ctrl.voice_state("looking");
-        if Instant::now() >= deadline {
-            return Err("no active Discord or Vesktop voice socket".into());
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
+    // No active voice channel required: probe WebRTC STUN on Discord UDP port 19302 automatically.
+    let stun_addr = resolve_stun_voice_addr()
+        .ok_or_else(|| "STUN DNS resolution failed".to_string())?;
+    if !in_scope(stun_addr) {
+        return Err("UDP voice port 19302 outside strategy scope".into());
+    }
+    ctrl.voice_state("stun");
+    udp_check(proxy, watchdog, Probe::Voice(VoiceTarget::stun(stun_addr))).map(|ms| (ms, false))
 }
 
 pub(crate) fn quic_host(
@@ -1063,6 +1081,32 @@ pub fn check_single_profile(
     Ok(persisted)
 }
 
+type CandidateSeenKey = (ZapretFlavor, Vec<String>, String, String, Vec<String>);
+
+fn filter_eligible_candidates(
+    list: &mut Vec<ZapretProfile>,
+    seen: &mut HashSet<CandidateSeenKey>,
+    desired: &crate::AppliedState,
+    test_youtube: bool,
+    test_discord: bool,
+    quic: bool,
+) {
+    list.retain(|p| {
+        let eligible = |host| covers(p, host, &desired.custom_hostlist, &desired.exclude_hostlist);
+        (!test_youtube || eligible(YOUTUBE))
+            && (!test_discord || eligible(DISCORD))
+            && (!quic
+                || quic_host(p, &desired.custom_hostlist, &desired.exclude_hostlist).is_some())
+            && seen.insert((
+                p.flavor,
+                p.args.clone(),
+                p.tcp_ports.clone(),
+                p.udp_ports.clone(),
+                p.hostlist.clone(),
+            ))
+    });
+}
+
 pub(crate) fn start_seeded(
     zapret: Arc<Zapret>,
     flavor: ZapretFlavor,
@@ -1072,10 +1116,10 @@ pub(crate) fn start_seeded(
     auto_apply: bool,
     options: Options,
 ) -> crate::Result<AutoTuneStatus> {
-    let Options { seed, quic, voice } = options;
-    if (quic && !test_youtube) || (voice && !test_discord) {
+    let Options { seed, quic, voice: voice_opt } = options;
+    if quic && !test_youtube {
         return Err(crate::Error::InvalidRequest(
-            "QUIC requires YouTube, voice requires Discord".into(),
+            "QUIC requires YouTube".into(),
         ));
     }
     if !test_youtube && !test_discord {
@@ -1083,6 +1127,9 @@ pub(crate) fn start_seeded(
             "select YouTube or Discord".into(),
         ));
     }
+    // Discord voice/WebRTC STUN is merged directly into Discord verification without
+    // requiring the user to manually join a voice channel.
+    let voice = test_discord && (voice_opt || test_discord);
     struct RunningGuard<'a> {
         status: &'a std::sync::Mutex<AutoTuneStatus>,
         armed: bool,
@@ -1118,23 +1165,57 @@ pub(crate) fn start_seeded(
     };
 
     let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "smart" | "auto" | "ultimate" => "smart",
         "generate" | "adaptive" | "gen" => "generate",
         "full" | "byebyedpi" | "all" => "full",
         _ => "fast",
     };
-    let effective_seed = if normalized_mode == "generate" {
+    let effective_seed = if matches!(normalized_mode, "generate" | "smart") {
         Some(seed.unwrap_or_else(rand::random))
     } else {
         seed
     };
-    let all_engines = cfg!(target_os = "linux") && normalized_mode == "full";
+    let has_byedpi = crate::byedpi_binary_path(&zapret.bin_dir).is_some();
+    let has_zapret2 = crate::zapret2_binary_path(&zapret.bin_dir).is_some();
+    let all_engines = normalized_mode == "smart" || (cfg!(target_os = "linux") && normalized_mode == "full");
 
-    let mut candidates: Vec<ZapretProfile> = if all_engines {
-        preset_pool(
-            zapret.list_profiles(),
-            crate::byedpi_binary_path(&zapret.bin_dir).is_some(),
-            crate::zapret2_binary_path(&zapret.bin_dir).is_some(),
-        )
+    let mut candidates: Vec<ZapretProfile> = if normalized_mode == "smart" {
+        // Phase 1: curated cross-engine screening (userspace Native + ByeDPI first, then Zapret2/Flowseal).
+        let mut list = Vec::new();
+        let all = zapret.list_profiles();
+        let native_list: Vec<_> = all
+            .iter()
+            .filter(|p| p.flavor == ZapretFlavor::Native)
+            .take(6)
+            .cloned()
+            .collect();
+        let byedpi_list: Vec<_> = if has_byedpi {
+            all.iter()
+                .filter(|p| p.flavor == ZapretFlavor::ByeDpi)
+                .take(4)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let z2_list: Vec<_> = if has_zapret2 {
+            all.iter()
+                .filter(|p| matches!(p.flavor, ZapretFlavor::Zapret2 | ZapretFlavor::Flowseal))
+                .take(8)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        list.extend(native_list);
+        if has_byedpi {
+            list.extend(byedpi_list);
+            add_bank_candidates(&mut list, test_youtube, test_discord, Some(8));
+        }
+        list.extend(z2_list);
+        list
+    } else if all_engines {
+        preset_pool(zapret.list_profiles(), has_byedpi, has_zapret2)
     } else if flavor == ZapretFlavor::Zapret2 {
         // Include Flowseal presets alongside Zapret v2 since they share the nfqws2/winws2 engine.
         let mut list: Vec<ZapretProfile> = zapret
@@ -1154,7 +1235,7 @@ pub(crate) fn start_seeded(
             .collect()
     };
 
-    if flavor == ZapretFlavor::ByeDpi {
+    if flavor == ZapretFlavor::ByeDpi && normalized_mode != "smart" {
         let first = candidates.len();
         let limit = if normalized_mode == "fast" {
             Some(FAST_BANK_LIMIT)
@@ -1176,36 +1257,30 @@ pub(crate) fn start_seeded(
     }
 
     let desired = zapret.current_desired_state(zapret.is_enabled());
+    let smart_hosts = if desired.smart_scope {
+        crate::presets::default_smart_hostlist()
+    } else {
+        Vec::new()
+    };
     if normalized_mode == "generate" {
-        let smart_hosts = if desired.smart_scope {
-            crate::presets::default_smart_hostlist()
-        } else {
-            Vec::new()
-        };
         let gen_batch = crate::generator::generate_strategies(
             flavor,
             &candidates,
             effective_seed.unwrap_or(1),
             crate::generator::GENERATED_BATCH_SIZE,
-            smart_hosts,
+            smart_hosts.clone(),
         );
         candidates.extend(gen_batch);
     }
-    let mut seen = HashSet::new();
-    candidates.retain(|p| {
-        let eligible = |host| covers(p, host, &desired.custom_hostlist, &desired.exclude_hostlist);
-        (!test_youtube || eligible(YOUTUBE))
-            && (!test_discord || eligible(DISCORD))
-            && (!quic
-                || quic_host(p, &desired.custom_hostlist, &desired.exclude_hostlist).is_some())
-            && seen.insert((
-                p.flavor,
-                p.args.clone(),
-                p.tcp_ports.clone(),
-                p.udp_ports.clone(),
-                p.hostlist.clone(),
-            ))
-    });
+    let mut seen: HashSet<CandidateSeenKey> = HashSet::new();
+    filter_eligible_candidates(
+        &mut candidates,
+        &mut seen,
+        &desired,
+        test_youtube,
+        test_discord,
+        quic,
+    );
     if candidates.is_empty() {
         return Err(crate::Error::InvalidRequest(format!(
             "no {} strategies cover the selected targets",
@@ -1231,26 +1306,18 @@ pub(crate) fn start_seeded(
     if voice {
         targets.push("voice".into());
         zapret.autotune.clear_voice();
-        zapret.autotune.listening.store(true, Ordering::Release);
     }
     let initial = AutoTuneStatus {
         running: true,
         flavor: if all_engines { "all" } else { flavor.as_str() }.to_string(),
         mode: normalized_mode.to_string(),
         seed: effective_seed,
-        generation: usize::from(normalized_mode == "generate"),
+        generation: usize::from(matches!(normalized_mode, "generate" | "smart")),
         targets: targets.clone(),
         current_index: 0,
         total: candidates.len(),
         current_profile: candidates[0].name.clone(),
-        voice_state: if !voice {
-            ""
-        } else if zapret.autotune.flow().is_some() {
-            "found"
-        } else {
-            "looking"
-        }
-        .into(),
+        voice_state: String::new(),
         best_profile_id: None,
         best_youtube_id: None,
         best_discord_id: None,
@@ -1268,6 +1335,9 @@ pub(crate) fn start_seeded(
     guard.armed = false;
     drop(guard);
 
+    let smart_mode = normalized_mode == "smart";
+    let seed_val = effective_seed.unwrap_or(1);
+
     std::thread::spawn(move || {
         let _guard = RunningGuard {
             status: &zapret.autotune.status,
@@ -1275,11 +1345,7 @@ pub(crate) fn start_seeded(
         };
         let udp = DatagramTests { quic, voice };
         let was_running = zapret.manager.is_running();
-        let all_byedpi = candidates.iter().all(|p| p.flavor.uses_local_proxy());
-        let suspend = cfg!(windows) && was_running && !all_byedpi;
-        if suspend {
-            zapret.suspend_for_autotune();
-        }
+        let mut suspended = false;
         let total_checks = ROUNDS * http_count + usize::from(test_youtube) + udp.count();
         let cancel = &zapret.autotune.cancel;
         let status = || {
@@ -1290,7 +1356,8 @@ pub(crate) fn start_seeded(
                 .unwrap_or_else(|e| e.into_inner())
         };
 
-        let record_result = |result: AutoTuneCandidateResult| {
+        let record_result = |mut result: AutoTuneCandidateResult, generation: usize| {
+            result.generation = generation;
             let persisted = StrategyCheckResult::from_candidate(&result, crate::now_unix());
             let _ = zapret.store.upsert_check(persisted);
             let mut st = status();
@@ -1319,58 +1386,257 @@ pub(crate) fn start_seeded(
             };
         };
 
-        if all_byedpi && !voice && candidates.len() > 1 {
-            // Parallel execution for isolated userspace ByeDPI SOCKS5 instances.
-            let next_idx = AtomicUsize::new(0);
-            let completed = AtomicUsize::new(0);
-            let workers = BYEDPI_PARALLELISM.min(candidates.len());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| loop {
-                        if cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some(prof) = candidates.get(idx) else {
-                            break;
-                        };
-                        {
-                            let mut st = status();
-                            st.current_profile = format!("{} · {}", prof.flavor.as_str(), prof.name);
-                        }
-                        let result =
-                            benchmark(&zapret, prof, &desired, test_youtube, test_discord, udp)
-                                .unwrap_or_else(|error| {
-                                    failed_candidate(prof, prof.flavor, error, total_checks)
-                                });
-                        if cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let done = completed.fetch_add(1, Ordering::AcqRel) + 1;
-                        record_result(result);
-                        status().current_index = done;
-                    });
-                }
-            });
-        } else {
-            for (idx, prof) in candidates.iter().enumerate() {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                {
-                    let mut st = status();
-                    st.current_index = idx + 1;
-                    st.current_profile = format!("{} · {}", prof.flavor.as_str(), prof.name);
-                }
-                let result = benchmark(&zapret, prof, &desired, test_youtube, test_discord, udp)
-                    .unwrap_or_else(|error| {
-                        failed_candidate(prof, prof.flavor, error, total_checks)
-                    });
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                record_result(result);
+        let is_strong_winner = |r: &AutoTuneCandidateResult| -> bool {
+            r.meets_targets(test_youtube, test_discord)
+                && (!test_youtube || (r.video_ok && r.cap16k_ok))
+                && (!test_discord || r.voice_ms.is_some())
+        };
+
+        let has_any_winner = || -> bool {
+            status()
+                .results
+                .iter()
+                .any(|r| r.meets_targets(test_youtube, test_discord))
+        };
+
+        let has_strong_winner = || -> bool { status().results.iter().any(is_strong_winner) };
+
+        let mut tested_all: Vec<ZapretProfile> = Vec::new();
+        let completed_counter = AtomicUsize::new(0);
+
+        let mut run_batch = |batch: Vec<ZapretProfile>,
+                             tested_all: &mut Vec<ZapretProfile>,
+                             generation: usize,
+                             stop_on_strong: bool,
+                             min_before_stop: usize| {
+            if batch.is_empty() || cancel.load(Ordering::Acquire) {
+                return;
             }
+            {
+                let mut st = status();
+                st.generation = generation;
+                st.total = completed_counter.load(Ordering::Relaxed) + batch.len();
+            }
+            tested_all.extend(batch.iter().cloned());
+
+            // Split userspace (Native/ByeDPI, can run in parallel and needs no Windows firewall suspend)
+            // from kernel NFQUEUE/WinDivert candidates (Zapret2/Flowseal, sequential).
+            let (proxy_batch, kernel_batch): (Vec<_>, Vec<_>) =
+                batch.into_iter().partition(|p| p.flavor.uses_local_proxy());
+
+            if !proxy_batch.is_empty() && !cancel.load(Ordering::Acquire) {
+                let next_idx = AtomicUsize::new(0);
+                let workers = BYEDPI_PARALLELISM.min(proxy_batch.len());
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| loop {
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if stop_on_strong
+                                && completed_counter.load(Ordering::Acquire) >= min_before_stop
+                                && has_strong_winner()
+                            {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some(prof) = proxy_batch.get(idx) else {
+                                break;
+                            };
+                            {
+                                let mut st = status();
+                                st.current_profile = format!(
+                                    "[G{generation}] {} · {}",
+                                    prof.flavor.as_str(),
+                                    prof.name
+                                );
+                            }
+                            let result =
+                                benchmark(&zapret, prof, &desired, test_youtube, test_discord, udp)
+                                    .unwrap_or_else(|error| {
+                                        failed_candidate(prof, prof.flavor, error, total_checks)
+                                    });
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let done = completed_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                            record_result(result, generation);
+                            status().current_index = done;
+                        });
+                    }
+                });
+            }
+
+            // Skip WinDivert/NFQUEUE batch if smart mode already found a 100% strong winner in userspace.
+            if !kernel_batch.is_empty()
+                && !cancel.load(Ordering::Acquire)
+                && !(stop_on_strong
+                    && completed_counter.load(Ordering::Acquire) >= min_before_stop
+                    && has_strong_winner())
+            {
+                if cfg!(windows) && was_running && !suspended {
+                    zapret.suspend_for_autotune();
+                    suspended = true;
+                }
+                for prof in &kernel_batch {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if stop_on_strong
+                        && completed_counter.load(Ordering::Acquire) >= min_before_stop
+                        && has_strong_winner()
+                    {
+                        break;
+                    }
+                    let done = completed_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                    {
+                        let mut st = status();
+                        st.current_index = done;
+                        st.current_profile =
+                            format!("[G{generation}] {} · {}", prof.flavor.as_str(), prof.name);
+                    }
+                    let result =
+                        benchmark(&zapret, prof, &desired, test_youtube, test_discord, udp)
+                            .unwrap_or_else(|error| {
+                                failed_candidate(prof, prof.flavor, error, total_checks)
+                            });
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    record_result(result, generation);
+                }
+            }
+        };
+
+        // Phase 1: Initial screening wave.
+        run_batch(
+            candidates,
+            &mut tested_all,
+            usize::from(matches!(normalized_mode, "generate" | "smart")),
+            smart_mode,
+            6,
+        );
+
+        // Phase 2 (Smart mode escalation): Heavy-artillery TTL sweep + mutations of partial winners.
+        if smart_mode && !cancel.load(Ordering::Acquire) && !has_strong_winner() {
+            let partials: Vec<(ZapretProfile, bool, bool, bool)> = {
+                let st = status();
+                st.results
+                    .iter()
+                    .filter(|r| r.passed_checks > 0)
+                    .filter_map(|r| {
+                        r.profile
+                            .clone()
+                            .map(|p| (p, r.youtube_ok, r.discord_ok, r.cap16k_ok))
+                    })
+                    .take(4)
+                    .collect()
+            };
+            let mut phase2 = crate::generator::mutate_partial_winners(
+                &partials,
+                &tested_all,
+                2,
+                seed_val,
+                smart_hosts.clone(),
+            );
+            phase2.extend(crate::generator::generate_heavy_artillery(
+                ZapretFlavor::Native,
+                &tested_all,
+                smart_hosts.clone(),
+            ));
+            if has_byedpi {
+                phase2.extend(crate::generator::generate_heavy_artillery(
+                    ZapretFlavor::ByeDpi,
+                    &tested_all,
+                    smart_hosts.clone(),
+                ));
+            }
+            if has_zapret2 {
+                phase2.extend(crate::generator::generate_heavy_artillery(
+                    ZapretFlavor::Zapret2,
+                    &tested_all,
+                    smart_hosts.clone(),
+                ));
+            }
+            filter_eligible_candidates(
+                &mut phase2,
+                &mut seen,
+                &desired,
+                test_youtube,
+                test_discord,
+                quic,
+            );
+            run_batch(phase2, &mut tested_all, 2, true, 1);
+        }
+
+        // Phase 3 (Smart mode): Split-winner hybrid synthesis (best YT + best DC) + final evolutionary wave.
+        if smart_mode && !cancel.load(Ordering::Acquire) && !has_any_winner() {
+            let mut phase3 = Vec::new();
+            if test_youtube && test_discord {
+                let (yt_profs, dc_profs): (Vec<ZapretProfile>, Vec<ZapretProfile>) = {
+                    let st = status();
+                    let yts = st
+                        .results
+                        .iter()
+                        .filter(|r| r.youtube_ok)
+                        .filter_map(|r| r.profile.clone())
+                        .take(3)
+                        .collect();
+                    let dcs = st
+                        .results
+                        .iter()
+                        .filter(|r| r.discord_ok)
+                        .filter_map(|r| r.profile.clone())
+                        .take(3)
+                        .collect();
+                    (yts, dcs)
+                };
+                for yt in &yt_profs {
+                    for dc in &dc_profs {
+                        if let Some(hyb) =
+                            crate::generator::synthesize_hybrid(yt, dc, smart_hosts.clone())
+                        {
+                            phase3.push(hyb);
+                            break;
+                        }
+                    }
+                }
+            }
+            // Add a fresh random evolutionary wave across available engines.
+            phase3.extend(crate::generator::generate_strategies(
+                ZapretFlavor::Native,
+                &tested_all,
+                seed_val.wrapping_add(303),
+                8,
+                smart_hosts.clone(),
+            ));
+            if has_byedpi {
+                phase3.extend(crate::generator::generate_strategies(
+                    ZapretFlavor::ByeDpi,
+                    &tested_all,
+                    seed_val.wrapping_add(404),
+                    8,
+                    smart_hosts.clone(),
+                ));
+            }
+            if has_zapret2 {
+                phase3.extend(crate::generator::generate_strategies(
+                    ZapretFlavor::Zapret2,
+                    &tested_all,
+                    seed_val.wrapping_add(505),
+                    6,
+                    smart_hosts.clone(),
+                ));
+            }
+            filter_eligible_candidates(
+                &mut phase3,
+                &mut seen,
+                &desired,
+                test_youtube,
+                test_discord,
+                quic,
+            );
+            run_batch(phase3, &mut tested_all, 3, true, 1);
         }
 
         let winner = {
@@ -1404,11 +1670,13 @@ pub(crate) fn start_seeded(
                     Err(e) => Some(e.to_string()),
                 }
             }
+        } else if !check_internet_online() {
+            Some("no internet connectivity detected".into())
         } else {
             Some("no strategy passed every required check".into())
         };
 
-        if suspend && !applied && zapret.should_run() {
+        if suspended && !applied && zapret.should_run() {
             if let Err(err) = zapret.reconcile_from_config() {
                 error = Some(format!("failed to restore strategy: {err}"));
             }
@@ -1681,12 +1949,13 @@ fn benchmark(
         result.voice_live = matches!(sample, Ok((_, true)));
         zapret.autotune.voice_state(match &sample {
             Ok(_) => "ok",
-            Err(e) if e.starts_with("no active") => "missing",
             Err(e) if e.contains("outside strategy") => "scope",
-            Err(e) if e.starts_with("no voice traffic") => "idle",
             Err(_) => "failed",
         });
         (result.voice_ms, result.voice_error) = add_sample(sample.map(|(ms, _)| ms));
+        if result.voice_ms.is_some() {
+            result.score += 12_000;
+        }
     }
     if let Some(err) = child_opt.as_mut().and_then(|c| c.try_wait_error()) {
         return Err(err);

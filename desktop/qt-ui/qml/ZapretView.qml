@@ -25,9 +25,8 @@ Item {
     property bool tuneYoutube: true
     property bool tuneDiscord: true
     property bool tuneQuic: false
-    property bool tuneVoice: false
     property bool tuneAutoApply: true
-    property string tuneMode: "fast"
+    property string tuneMode: "smart"
     property bool showFirewallWarning: false
     property string selectedFlavor: ""
 
@@ -64,16 +63,12 @@ Item {
 
     function voiceHint(state) {
         switch (state) {
-        case "looking": return pm.isRu ? "Ищу голосовой канал. Войдите в Discord или Vesktop с включённым брандмауэром." : "Looking for a voice channel. Join in Discord or Vesktop with the firewall running."
-        case "found": return pm.isRu ? "Голосовой канал найден. Оставайтесь в канале." : "Voice connection found. Stay in the channel."
         case "live": return pm.isRu ? "Проверяю обмен UDP в активном голосовом канале…" : "Checking UDP traffic in the active voice channel…"
-        case "stun": return pm.isRu ? "Проверяю ответ STUN голосового сервера…" : "Checking the voice server’s STUN response…"
+        case "stun": return pm.isRu ? "Проверяю голос Discord автоматически (UDP STUN 19302)…" : "Auto-verifying Discord Voice (UDP STUN 19302)…"
         case "discovery": return pm.isRu ? "Проверяю Discord IP Discovery…" : "Checking Discord IP Discovery…"
-        case "missing": return pm.isRu ? "Канал не найден. Проверьте брандмауэр и войдите в голосовой канал." : "No voice channel found. Check the firewall and join a voice channel."
-        case "scope": return pm.isRu ? "Эта стратегия не поддерживает порт голосового канала." : "This strategy does not cover the voice port."
-        case "idle": return pm.isRu ? "Нет исходящих пакетов через стратегию. Перезайдите в канал." : "No voice packets through this strategy. Rejoin the channel."
-        case "failed": return pm.isRu ? "Голосовой сервер не подтвердил обмен UDP." : "Voice UDP unconfirmed."
-        case "ok": return pm.isRu ? "Получен ответ по UDP от голосового сервера." : "Voice server UDP response received."
+        case "scope": return pm.isRu ? "Стратегия не покрывает UDP-порты голоса Discord." : "Strategy does not cover Discord voice UDP ports."
+        case "failed": return pm.isRu ? "UDP голоса Discord не подтверждён — выбираю лучшую стратегию." : "Discord voice UDP unconfirmed — ranking best strategy."
+        case "ok": return pm.isRu ? "Голос Discord (UDP STUN) подтверждён." : "Discord Voice (UDP STUN) verified."
         default: return ""
         }
     }
@@ -840,7 +835,9 @@ Item {
                     var t = pm.zapretAutotune
                     var hint = root.voiceHint(t.voiceState)
                     if (t.error === "no strategy passed every required check" && pm.isRu)
-                        return "Ни одна стратегия не прошла все выбранные цели. Посмотрите таблицу ниже — возможно, YouTube или Discord по отдельности работают."
+                        return "Ни одна DPI-стратегия не пробила все цели (пройдено " + (t.generation || 1) + " этапа подбора). Если провайдер блокирует IP напрямую — используйте Xray VPN, либо проверьте в таблице ниже отдельные рабочие стратегии."
+                    if (t.error === "no internet connectivity detected" && pm.isRu)
+                        return "Нет подключения к интернету."
                     if (t.error) return t.error
                     if (isRunning && hint) return hint
                     if (pm.zapretStatus.error) return pm.zapretStatus.error
@@ -863,15 +860,15 @@ Item {
                             color: "#ffffff"; font.pixelSize: 13; font.bold: true
                         }
                         PmCheckBox { text: "YouTube"; checked: root.tuneYoutube; enabled: !pm.zapretAutotune.running; onToggled: root.tuneYoutube = checked }
-                        PmCheckBox { text: "Discord"; checked: root.tuneDiscord; enabled: !pm.zapretAutotune.running; onToggled: root.tuneDiscord = checked }
+                        PmCheckBox { text: pm.isRu ? "Discord (+голос)" : "Discord (+Voice)"; checked: root.tuneDiscord; enabled: !pm.zapretAutotune.running; onToggled: root.tuneDiscord = checked }
                         PmCheckBox { text: "QUIC"; checked: root.tuneQuic && root.tuneYoutube; enabled: root.tuneYoutube && !pm.zapretAutotune.running; onToggled: root.tuneQuic = checked }
-                        PmCheckBox { text: pm.isRu ? "Голос" : "Voice"; checked: root.tuneVoice && root.tuneDiscord; enabled: root.tuneDiscord && !pm.zapretAutotune.running; onToggled: root.tuneVoice = checked }
                         PmCheckBox { text: pm.isRu ? "Автоприменение" : "Auto-Apply"; checked: root.tuneAutoApply; enabled: !pm.zapretAutotune.running; onToggled: root.tuneAutoApply = checked }
 
                         Row {
                             spacing: 4
                             Repeater {
                                 model: [
+                                    { id: "smart", label: pm.isRu ? "Умный (до пробития)" : "Smart (Auto)" },
                                     { id: "fast", label: pm.isRu ? "Быстрый" : "Fast" },
                                     { id: "generate", label: pm.isRu ? "С генерацией" : "Generate" },
                                     { id: "full", label: pm.isRu ? "Полный" : "Full" }
@@ -901,7 +898,7 @@ Item {
                                 enabled: !!pm.zapretAutotune.running || root.tuneYoutube || root.tuneDiscord
                                 onClicked: {
                                     if (pm.zapretAutotune.running) pm.stopZapretAutotune()
-                                    else pm.startZapretAutotune(root.currentFlavor(), root.tuneYoutube, root.tuneDiscord, root.tuneAutoApply, root.tuneMode, root.tuneQuic && root.tuneYoutube, root.tuneVoice && root.tuneDiscord)
+                                    else pm.startZapretAutotune(root.currentFlavor(), root.tuneYoutube, root.tuneDiscord, root.tuneAutoApply, root.tuneMode, root.tuneQuic && root.tuneYoutube, root.tuneDiscord)
                                 }
                             }
                         }

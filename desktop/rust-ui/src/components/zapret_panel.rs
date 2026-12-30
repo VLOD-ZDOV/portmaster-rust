@@ -106,9 +106,8 @@ pub fn ZapretPanel() -> impl IntoView {
     let (tune_yt, set_tune_yt) = signal(true);
     let (tune_dc, set_tune_dc) = signal(true);
     let (tune_quic, set_tune_quic) = signal(false);
-    let (tune_voice, set_tune_voice) = signal(false);
     let (tune_auto_apply, set_tune_auto_apply) = signal(true);
-    let (tune_mode, set_tune_mode) = signal("fast".to_string());
+    let (tune_mode, set_tune_mode) = signal("smart".to_string());
 
     // Matrix filters
     let (check_filter, set_check_filter) = signal("all".to_string());
@@ -578,15 +577,11 @@ pub fn ZapretPanel() -> impl IntoView {
                             </label>
                             <label class="flex items-center gap-1.5 cursor-pointer text-[#d4d4dc]">
                                 <input type="checkbox" prop:checked=move || tune_dc.get() on:change=move |ev| set_tune_dc.set(event_target_checked(&ev))/>
-                                "Discord"
+                                {move || if is_ru() { "Discord (+голос)" } else { "Discord (+Voice)" }}
                             </label>
                             <label class="flex items-center gap-1.5 cursor-pointer text-[#d4d4dc]">
                                 <input type="checkbox" prop:checked=move || tune_quic.get() disabled=move || !tune_yt.get() on:change=move |ev| set_tune_quic.set(event_target_checked(&ev))/>
                                 "QUIC"
-                            </label>
-                            <label class="flex items-center gap-1.5 cursor-pointer text-[#d4d4dc]">
-                                <input type="checkbox" prop:checked=move || tune_voice.get() disabled=move || !tune_dc.get() on:change=move |ev| set_tune_voice.set(event_target_checked(&ev))/>
-                                {move || if is_ru() { "Голос" } else { "Voice" }}
                             </label>
                             <label class="flex items-center gap-1.5 cursor-pointer text-[#d4d4dc]">
                                 <input type="checkbox" prop:checked=move || tune_auto_apply.get() on:change=move |ev| set_tune_auto_apply.set(event_target_checked(&ev))/>
@@ -596,6 +591,13 @@ pub fn ZapretPanel() -> impl IntoView {
 
                         <div class="flex flex-wrap items-center gap-2">
                             <div class="flex items-center gap-1">
+                                <button
+                                    class=move || if tune_mode.get() == "smart" { "pm-btn pm-btn-ok" } else { "pm-btn" }
+                                    disabled=move || state.zapret_autotune.get().running
+                                    on:click=move |_| set_tune_mode.set("smart".into())
+                                >
+                                    {move || if is_ru() { "Умный (до пробития)" } else { "Smart (Auto)" }}
+                                </button>
                                 <button
                                     class=move || if tune_mode.get() == "fast" { "pm-btn pm-btn-ok" } else { "pm-btn" }
                                     disabled=move || state.zapret_autotune.get().running
@@ -641,7 +643,7 @@ pub fn ZapretPanel() -> impl IntoView {
                                                     tune_dc.get_untracked(),
                                                     tune_auto_apply.get_untracked(),
                                                     tune_quic.get_untracked() && tune_yt.get_untracked(),
-                                                    tune_voice.get_untracked() && tune_dc.get_untracked(),
+                                                    tune_dc.get_untracked(),
                                                 );
                                             }
                                         >

@@ -286,7 +286,7 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 crate::autotune::Options {
                     seed,
                     quic: body.get("quic").and_then(Value::as_bool).unwrap_or(false),
-                    voice: body.get("voice").and_then(Value::as_bool).unwrap_or(false),
+                    voice: discord,
                 },
             )
             .map_err(crate::Error::api)?;

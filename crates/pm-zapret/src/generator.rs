@@ -16,6 +16,9 @@ pub const GENERATED_BATCH_SIZE: usize = 12;
 
 const DECOY_SNIS: &[&str] = &[
     "www.google.com",
+    "ya.ru",
+    "vk.com",
+    "max.ru",
     "cloudflare.com",
     "www.microsoft.com",
     "dl.google.com",
@@ -320,6 +323,539 @@ fn gen_zapret2(rng: &mut SmallRng) -> (String, Vec<String>, String, String) {
     )
 }
 
+/// Deterministic heavy-artillery escalation bank for stubborn TSPU/DPI networks.
+/// Covers full fake-TTL sweeps (3..12), RU-whitelisted decoy SNIs, extreme
+/// fragmentation, padding > MTU, DisOOB, MD5SIG, hostfakesplit, and syndata.
+pub fn generate_heavy_artillery(
+    flavor: ZapretFlavor,
+    existing: &[ZapretProfile],
+    smart_hostlist: Vec<String>,
+) -> Vec<ZapretProfile> {
+    let target_flavor = match flavor {
+        ZapretFlavor::Flowseal => ZapretFlavor::Zapret2,
+        other => other,
+    };
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .map(|p| fingerprint(p.flavor, &p.args))
+        .collect();
+    let specs: Vec<(String, Vec<String>, &str, &str)> = match target_flavor {
+        ZapretFlavor::Native => heavy_native_specs(),
+        ZapretFlavor::ByeDpi => heavy_byedpi_specs(),
+        ZapretFlavor::Zapret2 | ZapretFlavor::Flowseal => heavy_zapret2_specs(),
+    };
+    let mut out = Vec::new();
+    for (idx, (label, args, tcp, udp)) in specs.into_iter().enumerate() {
+        let fp = fingerprint(target_flavor, &args);
+        if !seen.insert(fp.clone()) {
+            continue;
+        }
+        out.push(ZapretProfile {
+            id: format!("smart-{}-{fp}", target_flavor.as_str()),
+            name: format!("Smart #{:02} · {label}", idx + 1),
+            flavor: target_flavor,
+            description: format!("Escalated {} strategy ({label})", target_flavor.as_str()),
+            args,
+            tcp_ports: tcp.to_string(),
+            udp_ports: udp.to_string(),
+            hostlist: smart_hostlist.clone(),
+            game_filter: false,
+            builtin: false,
+            source_file: None,
+            last_check: None,
+        });
+    }
+    out
+}
+
+fn sv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn heavy_native_specs() -> Vec<(String, Vec<String>, &'static str, &'static str)> {
+    const TCP: &str = "80,443,2053,2083,2087,2096,8443";
+    const UDP: &str = "443,19294-19344,50000-65535";
+    let mut list = Vec::new();
+    // TTL ladder across 3..12 with RU-whitelisted & Google decoys.
+    for (ttl, sni) in [
+        (3, "ya.ru"),
+        (4, "vk.com"),
+        (5, "max.ru"),
+        (7, "ya.ru"),
+        (9, "www.google.com"),
+        (11, "vk.com"),
+    ] {
+        list.push((
+            format!("Fake TTL={ttl} ({sni}) + TLSRec"),
+            sv(&[
+                "--fake=midsld",
+                &format!("--fake-ttl={ttl}"),
+                &format!("--fake-sni={sni}"),
+                "--fake-repeats=6",
+                "--tlsrec=1,midsld",
+                "--split=1,midsld",
+                "--delay=2",
+                "--http-mod",
+                "--udp-fake=6",
+                &format!("--udp-ttl={}", ttl.clamp(4, 10)),
+            ]),
+            TCP,
+            UDP,
+        ));
+    }
+    // Extreme micro-chunking + small MSS + small send buffer.
+    list.push((
+        "Micro-8B + MSS=64 + SndBuf=256".into(),
+        sv(&[
+            "--mss=64",
+            "--sndbuf=256",
+            "--tlsrec=chunk=8",
+            "--split=1,9,17,25",
+            "--delay=3",
+            "--http-mod",
+            "--udp-fake=8",
+            "--udp-ttl=6",
+        ]),
+        TCP,
+        UDP,
+    ));
+    // Heavy RFC 7685 TLS padding (>2400B) pushes SNI into 3rd TCP segment.
+    list.push((
+        "Mega-Pad 2400B + DisOOB + TLSRec".into(),
+        sv(&[
+            "--tls-pad=2400",
+            "--disoob=midsld",
+            "--disorder-ttl=2",
+            "--tlsrec=1,host+1,midsld",
+            "--split=1,midsld",
+            "--delay=2",
+            "--http-mod",
+            "--udp-fake=8",
+            "--udp-ttl=7",
+        ]),
+        TCP,
+        UDP,
+    ));
+    // DisOOB TTL=1/3 at position 1.
+    for ttl in [1u32, 3] {
+        list.push((
+            format!("DisOOB pos=1 TTL={ttl} + RandTLS"),
+            sv(&[
+                "--disoob=1",
+                &format!("--disorder-ttl={ttl}"),
+                "--tlsrec=rand",
+                "--tlsrec-ver=rand",
+                "--split=1,host+1,midsld",
+                "--delay=2",
+                "--http-mod",
+                "--udp-fake=6",
+                "--udp-ttl=7",
+            ]),
+            TCP,
+            UDP,
+        ));
+    }
+    if cfg!(target_os = "linux") {
+        list.push((
+            "MD5SIG Fake (ya.ru) + Pad 1800B".into(),
+            sv(&[
+                "--md5sig",
+                "--fake=midsld",
+                "--fake-sni=ya.ru",
+                "--fake-repeats=6",
+                "--tls-pad=1800",
+                "--tlsrec=1,midsld",
+                "--split=1,midsld",
+                "--delay=2",
+                "--http-mod",
+                "--udp-fake=8",
+                "--udp-ttl=6",
+            ]),
+            TCP,
+            UDP,
+        ));
+    }
+    // Deep self-adapting 9-stage cascade spanning TTLs 3..10 + Pad + MSS + DisOOB + MD5SIG.
+    list.push((
+        "Adaptive 9-Stage Deep Cascade".into(),
+        sv(&[
+            "--fake=midsld", "--fake-ttl=4", "--fake-sni=ya.ru", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod", "--udp-fake=6", "--udp-ttl=6",
+            "--next",
+            "--fake=midsld", "--fake-ttl=7", "--fake-sni=vk.com", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod",
+            "--next",
+            "--fake=1", "--fake-ttl=10", "--fake-sni=max.ru", "--tlsrec=1,host+1,midsld", "--split=1,midsld", "--delay=2", "--http-mod",
+            "--next",
+            "--tls-pad=2400", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod",
+            "--next",
+            "--disoob=midsld", "--disorder-ttl=2", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod",
+            "--next",
+            "--mss=64", "--sndbuf=256", "--tlsrec=chunk=8", "--split=1,9,17", "--delay=3", "--http-mod",
+            "--next",
+            "--oob=1", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod",
+            "--next",
+            "--md5sig", "--fake=midsld", "--fake-sni=www.google.com", "--tlsrec=1,midsld", "--split=1,midsld", "--delay=2", "--http-mod",
+            "--next",
+            "--tlsrec=chunk=16", "--tlsrec-ver=rand", "--split=1,21,42", "--delay=2", "--http-mod",
+        ]),
+        TCP,
+        UDP,
+    ));
+    list
+}
+
+fn heavy_byedpi_specs() -> Vec<(String, Vec<String>, &'static str, &'static str)> {
+    const TCP: &str = "80,443,2053,2083,2087,2096,8443";
+    const UDP: &str = "443,19294-19344,50000-65535";
+    let mut list = Vec::new();
+    for (ttl, sni) in [
+        (3, "ya.ru"),
+        (5, "vk.com"),
+        (7, "max.ru"),
+        (9, "www.google.com"),
+        (11, "ya.ru"),
+    ] {
+        list.push((
+            format!("Fake t={ttl} ({sni}) + Disorder + TLSRec"),
+            sv(&[
+                "-T", "2", "-L", "3",
+                "-K", "u", "-a", "6", "-t", &ttl.to_string(), "-l", "{DISCORD_UDP_FAKE}",
+                "-A", "none",
+                "-f-1", &format!("-t{ttl}"), "-n", sni, "-r1+s", "-d1", "-s1+s", "-a1",
+                "-At,r,s",
+                "-o1", "-r1+s", "-d3+s", "-a1",
+            ]),
+            TCP,
+            UDP,
+        ));
+    }
+    // Multi-stage ByeDPI mega-cascade with OOB + fake + disorder + micro-split.
+    let mut cascade = sv(&[
+        "-T", "2", "-L", "3",
+        "-K", "u", "-a", "6", "-t", "7", "-l", "{DISCORD_UDP_FAKE}",
+        "-A", "none",
+        "-o1", "-r1+s", "-s1+s", "-d3+s", "-a1",
+        "-At,r,s",
+        "-f-1", "-t5", "-n", "ya.ru", "-r1+s", "-d1", "-a1",
+        "-At,r,s",
+        "-f-1", "-t8", "-n", "www.google.com", "-Qr", "-r1+s", "-a1",
+        "-At,r,s",
+        "-q1", "-r1+s", "-s1+s", "-d2+s", "-s5+s", "-d10+s", "-a1",
+    ]);
+    if cfg!(target_os = "linux") {
+        cascade.extend(sv(&[
+            "-At,r,s",
+            "-n", "ya.ru", "-Qr", "-f1", "-d1+sm", "-s2+sm", "-S", "-a1",
+        ]));
+    }
+    list.push(("ByeDPI 5-Stage Mega-Cascade".into(), cascade, TCP, UDP));
+    list
+}
+
+fn heavy_zapret2_specs() -> Vec<(String, Vec<String>, &'static str, &'static str)> {
+    const TCP: &str = "80,443";
+    const UDP: &str = "443,19294-19344,50000-65535";
+    let base = || {
+        sv(&[
+            "--lua-init=@{LUA}zapret-lib.lua",
+            "--lua-init=@{LUA}zapret-antidpi.lua",
+            "--blob=quic_google:@{FAKE}quic_initial_www_google_com.bin",
+            "--blob=tls_google:@{FAKE}tls_clienthello_www_google_com.bin",
+            "--blob=discord_fake:@{FAKE}discord-ip-discovery-with-port.bin",
+            "--filter-tcp=80",
+            "--payload=http_req",
+            "--lua-desync=multisplit:pos=method+2",
+            "--new",
+            "--filter-tcp=443",
+            "--payload=tls_client_hello",
+        ])
+    };
+    let udp_tail = || {
+        sv(&[
+            "--new",
+            "--filter-udp=443",
+            "--payload=quic_initial",
+            "--lua-desync=fake:blob=quic_google:repeats=8",
+            "--new",
+            "--filter-udp=19294-19344,50000-65535",
+            "--filter-l7=discord,stun",
+            "--payload=discord_ip_discovery,stun",
+            "--lua-desync=fake:blob=discord_fake:repeats=6",
+        ])
+    };
+    let mut list = Vec::new();
+    // Explicit TTL ladder for ISPs where autottl/badsum fails.
+    for ttl in [3u8, 5, 7, 9, 11] {
+        let mut a = base();
+        a.push(format!("--lua-desync=fake:blob=tls_google:ip_ttl={ttl}:ip6_ttl={ttl}:repeats=6"));
+        a.push("--lua-desync=multidisorder:pos=1,midsld:ip_id=zero".to_string());
+        a.extend(udp_tail());
+        list.push((format!("Fake TTL={ttl} + multidisorder"), a, TCP, UDP));
+    }
+    // Hostfakesplit with RU decoy host + md5/badseq.
+    for (lbl, fooling) in [
+        ("hostfakesplit(ya.ru,md5)", "tcp_md5"),
+        ("hostfakesplit(ya.ru,badsum)", "badsum"),
+        ("hostfakesplit(vk.com,ts)", "tcp_ts=-1000"),
+        ("hostfakesplit(ya.ru,seq)", "tcp_seq=-10000"),
+    ] {
+        let mut a = base();
+        a.push(format!(
+            "--lua-desync=hostfakesplit:host=ya.ru:midhost=host-2:{fooling}:repeats=4"
+        ));
+        a.extend(udp_tail());
+        list.push((lbl.into(), a, TCP, UDP));
+    }
+    // Syndata + fakeddisorder + seqovl.
+    {
+        let mut a = base();
+        a.push("--lua-desync=fake:blob=tls_google:badsum:tcp_seq=-10000:repeats=6".into());
+        a.push("--lua-desync=fakeddisorder:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:ip_autottl=-2,3-20".into());
+        a.extend(udp_tail());
+        list.push(("badsum+seqovl+fakeddisorder".into(), a, TCP, UDP));
+    }
+    list
+}
+
+/// Mutates top partial winners (e.g. YouTube passed but Discord or 16KB failed)
+/// by sweeping TTL, injecting TLS padding / MSS / seqovl, and swapping decoy SNIs.
+pub fn mutate_partial_winners(
+    partials: &[(ZapretProfile, bool, bool, bool)], // (profile, yt_ok, dc_ok, cap16k_ok)
+    existing: &[ZapretProfile],
+    generation: usize,
+    seed: u32,
+    smart_hostlist: Vec<String>,
+) -> Vec<ZapretProfile> {
+    let mut rng = SmallRng::seed_from_u64(u64::from(seed).wrapping_add((generation as u64) * 7919));
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .map(|p| fingerprint(p.flavor, &p.args))
+        .collect();
+    let mut out = Vec::new();
+
+    for (base, _yt_ok, _dc_ok, cap16k_ok) in partials.iter().take(4) {
+        let variants = mutate_one(base, *cap16k_ok, &mut rng);
+        for (tag, args) in variants {
+            let fp = fingerprint(base.flavor, &args);
+            if !seen.insert(fp.clone()) {
+                continue;
+            }
+            let mut mutated = base.clone();
+            mutated.id = format!("mut-g{generation}-{}-{fp}", base.flavor.as_str());
+            mutated.name = format!("Gen {generation} · {} ({tag})", base.name);
+            mutated.description = format!("Evolved from {} ({tag})", base.id);
+            mutated.args = args;
+            if mutated.hostlist.is_empty() {
+                mutated.hostlist = smart_hostlist.clone();
+            }
+            mutated.builtin = false;
+            mutated.last_check = None;
+            out.push(mutated);
+            if out.len() >= 10 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn mutate_one(
+    base: &ZapretProfile,
+    cap16k_ok: bool,
+    rng: &mut SmallRng,
+) -> Vec<(String, Vec<String>)> {
+    let mut variants = Vec::new();
+    match base.flavor {
+        ZapretFlavor::Native => {
+            // Variant 1: If 16KB cap failed, inject heavy TLS padding + MSS clamp.
+            if !cap16k_ok {
+                let mut a = base.args.clone();
+                if !a.iter().any(|t| t.starts_with("--tls-pad=")) {
+                    a.insert(0, "--tls-pad=2000".into());
+                }
+                if !a.iter().any(|t| t.starts_with("--mss=")) {
+                    a.insert(0, "--mss=88".into());
+                }
+                variants.push(("pad2000+mss88".into(), a));
+            }
+            // Variant 2: Sweep fake-ttl / disorder-ttl by ±2 and rotate decoy SNI.
+            for delta in [-2i32, 2] {
+                let mut a = base.args.clone();
+                let mut touched = false;
+                for tok in &mut a {
+                    if let Some(v) = tok.strip_prefix("--fake-ttl=").and_then(|s| s.parse::<i32>().ok()) {
+                        let next = (v + delta).clamp(2, 14);
+                        *tok = format!("--fake-ttl={next}");
+                        touched = true;
+                    } else if tok.starts_with("--fake-sni=") {
+                        let sni = DECOY_SNIS[rng.random_range(0..DECOY_SNIS.len())];
+                        *tok = format!("--fake-sni={sni}");
+                        touched = true;
+                    }
+                }
+                if !touched {
+                    let ttl = (5 + delta).clamp(3, 12);
+                    let sni = DECOY_SNIS[rng.random_range(0..DECOY_SNIS.len())];
+                    a.insert(0, format!("--fake-sni={sni}"));
+                    a.insert(0, format!("--fake-ttl={ttl}"));
+                    a.insert(0, "--fake=midsld".into());
+                }
+                variants.push((format!("ttl{delta:+}"), a));
+            }
+        }
+        ZapretFlavor::ByeDpi => {
+            // Variant 1: Add/shift fake TTL + RU decoy SNI.
+            for ttl in [4u8, 8] {
+                let mut a = base.args.clone();
+                let sni = DECOY_SNIS[rng.random_range(0..DECOY_SNIS.len())];
+                a.extend(["-At,r,s".into(), "-f-1".into(), format!("-t{ttl}"), "-n".into(), sni.into(), "-r1+s".into(), "-d1".into(), "-a1".into()]);
+                variants.push((format!("+fake-t{ttl}"), a));
+            }
+        }
+        ZapretFlavor::Zapret2 | ZapretFlavor::Flowseal => {
+            // Variant 1: Swap autottl / explicit TTL / badsum.
+            for (tag, repl) in [("ttl5", "ip_ttl=5:ip6_ttl=5"), ("badsum", "badsum")] {
+                let mut a = base.args.clone();
+                for tok in &mut a {
+                    if tok.starts_with("--lua-desync=fake:") && tok.contains("tls_google") {
+                        *tok = format!("--lua-desync=fake:blob=tls_google:{repl}:repeats=6");
+                    }
+                }
+                variants.push((tag.into(), a));
+            }
+        }
+    }
+    variants
+}
+
+/// Synthesizes a single combined strategy when one candidate cracked YouTube
+/// and a different candidate cracked Discord.
+pub fn synthesize_hybrid(
+    best_yt: &ZapretProfile,
+    best_dc: &ZapretProfile,
+    smart_hostlist: Vec<String>,
+) -> Option<ZapretProfile> {
+    if best_yt.id == best_dc.id {
+        return None;
+    }
+    match (best_yt.flavor, best_dc.flavor) {
+        (ZapretFlavor::Native, ZapretFlavor::Native) => {
+            let mut args = best_yt.args.clone();
+            args.push("--next".to_string());
+            args.extend(best_dc.args.clone());
+            let fp = fingerprint(ZapretFlavor::Native, &args);
+            Some(ZapretProfile {
+                id: format!("hybrid-native-{fp}"),
+                name: format!("Hybrid YT+DC ({} + {})", best_yt.name, best_dc.name),
+                flavor: ZapretFlavor::Native,
+                description: "Auto-synthesized sticky-cached cascade combining YouTube & Discord winners".into(),
+                args,
+                tcp_ports: "80,443,2053,2083,2087,2096,8443".into(),
+                udp_ports: "443,19294-19344,50000-65535".into(),
+                hostlist: smart_hostlist,
+                game_filter: false,
+                builtin: false,
+                source_file: None,
+                last_check: None,
+            })
+        }
+        (ZapretFlavor::ByeDpi, ZapretFlavor::ByeDpi) => {
+            let mut args = best_yt.args.clone();
+            args.push("-At,r,s".to_string());
+            // Append only TCP/desync tokens from best_dc (skipping duplicate -T/-L/-K header).
+            let mut skip_next = false;
+            for tok in &best_dc.args {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if matches!(tok.as_str(), "-T" | "-L" | "-K") {
+                    skip_next = true;
+                    continue;
+                }
+                args.push(tok.clone());
+            }
+            crate::ensure_byedpi_discord_udp_group(&mut args);
+            let fp = fingerprint(ZapretFlavor::ByeDpi, &args);
+            Some(ZapretProfile {
+                id: format!("hybrid-byedpi-{fp}"),
+                name: format!("Hybrid YT+DC ({} + {})", best_yt.name, best_dc.name),
+                flavor: ZapretFlavor::ByeDpi,
+                description: "Auto-synthesized ByeDPI fallback chain combining YouTube & Discord winners".into(),
+                args,
+                tcp_ports: "80,443,2053,2083,2087,2096,8443".into(),
+                udp_ports: "443,19294-19344,50000-65535".into(),
+                hostlist: smart_hostlist,
+                game_filter: false,
+                builtin: false,
+                source_file: None,
+                last_check: None,
+            })
+        }
+        (ZapretFlavor::Zapret2 | ZapretFlavor::Flowseal, ZapretFlavor::Zapret2 | ZapretFlavor::Flowseal) => {
+            let mut args = Vec::new();
+            // Keep preamble (lua-init, blobs) from best_yt.
+            for tok in &best_yt.args {
+                if tok.starts_with("--filter-") || tok == "--new" {
+                    break;
+                }
+                args.push(tok.clone());
+            }
+            let extract_443 = |p: &ZapretProfile| -> Vec<String> {
+                p.args
+                    .split(|a| a == "--new")
+                    .find(|sec| {
+                        sec.iter().any(|a| a.starts_with("--filter-tcp=") && a.contains("443"))
+                            && sec.iter().any(|a| a.starts_with("--lua-desync="))
+                    })
+                    .map(|s| {
+                        s.iter()
+                            .filter(|a| !a.starts_with("--hostlist"))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let yt_sec = extract_443(best_yt);
+            let dc_sec = extract_443(best_dc);
+            if yt_sec.is_empty() || dc_sec.is_empty() {
+                return None;
+            }
+            args.extend(yt_sec);
+            args.push("--hostlist-domains=youtube.com,youtu.be,googlevideo.com,ytimg.com,ggpht.com".into());
+            args.push("--new".into());
+            args.extend(dc_sec);
+            args.push("--hostlist-domains=discord.com,discordapp.com,discordapp.net,discord.gg,discord.media".into());
+            args.extend(sv(&[
+                "--new",
+                "--filter-udp=443",
+                "--payload=quic_initial",
+                "--lua-desync=fake:blob=quic_google:repeats=6",
+                "--new",
+                "--filter-udp=19294-19344,50000-65535",
+                "--filter-l7=discord,stun",
+                "--payload=discord_ip_discovery,stun",
+                "--lua-desync=fake:blob=discord_fake:repeats=6",
+            ]));
+            let fp = fingerprint(ZapretFlavor::Zapret2, &args);
+            Some(ZapretProfile {
+                id: format!("hybrid-zapret2-{fp}"),
+                name: format!("Hybrid YT+DC ({} + {})", best_yt.name, best_dc.name),
+                flavor: ZapretFlavor::Zapret2,
+                description: "Auto-synthesized domain-split Zapret2 strategy combining YouTube & Discord winners".into(),
+                args,
+                tcp_ports: "80,443".into(),
+                udp_ports: "443,19294-19344,50000-65535".into(),
+                hostlist: smart_hostlist,
+                game_filter: false,
+                builtin: false,
+                source_file: None,
+                last_check: None,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +878,24 @@ mod tests {
                     let cfg = crate::native_dpi::NativeDpiConfig::from_args(&p.args, vec![], vec![]);
                     assert!(!cfg.groups.is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn heavy_artillery_and_hybrid_synthesis_produce_valid_strategies() {
+        for flavor in [ZapretFlavor::Native, ZapretFlavor::ByeDpi, ZapretFlavor::Zapret2] {
+            let heavy = generate_heavy_artillery(flavor, &[], vec![]);
+            assert!(!heavy.is_empty());
+            if flavor == ZapretFlavor::Native {
+                for p in &heavy {
+                    let cfg = crate::native_dpi::NativeDpiConfig::from_args(&p.args, vec![], vec![]);
+                    assert!(!cfg.groups.is_empty(), "invalid native config in {}", p.name);
+                }
+            }
+            if heavy.len() >= 2 {
+                let hyb = synthesize_hybrid(&heavy[0], &heavy[1], vec![]).expect("hybrid");
+                assert!(hyb.id.starts_with("hybrid-"));
             }
         }
     }
