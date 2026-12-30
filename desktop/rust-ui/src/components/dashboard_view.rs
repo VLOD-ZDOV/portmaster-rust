@@ -387,10 +387,12 @@ pub fn DashboardView() -> impl IntoView {
                                         <div class="text-[10px] text-[#6f7382]">{if ru { "Остановлено до резолва" } else { "Stopped before lookup" }}</div>
                                     </div>
                                     <div class="bg-[#131418] border border-[#252730] rounded-lg p-2.5">
-                                        <div class="text-[10px] text-[#9a9ca8]">{if ru { "2. Ядро / Рукопожатие" } else { "2. Kernel / Handshake" }}</div>
-                                        <div class="text-lg font-mono font-bold text-[#f03c3c]">{funnel.kernel_pre_handshake_blocked + funnel.handshake_syn_blocked}</div>
+                                        <div class="text-[10px] text-[#9a9ca8]">{if ru { "2. Ядро / Фаервол" } else { "2. Kernel / Firewall" }}</div>
+                                        <div class="text-lg font-mono font-bold text-[#f03c3c]">
+                                            {funnel.kernel_pre_handshake_blocked + funnel.handshake_syn_blocked + funnel.udp_blocked + funnel.inspect_blocked + funnel.active_blocked}
+                                        </div>
                                         <div class="text-[10px] text-[#6f7382] font-mono">
-                                            {format!("pre-SYN: {} • SYN: {}", funnel.kernel_pre_handshake_blocked, funnel.handshake_syn_blocked)}
+                                            {format!("pre-SYN: {} • FW: {}", funnel.kernel_pre_handshake_blocked, funnel.handshake_syn_blocked + funnel.udp_blocked + funnel.inspect_blocked + funnel.active_blocked)}
                                         </div>
                                     </div>
                                     <div class="bg-[#131418] border border-[#252730] rounded-lg p-2.5">
@@ -460,7 +462,7 @@ pub fn DashboardView() -> impl IntoView {
                                                                 <div class="text-[10px] font-mono text-[#7f8394] truncate">{targets}</div>
                                                             </div>
                                                             <div class="text-[11px] font-mono text-[#ff8080]">
-                                                                {format!("blk: {} ({}/m) • kern:{} syn:{} dns:{}", app.blocked_attempts, app.blocked_per_min, app.kernel_pre_handshake_blocked, app.handshake_syn_blocked, app.dns_blocked)}
+                                                                {format!("blk: {} ({}/m) • kern:{} fw:{} dns:{}", app.blocked_attempts, app.blocked_per_min, app.kernel_pre_handshake_blocked, app.handshake_syn_blocked + app.udp_blocked + app.inspect_blocked + app.active_blocked, app.dns_blocked)}
                                                             </div>
                                                             <div class="text-[11px] font-mono">
                                                                 <span class="text-[#fbbf24]">{format!("try: {}", fmt_bytes(app.blocked_bytes))}</span>

@@ -627,11 +627,14 @@ Item {
                                 accent: "#a78bfa"
                             }
                             FunnelCard {
+                                property int fwStage: (Number(analyticsCard.funnel.handshakeSynBlocked) || 0)
+                                                      + (Number(analyticsCard.funnel.udpBlocked) || 0)
+                                                      + (Number(analyticsCard.funnel.inspectBlocked) || 0)
+                                                      + (Number(analyticsCard.funnel.activeBlocked) || 0)
                                 title: pm.isRu ? "Оборвано при подключении" : "Aborted on Connect"
-                                val: "" + ((Number(analyticsCard.funnel.kernelPreHandshakeBlocked) || 0)
-                                           + (Number(analyticsCard.funnel.handshakeSynBlocked) || 0))
+                                val: "" + ((Number(analyticsCard.funnel.kernelPreHandshakeBlocked) || 0) + fwStage)
                                 sub: (pm.isRu ? "В ядре: " : "Kernel: ") + (analyticsCard.funnel.kernelPreHandshakeBlocked || 0)
-                                     + (pm.isRu ? " • На старте: " : " • Handshake: ") + (analyticsCard.funnel.handshakeSynBlocked || 0)
+                                     + (pm.isRu ? " • Фаервол: " : " • Firewall: ") + fwStage
                                 accent: "#f03c3c"
                             }
                             FunnelCard {
@@ -826,8 +829,12 @@ Item {
                                             font.pixelSize: 10; font.bold: true; font.family: "monospace"
                                         }
                                         Label {
+                                            property int fwCnt: (Number(modelData.handshakeSynBlocked) || 0)
+                                                                + (Number(modelData.udpBlocked) || 0)
+                                                                + (Number(modelData.inspectBlocked) || 0)
+                                                                + (Number(modelData.activeBlocked) || 0)
                                             text: (pm.isRu ? "Ядро:" : "Kern:") + (modelData.kernelPreHandshakeBlocked || 0)
-                                                  + (pm.isRu ? " Старт:" : " SYN:") + (modelData.handshakeSynBlocked || 0)
+                                                  + (pm.isRu ? " Фаервол:" : " FW:") + fwCnt
                                                   + " DNS:" + (modelData.dnsBlocked || 0)
                                             color: "#8a8d9b"; font.pixelSize: 9; font.family: "monospace"
                                         }

@@ -9,6 +9,7 @@
 //! - TCP retransmit telemetry to separate firewall blocks from network/DPI drops
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use pm_interception::ebpf::EbpfStatus;
@@ -486,11 +487,18 @@ impl Inner {
 #[derive(Default)]
 pub struct AttemptAnalytics {
     inner: Mutex<Inner>,
+    reset_epoch: AtomicU64,
 }
 
 impl AttemptAnalytics {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonic counter incremented on every [`Self::reset`] so background pollers
+    /// can re-baseline kernel counters without replaying pre-reset history.
+    pub fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Acquire)
     }
 
     /// Records a single allowed or blocked connection/DNS/packet attempt.
@@ -561,6 +569,10 @@ impl AttemptAnalytics {
             b.blocked_bytes = b.blocked_bytes.saturating_add(byte_delta);
         });
         let acc = inner.profile_mut(profile_key, profile_name, binary_path);
+        if acc.blocked_attempts == 0 {
+            acc.blocked_attempts = 1;
+            acc.active_blocked = acc.active_blocked.saturating_add(1);
+        }
         acc.blocked_packets = acc.blocked_packets.saturating_add(pkt_delta);
         acc.blocked_bytes = acc.blocked_bytes.saturating_add(byte_delta);
         acc.add_target(target, 0, byte_delta);
@@ -629,22 +641,27 @@ impl AttemptAnalytics {
         let blk_pkts = egress_blk_pkts.saturating_add(total_kernel_blk);
 
         if total_kernel_blk > 0 || blk_pkts > 0 || blk_bytes > 0 {
+            let acc = inner.profile_mut(profile_key, profile_name, binary_path);
+            let effective_attempts = if total_kernel_blk == 0 && egress_blk_pkts > 0 && acc.blocked_attempts == 0 {
+                1
+            } else {
+                total_kernel_blk
+            };
+            acc.blocked_attempts = acc.blocked_attempts.saturating_add(effective_attempts);
+            acc.blocked_packets = acc.blocked_packets.saturating_add(blk_pkts);
+            acc.blocked_bytes = acc.blocked_bytes.saturating_add(blk_bytes);
+            if effective_attempts > 0 {
+                acc.add_stage(BlockStage::KernelPreHandshake, effective_attempts);
+                acc.push_blocked_timestamp(now, effective_attempts);
+                acc.add_target("kernel:pre-handshake", effective_attempts, blk_bytes);
+            }
             inner.apply_stage_to_buckets(
                 now,
                 BlockStage::KernelPreHandshake,
-                total_kernel_blk,
+                effective_attempts,
                 blk_pkts,
                 blk_bytes,
             );
-            let acc = inner.profile_mut(profile_key, profile_name, binary_path);
-            acc.blocked_attempts = acc.blocked_attempts.saturating_add(total_kernel_blk);
-            acc.blocked_packets = acc.blocked_packets.saturating_add(blk_pkts);
-            acc.blocked_bytes = acc.blocked_bytes.saturating_add(blk_bytes);
-            if total_kernel_blk > 0 {
-                acc.add_stage(BlockStage::KernelPreHandshake, total_kernel_blk);
-                acc.push_blocked_timestamp(now, total_kernel_blk);
-                acc.add_target("kernel:pre-handshake", total_kernel_blk, blk_bytes);
-            }
         }
     }
 
@@ -655,6 +672,7 @@ impl AttemptAnalytics {
     }
 
     pub fn reset(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
         let mut inner = self.inner.lock();
         inner.buckets_10s.clear();
         inner.buckets_1m.clear();

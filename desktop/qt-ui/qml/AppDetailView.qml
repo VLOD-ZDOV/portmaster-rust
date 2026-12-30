@@ -570,8 +570,12 @@ Item {
                         }
                     }
                     Label {
+                        property int fwCnt: (Number(appAnStrip.an.handshakeSynBlocked) || 0)
+                                            + (Number(appAnStrip.an.udpBlocked) || 0)
+                                            + (Number(appAnStrip.an.inspectBlocked) || 0)
+                                            + (Number(appAnStrip.an.activeBlocked) || 0)
                         text: (pm.isRu ? "В ядре: " : "Kernel: ") + (appAnStrip.an.kernelPreHandshakeBlocked || 0)
-                              + (pm.isRu ? "  •  На старте: " : "  •  Handshake: ") + (appAnStrip.an.handshakeSynBlocked || 0)
+                              + (pm.isRu ? "  •  Фаервол: " : "  •  Firewall: ") + fwCnt
                               + "  •  DNS: " + (appAnStrip.an.dnsBlocked || 0)
                         color: "#c8cad4"; font.pixelSize: 10; font.family: "monospace"
                     }

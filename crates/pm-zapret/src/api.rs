@@ -200,7 +200,7 @@ pub fn register_api(zapret: &Arc<Zapret>, api: &Api) -> pm_api::Result<()> {
                 .map(ZapretFlavor::parse);
             let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(true);
             if body.get("saveForApp").and_then(Value::as_bool) == Some(true) {
-                let profile = sel.tested_profile(id, flavor).map_err(crate::Error::api)?;
+                let profile = sel.tested_profile(id, flavor, false).map_err(crate::Error::api)?;
                 return serde_json::to_value(profile).map_err(pm_api::ApiError::Json);
             }
             sel.select_or_save_profile(id, flavor, apply)

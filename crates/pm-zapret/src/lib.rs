@@ -1316,7 +1316,12 @@ impl Zapret {
         result
     }
 
-    fn tested_profile(&self, id: &str, flavor: Option<ZapretFlavor>) -> Result<ZapretProfile> {
+    fn tested_profile(
+        &self,
+        id: &str,
+        flavor: Option<ZapretFlavor>,
+        require_all_targets: bool,
+    ) -> Result<ZapretProfile> {
         let st = self
             .autotune
             .status
@@ -1327,7 +1332,14 @@ impl Zapret {
         let profile = st
             .results
             .iter()
-            .find(|r| r.profile_id == id && r.meets_targets(yt, dc))
+            .find(|r| {
+                r.profile_id == id
+                    && if require_all_targets {
+                        r.meets_targets(yt, dc)
+                    } else {
+                        r.youtube_ok || r.discord_ok
+                    }
+            })
             .and_then(|r| r.profile.clone())
             .filter(|p| flavor.is_none_or(|f| f == p.flavor))
             .ok_or_else(|| Error::ProfileNotFound(id.into()))?;
@@ -1343,6 +1355,9 @@ impl Zapret {
         if profile.builtin
             || !(id.starts_with("gen-")
                 || id.starts_with("evolved-")
+                || id.starts_with("heavy-")
+                || id.starts_with("mut-")
+                || id.starts_with("hybrid-")
                 || (profile.flavor == ZapretFlavor::ByeDpi && id.starts_with("byedpi-tune-")))
         {
             return Err(Error::ProfileNotFound(id.into()));
@@ -1358,7 +1373,7 @@ impl Zapret {
         dc: bool,
         expected: Option<&AppliedState>,
     ) -> Result<()> {
-        let profile = self.tested_profile(id, Some(flavor))?;
+        let profile = self.tested_profile(id, Some(flavor), true)?;
         self.switch(&profile, true, Some((yt, dc, expected)))
     }
 
@@ -1371,7 +1386,7 @@ impl Zapret {
         if self.list_profiles().iter().any(|p| p.id == id) {
             return self.select_profile(id, flavor, apply);
         }
-        let profile = self.tested_profile(id, flavor)?;
+        let profile = self.tested_profile(id, flavor, false)?;
         self.switch(&profile, apply, None)
     }
 

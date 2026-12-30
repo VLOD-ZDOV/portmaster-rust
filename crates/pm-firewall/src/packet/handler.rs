@@ -865,7 +865,8 @@ impl HandlerCore {
                 dst == IpAddr::V4(Ipv4Addr::new(0, 0, 0, 17)) || dst == IpAddr::V6(blocked_ipv6())
             });
             if dst_is_blocked_sink {
-                Some(BlockStage::Dns)
+                // Already recorded at DNS resolution time by FirewallDnsHook with the real domain.
+                return;
             } else if pkt.is_pre_handshake_hook() {
                 Some(BlockStage::KernelPreHandshake)
             } else if conn.inspecting {

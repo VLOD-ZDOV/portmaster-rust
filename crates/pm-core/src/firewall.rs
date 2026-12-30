@@ -62,7 +62,7 @@ fn is_active_zapret_pid(pids: &RwLock<std::collections::HashSet<u32>>, process: 
             .is_ok_and(|set| set.contains(&(process.pid as u32)))
 }
 
-fn extract_exe_basename(raw: &str) -> Option<String> {
+fn extract_exe_basename_raw(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -76,7 +76,34 @@ fn extract_exe_basename(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(last.to_lowercase())
+    Some(last.to_string())
+}
+
+fn extract_exe_basename(raw: &str) -> Option<String> {
+    extract_exe_basename_raw(raw).map(|s| s.to_lowercase())
+}
+
+#[cfg(target_os = "linux")]
+fn extract_profile_process_names_exact(profile: &Profile) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_raw = |raw: &str| {
+        if let Some(name) = extract_exe_basename_raw(raw) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    };
+    push_raw(&profile.presentation_path);
+    push_raw(&profile.linked_path);
+    for fp in &profile.fingerprints {
+        if fp.type_.eq_ignore_ascii_case(FINGERPRINT_TYPE_PATH)
+            && (fp.operation.eq_ignore_ascii_case(FINGERPRINT_OPERATION_EQUALS)
+                || fp.operation.eq_ignore_ascii_case(FINGERPRINT_OPERATION_GLOB))
+        {
+            push_raw(&fp.value);
+        }
+    }
+    names
 }
 
 fn extract_profile_process_names(profile: &Profile) -> Vec<String> {
@@ -646,19 +673,27 @@ impl CoreProfiles {
             if !full_block {
                 continue;
             }
-            for name in extract_profile_process_names(&p) {
-                if counts.get(&name).copied().unwrap_or(0) != 1 {
+            for exact_name in extract_profile_process_names_exact(&p) {
+                let lower = exact_name.to_lowercase();
+                if counts.get(&lower).copied().unwrap_or(0) != 1 {
                     continue;
                 }
-                if AMBIGUOUS_INTERPRETERS.contains(&name.as_str()) {
+                if AMBIGUOUS_INTERPRETERS.contains(&lower.as_str()) {
                     continue;
                 }
-                // Linux task->comm is truncated to 15 bytes + NUL.
+                // Linux task->comm is case-sensitive and truncated to 15 bytes + NUL.
                 let mut key = [0u8; 16];
-                let bytes = name.as_bytes();
+                let bytes = exact_name.as_bytes();
                 let n = bytes.len().min(15);
                 key[..n].copy_from_slice(&bytes[..n]);
                 out.push(key);
+                if exact_name != lower {
+                    let mut low_key = [0u8; 16];
+                    let lbytes = lower.as_bytes();
+                    let ln = lbytes.len().min(15);
+                    low_key[..ln].copy_from_slice(&lbytes[..ln]);
+                    out.push(low_key);
+                }
             }
         }
         out
@@ -668,7 +703,8 @@ impl CoreProfiles {
     #[cfg(target_os = "linux")]
     pub fn find_profile_by_comm(&self, comm: &str) -> Option<(String, String, String)> {
         let needle = comm.trim().to_lowercase();
-        if needle.is_empty() {
+        let needle_bytes = needle.as_bytes();
+        if needle_bytes.is_empty() {
             return None;
         }
         let profiles = self.profiles.read().unwrap_or_else(|e| e.into_inner());
@@ -678,8 +714,8 @@ impl CoreProfiles {
             }
             let names = extract_profile_process_names(p);
             if names.iter().any(|n| {
-                let trunc = &n[..n.len().min(15)];
-                trunc == needle
+                let nb = n.as_bytes();
+                &nb[..nb.len().min(15)] == needle_bytes
             }) {
                 let key = format!("{}/{}", p.source, p.id);
                 let name = if p.name.is_empty() {
@@ -2026,21 +2062,108 @@ impl Firewall {
     #[cfg(not(windows))]
     fn clear_winkext_cache(&self) {}
 
-    /// Refreshes verdicts and OS interception state for a single local profile.
+    /// Refreshes verdicts and OS interception state for a single local profile
+    /// without disrupting conntrack entries of unrelated apps (e.g. Discord voice / games).
     pub fn reset_profile_verdicts(&self, source: &str, id: &str) {
         self.handler.reset_profile_connection_verdict(source, id);
         #[cfg(target_os = "linux")]
         {
-            let ipv6 = self.env.ipv6_enabled();
-            if let Err(error) = self.conntrack.delete_all_marked(ipv6) {
-                tracing::warn!(%error, "filter: failed to flush marked conntrack on profile update");
+            if let Ok(mut guard) = self.ebpf.lock() {
+                if let Some(ref mut g) = *guard {
+                    let ebpf_enabled = self
+                        .env
+                        .config
+                        .get_as_bool(CFG_FILTER_EBPF_PREHANDSHAKE, true)();
+                    if ebpf_enabled {
+                        let blocked_comms = self.profiles.collect_ebpf_blocked_comms();
+                        g.sync_blocked_comms(&blocked_comms);
+                        let mut blocked_pids = Vec::new();
+                        for proc in self.process_cache.all().values() {
+                            if proc.pid <= 0 || proc.pid == self.env.own_pid {
+                                continue;
+                            }
+                            if let Some(layered) = self.profiles.layered_profile(proc) {
+                                if layered.block_scope_internet()
+                                    && !layered.local_endpoints().is_set()
+                                    && !layered.local_service_endpoints().is_set()
+                                    && layered.spn_override() != Some(true)
+                                {
+                                    blocked_pids.push(proc.pid as u32);
+                                }
+                            }
+                        }
+                        g.sync_blocked_pids(&blocked_pids);
+                        // Also refresh per-(PID, IP) block maps immediately so unblocking a
+                        // profile never waits up to 2s for the next background poller tick.
+                        let all_conns = self.network.get_all_connections();
+                        let mut allowed_pid_ips = std::collections::HashSet::new();
+                        let mut blocked_v4 = Vec::new();
+                        let mut blocked_v6 = Vec::new();
+                        for shared in &all_conns {
+                            let Ok(conn) = shared.try_lock() else { continue };
+                            if conn.internal || conn.inbound || conn.pid <= 0 {
+                                continue;
+                            }
+                            let Some(ip) = conn
+                                .entity
+                                .as_ref()
+                                .and_then(|e| e.ip)
+                                .map(pm_network::canonical_ip)
+                            else {
+                                continue;
+                            };
+                            if matches!(
+                                conn.verdict,
+                                pm_network::Verdict::Accept
+                                    | pm_network::Verdict::RerouteToTunnel
+                                    | pm_network::Verdict::RerouteToSplitTun
+                            ) {
+                                allowed_pid_ips.insert((conn.pid as u32, ip));
+                            }
+                        }
+                        for shared in &all_conns {
+                            let Ok(conn) = shared.try_lock() else { continue };
+                            if conn.internal || conn.inbound || conn.pid <= 0 {
+                                continue;
+                            }
+                            if !matches!(
+                                conn.verdict,
+                                pm_network::Verdict::Block | pm_network::Verdict::Drop
+                            ) {
+                                continue;
+                            }
+                            let Some(entity) = conn.entity.as_ref() else { continue };
+                            let Some(ip) = entity.ip.map(pm_network::canonical_ip) else {
+                                continue;
+                            };
+                            let pid = conn.pid as u32;
+                            if allowed_pid_ips.contains(&(pid, ip)) {
+                                continue;
+                            }
+                            let raw_ip_or_rule_block = entity.domain.is_empty()
+                                || conn.reason.option_key == "filter/blockInternet"
+                                || conn.reason.option_key == "filter/endpoints";
+                            if !raw_ip_or_rule_block {
+                                continue;
+                            }
+                            match ip {
+                                IpAddr::V4(v4) => blocked_v4.push((pid, v4)),
+                                IpAddr::V6(v6) => blocked_v6.push((pid, v6)),
+                            }
+                        }
+                        g.sync_blocked_v4(&blocked_v4);
+                        g.sync_blocked_v6(&blocked_v6);
+                        self.analytics.set_ebpf_status(true, g.status());
+                    }
+                }
             }
         }
         self.clear_winkext_cache();
     }
 
     /// Flushes Zapret and `AcceptAlways` conntrack entries (and Windows kext
-    /// verdict cache) so updated Zapret slot routing takes effect on active flows.
+    /// verdict cache) so updated Zapret slot routing takes effect on active flows
+    /// without tearing down Xray VPN or split-tunnel conntrack entries.
     pub fn reset_zapret_flows(&self) {
         self.handler.reset_all_connection_verdicts();
         #[cfg(target_os = "linux")]
@@ -2048,9 +2171,6 @@ impl Firewall {
             let ipv6 = self.env.ipv6_enabled();
             if let Err(error) = self.conntrack.delete_zapret_marked(ipv6) {
                 tracing::warn!(%error, "filter: failed to delete zapret conntrack entries");
-            }
-            if let Err(error) = self.conntrack.delete_all_marked(ipv6) {
-                tracing::warn!(%error, "filter: failed to delete marked conntrack entries");
             }
         }
         self.clear_winkext_cache();
@@ -2936,6 +3056,7 @@ struct BandwidthPoller {
     sock_table: std::collections::HashMap<(IpAddr, u16, IpAddr, u16), (u64, u64, u32)>,
     prev_retrans: std::collections::HashMap<(IpAddr, u16, IpAddr, u16), u32>,
     prev_ebpf: std::collections::HashMap<u32, pm_interception::ebpf::EbpfPidStats>,
+    last_reset_epoch: u64,
     tick: u64,
     updates: Vec<BandwidthUpdate>,
     dirty: Vec<pm_network::SharedConnection>,
@@ -2962,6 +3083,14 @@ fn poll_linux_bandwidth(
 
     p.tick = p.tick.wrapping_add(1);
     let now_unix = pm_database::now();
+    let cur_reset_epoch = analytics.reset_epoch();
+    let epoch_changed = cur_reset_epoch != p.last_reset_epoch;
+    if epoch_changed {
+        p.last_reset_epoch = cur_reset_epoch;
+        p.prev_blocked_ct.clear();
+        p.prev_retrans.clear();
+        p.prev_ebpf.clear();
+    }
 
     if p.ct.is_none() {
         p.ct = Conntrack::open().ok();
@@ -3157,40 +3286,46 @@ fn poll_linux_bandwidth(
             }
 
             let stats_now = g.snapshot_stats();
-            for (&pid, &cur) in &stats_now {
-                let prev = p.prev_ebpf.get(&pid).copied().unwrap_or_default();
-                let d_conn_att = cur.connect_attempts.saturating_sub(prev.connect_attempts);
-                let d_conn_blk = cur.connect_blocked.saturating_sub(prev.connect_blocked);
-                let d_send_att = cur.sendmsg_attempts.saturating_sub(prev.sendmsg_attempts);
-                let d_send_blk = cur.sendmsg_blocked.saturating_sub(prev.sendmsg_blocked);
-                let d_eg_blk_pkts = cur
-                    .egress_blocked_packets
-                    .saturating_sub(prev.egress_blocked_packets);
-                let d_eg_blk_bytes = cur
-                    .egress_blocked_bytes
-                    .saturating_sub(prev.egress_blocked_bytes);
-                if d_conn_att > 0
-                    || d_conn_blk > 0
-                    || d_send_att > 0
-                    || d_send_blk > 0
-                    || d_eg_blk_pkts > 0
-                    || d_eg_blk_bytes > 0
-                {
-                    let comm_hint = cur.comm_str();
-                    let (pkey, pname, bpath) =
-                        resolve_pid_analytics_meta(pid as i32, &comm_hint, process_cache, profiles);
-                    analytics.record_ebpf_delta(
-                        now_unix,
-                        &pkey,
-                        &pname,
-                        &bpath,
-                        d_conn_att,
-                        d_conn_blk,
-                        d_send_att,
-                        d_send_blk,
-                        d_eg_blk_pkts,
-                        d_eg_blk_bytes,
-                    );
+            if !epoch_changed {
+                for (&pid, &cur) in &stats_now {
+                    let prev = p.prev_ebpf.get(&pid).copied().unwrap_or_default();
+                    let d_conn_att = cur.connect_attempts.saturating_sub(prev.connect_attempts);
+                    let d_conn_blk = cur.connect_blocked.saturating_sub(prev.connect_blocked);
+                    let d_send_att = cur.sendmsg_attempts.saturating_sub(prev.sendmsg_attempts);
+                    let d_send_blk = cur.sendmsg_blocked.saturating_sub(prev.sendmsg_blocked);
+                    let d_eg_blk_pkts = cur
+                        .egress_blocked_packets
+                        .saturating_sub(prev.egress_blocked_packets);
+                    let d_eg_blk_bytes = cur
+                        .egress_blocked_bytes
+                        .saturating_sub(prev.egress_blocked_bytes);
+                    if d_conn_att > 0
+                        || d_conn_blk > 0
+                        || d_send_att > 0
+                        || d_send_blk > 0
+                        || d_eg_blk_pkts > 0
+                        || d_eg_blk_bytes > 0
+                    {
+                        let comm_hint = cur.comm_str();
+                        let (pkey, pname, bpath) = resolve_pid_analytics_meta(
+                            pid as i32,
+                            &comm_hint,
+                            process_cache,
+                            profiles,
+                        );
+                        analytics.record_ebpf_delta(
+                            now_unix,
+                            &pkey,
+                            &pname,
+                            &bpath,
+                            d_conn_att,
+                            d_conn_blk,
+                            d_send_att,
+                            d_send_blk,
+                            d_eg_blk_pkts,
+                            d_eg_blk_bytes,
+                        );
+                    }
                 }
             }
             p.prev_ebpf = stats_now;
@@ -3250,24 +3385,36 @@ fn poll_linux_bandwidth(
             (proto, local_ip, local_port, remote_ip, remote_port)
         };
 
-        // Account extra packets/bytes dropped on permanently-blocked conntrack flows.
-        if let Some(&(cur_pkts, cur_bytes)) = p.blocked_ct_table.get(&ct_key) {
-            let (prev_pkts, prev_bytes) = p.prev_blocked_ct.get(&ct_key).copied().unwrap_or((1, 0));
-            let d_pkts = cur_pkts.saturating_sub(prev_pkts);
-            let d_bytes = cur_bytes.saturating_sub(prev_bytes);
-            if d_pkts > 0 || d_bytes > 0 {
-                analytics.record_blocked_flow_delta(
-                    now_unix,
-                    &profile_key,
-                    &profile_name,
-                    &binary_path,
-                    &target,
-                    d_pkts,
-                    d_bytes,
-                );
+        // Account extra outbound packets/bytes dropped on permanently-blocked conntrack flows.
+        // Skip inbound unsolicited drops (e.g. Block Inbound on game/UDP ports) and allowed flows
+        // whose tuple collided with a stale conntrack entry.
+        if !inbound
+            && !conn.internal
+            && matches!(
+                conn.verdict,
+                pm_network::Verdict::Block | pm_network::Verdict::Drop
+            )
+        {
+            if let Some(&(cur_pkts, cur_bytes)) = p.blocked_ct_table.get(&ct_key) {
+                if let Some(&(prev_pkts, prev_bytes)) = p.prev_blocked_ct.get(&ct_key) {
+                    let d_pkts = cur_pkts.saturating_sub(prev_pkts);
+                    let d_bytes = cur_bytes.saturating_sub(prev_bytes);
+                    if d_pkts > 0 || d_bytes > 0 {
+                        analytics.record_blocked_flow_delta(
+                            now_unix,
+                            &profile_key,
+                            &profile_name,
+                            &binary_path,
+                            &target,
+                            d_pkts,
+                            d_bytes,
+                        );
+                    }
+                }
+                // Baseline on first sight so pre-existing flows never dump stale history as a spike.
+                p.prev_blocked_ct.insert(ct_key, (cur_pkts, cur_bytes));
+                continue;
             }
-            p.prev_blocked_ct.insert(ct_key, (cur_pkts, cur_bytes));
-            continue;
         }
 
         let (ct_rx, ct_tx) = if !p.ct_table.is_empty() {
@@ -3295,16 +3442,17 @@ fn poll_linux_bandwidth(
 
         if proto == 6 && sock_retrans > 0 {
             let skey = (local_ip, local_port, remote_ip, remote_port);
-            let prev_r = p.prev_retrans.get(&skey).copied().unwrap_or(0);
-            let delta_r = sock_retrans.saturating_sub(prev_r);
-            if delta_r > 0 && !conn.internal {
-                analytics.record_retransmits(
-                    now_unix,
-                    &profile_key,
-                    &profile_name,
-                    &binary_path,
-                    u64::from(delta_r),
-                );
+            if let Some(&prev_r) = p.prev_retrans.get(&skey) {
+                let delta_r = sock_retrans.saturating_sub(prev_r);
+                if delta_r > 0 && !conn.internal {
+                    analytics.record_retransmits(
+                        now_unix,
+                        &profile_key,
+                        &profile_name,
+                        &binary_path,
+                        u64::from(delta_r),
+                    );
+                }
             }
             p.prev_retrans.insert(skey, sock_retrans);
         }

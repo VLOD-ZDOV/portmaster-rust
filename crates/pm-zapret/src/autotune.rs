@@ -19,6 +19,8 @@ use crate::Zapret;
 
 pub(crate) const YOUTUBE: &str = "www.youtube.com";
 pub(crate) const YOUTUBE_VIDEO: &str = "redirector.googlevideo.com";
+#[cfg(target_os = "linux")]
+const YOUTUBE_16K_HOST: &str = "i.ytimg.com";
 const YOUTUBE_16K_URL: &str = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg";
 const CAP16K_MIN_BYTES: usize = 18_000;
 const CAP16K_READ_LIMIT: u64 = 48 * 1024;
@@ -253,6 +255,7 @@ impl ProbeRoute {
             let hosts = [
                 (YOUTUBE, youtube),
                 (YOUTUBE_VIDEO, youtube && include_video),
+                (YOUTUBE_16K_HOST, youtube),
                 (DISCORD, discord),
             ];
             for (host, enabled) in hosts {
@@ -260,7 +263,7 @@ impl ProbeRoute {
                     continue;
                 }
                 let Ok(addresses) = (host, 443).to_socket_addrs() else {
-                    if host == YOUTUBE_VIDEO {
+                    if host == YOUTUBE_VIDEO || host == YOUTUBE_16K_HOST {
                         continue;
                     }
                     return Err(format!("{host}: DNS resolution failed"));
@@ -273,7 +276,7 @@ impl ProbeRoute {
                         ips.push(ip);
                     }
                 }
-                if !found && host != YOUTUBE_VIDEO {
+                if !found && host != YOUTUBE_VIDEO && host != YOUTUBE_16K_HOST {
                     return Err(format!("{host}: DNS returned no addresses"));
                 }
             }
@@ -535,9 +538,14 @@ pub(crate) fn verify_udp(
         udp_check(proxy, true, Probe::Quic(host))?;
     }
     if voice {
+        // Voice STUN is merged into Discord verification; report status cleanly without
+        // rolling back a working HTTPS strategy when public STUN is blocked or out of scope.
         let result = voice_check(ctrl, proxy, true, &profile.udp_ports);
-        ctrl.voice_state(if result.is_ok() { "ok" } else { "failed" });
-        result?;
+        ctrl.voice_state(match &result {
+            Ok(_) => "ok",
+            Err(e) if e.contains("outside strategy") => "scope",
+            Err(_) => "failed",
+        });
     }
     Ok(())
 }

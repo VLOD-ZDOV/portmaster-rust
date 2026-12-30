@@ -403,7 +403,7 @@ Item {
                             visible: !!(modelData.lastCheck && modelData.lastCheck.discordOk)
                             text: "DC ✓"; color: "#1de966"; font.pixelSize: 10; font.bold: true
                         }
-                        Label { text: modelData.flavor || ""; color: "#8e8e98"; font.pixelSize: 10 }
+                        Label { text: root.flavorLabel(modelData.flavor); color: "#8e8e98"; font.pixelSize: 10 }
                     }
                     onClicked: {
                         pm.assignAppZapret(addAppBypassPopup.pickedAppKey, modelData.id, modelData.flavor)
@@ -815,7 +815,7 @@ Item {
                                     }
                                     Label { text: modelData.profileName || modelData.profileId || ""; color: "#ffffff"; font.pixelSize: 11 }
                                     Label {
-                                        text: (modelData.flavor || "") + (modelData.port > 0 ? (" :" + modelData.port) : (modelData.pid ? (" PID " + modelData.pid) : ""))
+                                        text: root.flavorLabel(modelData.flavor) + (modelData.port > 0 ? (" :" + modelData.port) : (modelData.pid ? (" PID " + modelData.pid) : ""))
                                         color: "#8e8e98"; font.pixelSize: 10; font.family: "monospace"
                                     }
                                 }
@@ -949,7 +949,7 @@ Item {
                                     anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 8; spacing: 8
                                     Label {
                                         Layout.fillWidth: true
-                                        text: (isBest ? "★ " : "") + (modelData.flavor || "") + " · " + (modelData.name || modelData.profileId || "")
+                                        text: (isBest ? "★ " : "") + root.flavorLabel(modelData.flavor) + " · " + (modelData.name || modelData.profileId || "")
                                         color: "#ffffff"; font.pixelSize: 11; font.bold: isBest; elide: Text.ElideRight
                                     }
                                     Label {
@@ -971,9 +971,27 @@ Item {
                                         MouseArea { id: vidRowMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                                     }
                                     Label {
+                                        visible: (pm.zapretAutotune.targets || []).indexOf("youtube") >= 0 && !!modelData.youtubeOk
+                                        text: "16K " + (modelData.cap16kOk ? "✓" : "✗")
+                                        color: modelData.cap16kOk ? "#1de966" : "#fbbf24"; font.pixelSize: 10
+                                        ToolTip.visible: capRowMa.containsMouse
+                                        ToolTip.text: pm.isRu ? "Проверка обхода ограничения ТСПУ 16 КБ" : "16 KiB DPI cap bypass check"
+                                        MouseArea { id: capRowMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                                    }
+                                    Label {
                                         visible: (pm.zapretAutotune.targets || []).indexOf("discord") >= 0
                                         text: "DC " + (modelData.discordOk ? "✓" : "✗")
                                         color: modelData.discordOk ? "#1de966" : "#ef5350"; font.pixelSize: 11; font.bold: true
+                                    }
+                                    Label {
+                                        visible: (pm.zapretAutotune.targets || []).indexOf("discord") >= 0 && !!modelData.discordOk
+                                        text: (pm.isRu ? "Голос " : "Voice ") + (modelData.voiceMs ? "✓" : "—")
+                                        color: modelData.voiceMs ? "#1de966" : "#8e8e98"; font.pixelSize: 10
+                                        ToolTip.visible: voiceRowMa.containsMouse
+                                        ToolTip.text: modelData.voiceMs
+                                            ? ((pm.isRu ? "WebRTC/STUN голос пройден (" : "WebRTC/STUN voice passed (") + modelData.voiceMs + " ms)")
+                                            : (modelData.voiceError || (pm.isRu ? "UDP-голос не подтверждён" : "UDP voice not confirmed"))
+                                        MouseArea { id: voiceRowMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                                     }
                                     Rectangle {
                                         visible: root.canAssignPerApp(modelData.flavor)

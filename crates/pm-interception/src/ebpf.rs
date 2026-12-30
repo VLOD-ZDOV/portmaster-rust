@@ -416,17 +416,24 @@ fn build_sock_addr_v4_prog(
     asm.ldx_w(R2, R6, SOCK_ADDR_USER_PORT_OFF);
     asm.jeq_imm(R2, dns_port_be, allow);
 
-    // Skip unspecified (0.0.0.0), loopback (127.0.0.0/8), and RFC1918/link-local LAN
-    // so local network traffic always uses full NFQUEUE LAN/P2P rules.
+    // Skip unspecified & Portmaster DNS sink (0.0.0.0/8, incl. 0.0.0.17),
+    // loopback (127.0.0.0/8), RFC1918/link-local LAN, multicast (224.0.0.0/4),
+    // and broadcast (255.255.255.255) so local/LAN/DNS-sink traffic uses NFQUEUE.
     asm.ldx_w(R2, R6, SOCK_ADDR_USER_IP4_OFF);
     asm.jeq_imm(R2, 0, allow);
+    asm.jeq_imm(R2, -1, allow); // 255.255.255.255
+    let mask4 = u32::from_ne_bytes([0xf0, 0, 0, 0]) as i32;
     let mask8 = u32::from_ne_bytes([0xff, 0, 0, 0]) as i32;
     let mask12 = u32::from_ne_bytes([0xff, 0xf0, 0, 0]) as i32;
     let mask16 = u32::from_ne_bytes([0xff, 0xff, 0, 0]) as i32;
     asm.mov64_reg(R3, R2);
     asm.and32_imm(R3, mask8);
+    asm.jeq_imm(R3, 0, allow); // 0.0.0.0/8 (incl. 0.0.0.17 blocked DNS sink)
     asm.jeq_imm(R3, u32::from_ne_bytes([127, 0, 0, 0]) as i32, allow);
     asm.jeq_imm(R3, u32::from_ne_bytes([10, 0, 0, 0]) as i32, allow);
+    asm.mov64_reg(R3, R2);
+    asm.and32_imm(R3, mask4);
+    asm.jeq_imm(R3, u32::from_ne_bytes([224, 0, 0, 0]) as i32, allow); // 224.0.0.0/4 multicast
     asm.mov64_reg(R3, R2);
     asm.and32_imm(R3, mask12);
     asm.jeq_imm(R3, u32::from_ne_bytes([172, 16, 0, 0]) as i32, allow);
@@ -566,8 +573,9 @@ fn build_sock_addr_v6_prog(
     asm.ldx_w(R2, R6, SOCK_ADDR_USER_PORT_OFF);
     asm.jeq_imm(R2, dns_port_be, allow);
 
-    // Check IPv6 link-local (fe80::/10), ULA (fc00::/7), unspecified (::),
-    // loopback (::1), and v4-mapped loopback (::ffff:127.0.0.0/8).
+    // Check IPv6 link-local (fe80::/10), ULA (fc00::/7), multicast (ff00::/8),
+    // unspecified (::), loopback (::1), Portmaster DNS sink (::17),
+    // and v4-mapped loopback/LAN/multicast/sink (::ffff:*).
     asm.ldx_w(R2, R6, SOCK_ADDR_USER_IP6_OFF);
     asm.mov64_reg(R3, R2);
     asm.and32_imm(R3, u32::from_ne_bytes([0xff, 0xc0, 0, 0]) as i32);
@@ -575,6 +583,9 @@ fn build_sock_addr_v6_prog(
     asm.mov64_reg(R3, R2);
     asm.and32_imm(R3, u32::from_ne_bytes([0xfe, 0, 0, 0]) as i32);
     asm.jeq_imm(R3, u32::from_ne_bytes([0xfc, 0, 0, 0]) as i32, allow);
+    asm.mov64_reg(R3, R2);
+    asm.and32_imm(R3, u32::from_ne_bytes([0xff, 0, 0, 0]) as i32);
+    asm.jeq_imm(R3, u32::from_ne_bytes([0xff, 0, 0, 0]) as i32, allow); // ff00::/8 multicast
     asm.jne_imm(R2, 0, not_loopback);
     asm.ldx_w(R2, R6, SOCK_ADDR_USER_IP6_OFF + 4);
     asm.jne_imm(R2, 0, not_loopback);
@@ -583,17 +594,35 @@ fn build_sock_addr_v6_prog(
     asm.ldx_w(R3, R6, SOCK_ADDR_USER_IP6_OFF + 12);
     asm.jeq_imm(R3, 0, allow);
     let v6_lo_last = u32::from_ne_bytes([0, 0, 0, 1]) as i32;
+    let v6_sink_last = u32::from_ne_bytes([0, 0, 0, 0x17]) as i32;
     asm.jeq_imm(R3, v6_lo_last, allow);
+    asm.jeq_imm(R3, v6_sink_last, allow);
     asm.ja(not_loopback);
 
     asm.bind(check_v4mapped);
     let v4_mapped_prefix = u32::from_ne_bytes([0, 0, 0xff, 0xff]) as i32;
     asm.jne_imm(R2, v4_mapped_prefix, not_loopback);
-    asm.ldx_w(R3, R6, SOCK_ADDR_USER_IP6_OFF + 12);
-    let lo_mask = u32::from_ne_bytes([0xff, 0, 0, 0]) as i32;
-    let lo_val = u32::from_ne_bytes([127, 0, 0, 0]) as i32;
-    asm.and32_imm(R3, lo_mask);
-    asm.jeq_imm(R3, lo_val, allow);
+    asm.ldx_w(R2, R6, SOCK_ADDR_USER_IP6_OFF + 12);
+    asm.jeq_imm(R2, -1, allow);
+    let mask4 = u32::from_ne_bytes([0xf0, 0, 0, 0]) as i32;
+    let mask8 = u32::from_ne_bytes([0xff, 0, 0, 0]) as i32;
+    let mask12 = u32::from_ne_bytes([0xff, 0xf0, 0, 0]) as i32;
+    let mask16 = u32::from_ne_bytes([0xff, 0xff, 0, 0]) as i32;
+    asm.mov64_reg(R3, R2);
+    asm.and32_imm(R3, mask8);
+    asm.jeq_imm(R3, 0, allow); // ::ffff:0.0.0.0/8 (incl. 0.0.0.17)
+    asm.jeq_imm(R3, u32::from_ne_bytes([127, 0, 0, 0]) as i32, allow);
+    asm.jeq_imm(R3, u32::from_ne_bytes([10, 0, 0, 0]) as i32, allow);
+    asm.mov64_reg(R3, R2);
+    asm.and32_imm(R3, mask4);
+    asm.jeq_imm(R3, u32::from_ne_bytes([224, 0, 0, 0]) as i32, allow);
+    asm.mov64_reg(R3, R2);
+    asm.and32_imm(R3, mask12);
+    asm.jeq_imm(R3, u32::from_ne_bytes([172, 16, 0, 0]) as i32, allow);
+    asm.mov64_reg(R3, R2);
+    asm.and32_imm(R3, mask16);
+    asm.jeq_imm(R3, u32::from_ne_bytes([192, 168, 0, 0]) as i32, allow);
+    asm.jeq_imm(R3, u32::from_ne_bytes([169, 254, 0, 0]) as i32, allow);
 
     asm.bind(not_loopback);
 

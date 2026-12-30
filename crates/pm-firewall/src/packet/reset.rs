@@ -144,12 +144,17 @@ impl HandlerCore {
         let Some(dst) = entity.ip else {
             return Err(io::Error::other("connection has no remote IP"));
         };
+        let (src, dst, src_port, dst_port) = if conn.inbound {
+            (dst, src, entity.port, conn.local_port)
+        } else {
+            (src, dst, conn.local_port, entity.port)
+        };
         self.conntrack.delete_connection(&ConnectionTuple {
             src,
             dst,
             protocol: entity.protocol,
-            src_port: conn.local_port,
-            dst_port: entity.port,
+            src_port,
+            dst_port,
         })
     }
 }
