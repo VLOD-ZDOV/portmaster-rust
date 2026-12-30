@@ -2994,12 +2994,13 @@ void PortmasterBackend::rebuildSelectedAppCache() {
             if (c.active) ++alive;
             const QString& vd = c.verdict;
             const bool isBlk = (vd == QLatin1String("block") || vd == QLatin1String("drop") || vd == QLatin1String("failed"));
+            const bool isAcc = !c.internal && (vd == QLatin1String("accept") || vd == QLatin1String("reroute-spn") || vd == QLatin1String("reroute-splittun"));
             if (vd == QLatin1String("block") || vd == QLatin1String("drop")) ++blocked;
             const bool isInet = c.scope.contains(QLatin1String("internet"));
             if (isInet) { inetRx += c.rx; inetTx += c.tx; }
             if (isBlk) { ++m_selectedAppAllBlocked; if (isInet) ++m_selectedAppInetBlocked; }
-            else       { ++m_selectedAppAllAllowed; if (isInet) ++m_selectedAppInetAllowed; }
-            if (chartSamples.size() < 1500) {
+            else if (isAcc) { ++m_selectedAppAllAllowed; if (isInet) ++m_selectedAppInetAllowed; }
+            if ((isBlk || isAcc) && chartSamples.size() < 1500) {
                 chartSamples.append({c.startedTs, isBlk, isInet, c.rx, c.tx});
             }
             if (m_selectedAppConns.size() < 1000) {
@@ -3136,6 +3137,7 @@ void PortmasterBackend::rebuildConnectionsCache() {
         const ConnRecord& c = m_connections[i];
         const QString& vd = c.verdict;
         const bool isBlk = (vd == QLatin1String("block") || vd == QLatin1String("drop") || vd == QLatin1String("failed"));
+        const bool isAcc = !c.internal && (vd == QLatin1String("accept") || vd == QLatin1String("reroute-spn") || vd == QLatin1String("reroute-splittun"));
         const bool isInet = c.scope.contains(QLatin1String("internet"));
         const bool isActive = c.active;
         const bool isTun = c.tunneled;
@@ -3155,7 +3157,7 @@ void PortmasterBackend::rebuildConnectionsCache() {
                 blockedAppCounts[profKey] += 1;
                 if (!profName.isEmpty()) blockedAppNames[profKey] = profName;
             }
-        } else {
+        } else if (isAcc) {
             ++allowedTotal;
             if (isInet) ++inetAllowedTotal;
         }
@@ -3168,11 +3170,11 @@ void PortmasterBackend::rebuildConnectionsCache() {
             inetTx += tx;
         }
 
-        if (!isBlk && !cc.isEmpty() && cc != QLatin1String("-99") && (!m_dashboardMapActiveOnly || isActive)) {
+        if (isAcc && !cc.isEmpty() && cc != QLatin1String("-99") && (!m_dashboardMapActiveOnly || isActive)) {
             countryCounts[cc] += 1;
         }
 
-        if (chartSamples.size() < 5000) {
+        if ((isBlk || isAcc) && chartSamples.size() < 5000) {
             const qint64 baseRx = qMax<qint64>(0, rx - c.accountedLiveRx);
             const qint64 baseTx = qMax<qint64>(0, tx - c.accountedLiveTx);
             chartSamples.append({c.startedTs, isBlk, isInet, baseRx, baseTx});

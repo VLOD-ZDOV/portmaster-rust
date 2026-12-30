@@ -54,6 +54,7 @@ const BPF_NOEXIST: u64 = 1;
 const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
 const BPF_FUNC_MAP_UPDATE_ELEM: i32 = 2;
 const BPF_FUNC_GET_CURRENT_PID_TGID: i32 = 14;
+const BPF_FUNC_GET_CURRENT_COMM: i32 = 16;
 const BPF_FUNC_GET_SOCKET_COOKIE: i32 = 46;
 
 // struct bpf_sock_addr UAPI offsets.
@@ -64,7 +65,7 @@ const SOCK_ADDR_USER_IP6_OFF: i16 = 8;
 const SKB_LEN_OFF: i16 = 0;
 const SKB_MARK_OFF: i16 = 8;
 
-// Per-PID statistics layout (64 bytes, 8 x u64).
+// Per-PID statistics layout (80 bytes: 8 x u64 + 16-byte task comm).
 const STAT_CONNECT_ATTEMPTS_OFF: i16 = 0;
 const STAT_CONNECT_BLOCKED_OFF: i16 = 8;
 const STAT_SENDMSG_ATTEMPTS_OFF: i16 = 16;
@@ -73,6 +74,7 @@ const STAT_EGRESS_PACKETS_OFF: i16 = 32;
 const STAT_EGRESS_BYTES_OFF: i16 = 40;
 const STAT_EGRESS_BLOCKED_PACKETS_OFF: i16 = 48;
 const STAT_EGRESS_BLOCKED_BYTES_OFF: i16 = 56;
+const STAT_COMM_OFF: i16 = 64;
 
 const BPF_ATTR_SIZE: usize = 168;
 
@@ -88,6 +90,14 @@ pub struct EbpfPidStats {
     pub egress_bytes: u64,
     pub egress_blocked_packets: u64,
     pub egress_blocked_bytes: u64,
+    pub comm: [u8; 16],
+}
+
+impl EbpfPidStats {
+    pub fn comm_str(&self) -> String {
+        let nul = self.comm.iter().position(|&b| b == 0).unwrap_or(self.comm.len());
+        String::from_utf8_lossy(&self.comm[..nul]).into_owned()
+    }
 }
 
 /// Diagnostic snapshot of the eBPF kernel engine state.
@@ -230,6 +240,10 @@ impl BpfAsm {
         self.emit(BpfInsn::new(BPF_LDX | BPF_W | BPF_MEM, dst, src, off, 0));
     }
 
+    fn ldx_dw(&mut self, dst: u8, src: u8, off: i16) {
+        self.emit(BpfInsn::new(BPF_LDX | BPF_DW | BPF_MEM, dst, src, off, 0));
+    }
+
     fn stx_w(&mut self, dst: u8, off: i16, src: u8) {
         self.emit(BpfInsn::new(BPF_STX | BPF_W | BPF_MEM, dst, src, off, 0));
     }
@@ -321,7 +335,7 @@ fn emit_global_cfg_lookup(asm: &mut BpfAsm, global_cfg_fd: i32, index: i32) {
 }
 
 /// Emits lookup-or-create of `pid_stats[*(u32*)(fp - 4)]`, returning pointer in `R8` (or 0).
-/// Uses stack slots `fp - 128 .. fp - 64` for zero initialization.
+/// Uses stack slots `fp - 144 .. fp - 64` for 80-byte zero initialization.
 fn emit_lookup_or_create_pid_stats(asm: &mut BpfAsm, pid_stats_fd: i32) {
     let have_stats = asm.new_label();
 
@@ -332,15 +346,15 @@ fn emit_lookup_or_create_pid_stats(asm: &mut BpfAsm, pid_stats_fd: i32) {
     asm.mov64_reg(R8, R0);
     asm.jne_imm(R8, 0, have_stats);
 
-    // Zero-initialize 64 bytes at fp - 128 .. fp - 64.
-    for i in 0..8 {
-        asm.st_dw(R10, -128 + (i * 8), 0);
+    // Zero-initialize 80 bytes at fp - 144 .. fp - 64.
+    for i in 0..10 {
+        asm.st_dw(R10, -144 + (i * 8), 0);
     }
     asm.ld_map_fd(R1, pid_stats_fd);
     asm.mov64_reg(R2, R10);
     asm.add64_imm(R2, -4);
     asm.mov64_reg(R3, R10);
-    asm.add64_imm(R3, -128);
+    asm.add64_imm(R3, -144);
     asm.mov64_imm(R4, BPF_NOEXIST as i32);
     asm.call(BPF_FUNC_MAP_UPDATE_ELEM);
 
@@ -353,11 +367,29 @@ fn emit_lookup_or_create_pid_stats(asm: &mut BpfAsm, pid_stats_fd: i32) {
     asm.bind(have_stats);
 }
 
+/// Captures 16-byte current task comm into `fp - 64 .. fp - 48` and copies it into `R8 + STAT_COMM_OFF` when `R8 != 0`.
+fn emit_capture_comm(asm: &mut BpfAsm) {
+    let skip_store = asm.new_label();
+    asm.st_dw(R10, -64, 0);
+    asm.st_dw(R10, -56, 0);
+    asm.mov64_reg(R1, R10);
+    asm.add64_imm(R1, -64);
+    asm.mov64_imm(R2, 16);
+    asm.call(BPF_FUNC_GET_CURRENT_COMM);
+    asm.jeq_imm(R8, 0, skip_store);
+    asm.ldx_dw(R1, R10, -64);
+    asm.stx_dw(R8, STAT_COMM_OFF, R1);
+    asm.ldx_dw(R1, R10, -56);
+    asm.stx_dw(R8, STAT_COMM_OFF + 8, R1);
+    asm.bind(skip_store);
+}
+
 /// Builds `cgroup/connect4` or `cgroup/sendmsg4`.
 #[allow(clippy::too_many_arguments)]
 fn build_sock_addr_v4_prog(
     global_cfg_fd: i32,
     blocked_pids_fd: i32,
+    blocked_comms_fd: i32,
     blocked_v4_fd: i32,
     sock_pid_fd: i32,
     pid_stats_fd: i32,
@@ -439,8 +471,9 @@ fn build_sock_addr_v4_prog(
         asm.call(BPF_FUNC_MAP_UPDATE_ELEM);
     }
 
-    // Lookup/create pid_stats[pid] -> R8; increment attempt counter.
+    // Lookup/create pid_stats[pid] -> R8; capture comm; increment attempt counter.
     emit_lookup_or_create_pid_stats(&mut asm, pid_stats_fd);
+    emit_capture_comm(&mut asm);
     asm.jeq_imm(R8, 0, skip_inc_attempt);
     asm.mov64_imm(R9, 1);
     asm.atomic_add64(R8, attempt_off, R9);
@@ -461,7 +494,14 @@ fn build_sock_addr_v4_prog(
     asm.call(BPF_FUNC_MAP_LOOKUP_ELEM);
     asm.jne_imm(R0, 0, block);
 
-    // 3. Per-(PID, IPv4) block: blocked_v4[(pid, user_ip4)] -> BLOCK.
+    // 3. Per-comm block (catches short-lived blocked CLI/background binaries immediately).
+    asm.ld_map_fd(R1, blocked_comms_fd);
+    asm.mov64_reg(R2, R10);
+    asm.add64_imm(R2, -64);
+    asm.call(BPF_FUNC_MAP_LOOKUP_ELEM);
+    asm.jne_imm(R0, 0, block);
+
+    // 4. Per-(PID, IPv4) block: blocked_v4[(pid, user_ip4)] -> BLOCK.
     asm.ldx_w(R2, R6, SOCK_ADDR_USER_IP4_OFF);
     asm.stx_w(R10, -24, R7);
     asm.stx_w(R10, -20, R2);
@@ -493,6 +533,7 @@ fn build_sock_addr_v4_prog(
 fn build_sock_addr_v6_prog(
     global_cfg_fd: i32,
     blocked_pids_fd: i32,
+    blocked_comms_fd: i32,
     blocked_v6_fd: i32,
     sock_pid_fd: i32,
     pid_stats_fd: i32,
@@ -586,6 +627,7 @@ fn build_sock_addr_v6_prog(
     }
 
     emit_lookup_or_create_pid_stats(&mut asm, pid_stats_fd);
+    emit_capture_comm(&mut asm);
     asm.jeq_imm(R8, 0, skip_inc_attempt);
     asm.mov64_imm(R9, 1);
     asm.atomic_add64(R8, attempt_off, R9);
@@ -606,7 +648,14 @@ fn build_sock_addr_v6_prog(
     asm.call(BPF_FUNC_MAP_LOOKUP_ELEM);
     asm.jne_imm(R0, 0, block);
 
-    // 3. Per-(PID, IPv6) block: key = [pid, ip6[0..4]] at fp - 40..fp - 20.
+    // 3. Per-comm block.
+    asm.ld_map_fd(R1, blocked_comms_fd);
+    asm.mov64_reg(R2, R10);
+    asm.add64_imm(R2, -64);
+    asm.call(BPF_FUNC_MAP_LOOKUP_ELEM);
+    asm.jne_imm(R0, 0, block);
+
+    // 4. Per-(PID, IPv6) block: key = [pid, ip6[0..4]] at fp - 40..fp - 20.
     asm.stx_w(R10, -40, R7);
     for i in 0..4 {
         asm.ldx_w(R2, R6, SOCK_ADDR_USER_IP6_OFF + (i * 4));
@@ -848,12 +897,14 @@ pub struct EbpfGuard {
     cgroup_file: File,
     global_cfg: OwnedFd,
     blocked_pids: OwnedFd,
+    blocked_comms: OwnedFd,
     blocked_v4: OwnedFd,
     blocked_v6: OwnedFd,
     _sock_pid_map: OwnedFd,
     pid_stats: OwnedFd,
     progs: Vec<AttachedProg>,
     active_pids: HashSet<u32>,
+    active_comms: HashSet<[u8; 16]>,
     active_v4: HashSet<(u32, [u8; 4])>,
     active_v6: HashSet<(u32, [u8; 16])>,
 }
@@ -868,6 +919,8 @@ impl EbpfGuard {
             .map_err(|e| format!("create global_cfg map: {e}"))?;
         let blocked_pids = create_map(BPF_MAP_TYPE_HASH, 4, 4, 4096)
             .map_err(|e| format!("create blocked_pids map: {e}"))?;
+        let blocked_comms = create_map(BPF_MAP_TYPE_HASH, 16, 4, 1024)
+            .map_err(|e| format!("create blocked_comms map: {e}"))?;
         let blocked_v4 = create_map(BPF_MAP_TYPE_HASH, 8, 4, 8192)
             .map_err(|e| format!("create blocked_v4 map: {e}"))?;
         let blocked_v6 = create_map(BPF_MAP_TYPE_HASH, 20, 4, 8192)
@@ -893,6 +946,7 @@ impl EbpfGuard {
 
         let g_fd = global_cfg.as_raw_fd();
         let bp_fd = blocked_pids.as_raw_fd();
+        let bc_fd = blocked_comms.as_raw_fd();
         let bv4_fd = blocked_v4.as_raw_fd();
         let bv6_fd = blocked_v6.as_raw_fd();
         let sp_fd = sock_pid_map.as_raw_fd();
@@ -911,11 +965,11 @@ impl EbpfGuard {
                 let build = |with_cookie: bool| {
                     if is_v6 {
                         build_sock_addr_v6_prog(
-                            g_fd, bp_fd, bv6_fd, sp_fd, st_fd, att_off, blk_off, with_cookie,
+                            g_fd, bp_fd, bc_fd, bv6_fd, sp_fd, st_fd, att_off, blk_off, with_cookie,
                         )
                     } else {
                         build_sock_addr_v4_prog(
-                            g_fd, bp_fd, bv4_fd, sp_fd, st_fd, att_off, blk_off, with_cookie,
+                            g_fd, bp_fd, bc_fd, bv4_fd, sp_fd, st_fd, att_off, blk_off, with_cookie,
                         )
                     }
                 };
@@ -991,12 +1045,14 @@ impl EbpfGuard {
             cgroup_file,
             global_cfg,
             blocked_pids,
+            blocked_comms,
             blocked_v4,
             blocked_v6,
             _sock_pid_map: sock_pid_map,
             pid_stats,
             progs,
             active_pids: HashSet::new(),
+            active_comms: HashSet::new(),
             active_v4: HashSet::new(),
             active_v6: HashSet::new(),
         })
@@ -1008,7 +1064,10 @@ impl EbpfGuard {
             mode: "eBPF cgroup (pre-handshake)".to_string(),
             hooks: self.progs.iter().map(|p| p.name.to_string()).collect(),
             reason: None,
-            rules_synced: self.active_pids.len() + self.active_v4.len() + self.active_v6.len(),
+            rules_synced: self.active_pids.len()
+                + self.active_comms.len()
+                + self.active_v4.len()
+                + self.active_v6.len(),
         }
     }
 
@@ -1043,6 +1102,21 @@ impl EbpfGuard {
             let _ = map_update(fd, &add.to_ne_bytes(), &one, BPF_ANY);
         }
         self.active_pids = next;
+    }
+
+    /// Synchronizes the exact set of blocked 16-byte Linux task `comm` names
+    /// so short-lived blocked binaries (e.g. CLI tools) are aborted before TCP SYN.
+    pub fn sync_blocked_comms(&mut self, comms: &[[u8; 16]]) {
+        let next: HashSet<[u8; 16]> = comms.iter().copied().filter(|c| c[0] != 0).collect();
+        let fd = self.blocked_comms.as_raw_fd();
+        for old in self.active_comms.difference(&next) {
+            let _ = map_delete(fd, old);
+        }
+        let one = 1u32.to_ne_bytes();
+        for add in next.difference(&self.active_comms) {
+            let _ = map_update(fd, add, &one, BPF_ANY);
+        }
+        self.active_comms = next;
     }
 
     /// Synchronizes per-(PID, IPv4) kernel block entries.
@@ -1144,11 +1218,11 @@ mod tests {
 
     #[test]
     fn assembles_all_cgroup_bpf_programs_with_valid_exits_and_jumps() {
-        let p_c4 = build_sock_addr_v4_prog(3, 4, 5, 6, 7, STAT_CONNECT_ATTEMPTS_OFF, STAT_CONNECT_BLOCKED_OFF, true);
-        let p_c4_nocookie = build_sock_addr_v4_prog(3, 4, 5, 6, 7, STAT_CONNECT_ATTEMPTS_OFF, STAT_CONNECT_BLOCKED_OFF, false);
-        let p_c6 = build_sock_addr_v6_prog(3, 4, 5, 6, 7, STAT_CONNECT_ATTEMPTS_OFF, STAT_CONNECT_BLOCKED_OFF, true);
-        let p_s4 = build_sock_addr_v4_prog(3, 4, 5, 6, 7, STAT_SENDMSG_ATTEMPTS_OFF, STAT_SENDMSG_BLOCKED_OFF, true);
-        let p_s6 = build_sock_addr_v6_prog(3, 4, 5, 6, 7, STAT_SENDMSG_ATTEMPTS_OFF, STAT_SENDMSG_BLOCKED_OFF, true);
+        let p_c4 = build_sock_addr_v4_prog(3, 4, 8, 5, 6, 7, STAT_CONNECT_ATTEMPTS_OFF, STAT_CONNECT_BLOCKED_OFF, true);
+        let p_c4_nocookie = build_sock_addr_v4_prog(3, 4, 8, 5, 6, 7, STAT_CONNECT_ATTEMPTS_OFF, STAT_CONNECT_BLOCKED_OFF, false);
+        let p_c6 = build_sock_addr_v6_prog(3, 4, 8, 5, 6, 7, STAT_CONNECT_ATTEMPTS_OFF, STAT_CONNECT_BLOCKED_OFF, true);
+        let p_s4 = build_sock_addr_v4_prog(3, 4, 8, 5, 6, 7, STAT_SENDMSG_ATTEMPTS_OFF, STAT_SENDMSG_BLOCKED_OFF, true);
+        let p_s6 = build_sock_addr_v6_prog(3, 4, 8, 5, 6, 7, STAT_SENDMSG_ATTEMPTS_OFF, STAT_SENDMSG_BLOCKED_OFF, true);
         let p_egress = build_egress_skb_prog(4, 6, 7);
 
         for (name, prog) in [
@@ -1185,7 +1259,7 @@ mod tests {
 
     #[test]
     fn stats_struct_layout_matches_bpf_offsets() {
-        assert_eq!(std::mem::size_of::<EbpfPidStats>(), 64);
+        assert_eq!(std::mem::size_of::<EbpfPidStats>(), 80);
         assert_eq!(std::mem::offset_of!(EbpfPidStats, connect_attempts), STAT_CONNECT_ATTEMPTS_OFF as usize);
         assert_eq!(std::mem::offset_of!(EbpfPidStats, connect_blocked), STAT_CONNECT_BLOCKED_OFF as usize);
         assert_eq!(std::mem::offset_of!(EbpfPidStats, sendmsg_attempts), STAT_SENDMSG_ATTEMPTS_OFF as usize);
@@ -1194,5 +1268,6 @@ mod tests {
         assert_eq!(std::mem::offset_of!(EbpfPidStats, egress_bytes), STAT_EGRESS_BYTES_OFF as usize);
         assert_eq!(std::mem::offset_of!(EbpfPidStats, egress_blocked_packets), STAT_EGRESS_BLOCKED_PACKETS_OFF as usize);
         assert_eq!(std::mem::offset_of!(EbpfPidStats, egress_blocked_bytes), STAT_EGRESS_BLOCKED_BYTES_OFF as usize);
+        assert_eq!(std::mem::offset_of!(EbpfPidStats, comm), STAT_COMM_OFF as usize);
     }
 }

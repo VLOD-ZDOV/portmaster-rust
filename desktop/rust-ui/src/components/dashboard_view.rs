@@ -348,10 +348,10 @@ pub fn DashboardView() -> impl IntoView {
                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                     <div>
                                         <h2 class="text-sm font-semibold text-white">
-                                            {if ru { "Аналитика попыток и обрывов на уровне ядра" } else { "Attempted Traffic & Kernel Pre-Handshake Analytics" }}
+                                            {if ru { "Скрытая активность: Попытки и заблокированный трафик" } else { "Hidden Activity: Blocked Attempts & Prevented Traffic" }}
                                         </h2>
                                         <p class="text-[11px] text-[#888888]">
-                                            {if ru { "Попытки рукопожатий, сорванные байты и циклы ретраев vs реальный трафик" } else { "Aborted handshakes, blocked attempted bytes, and retry storms vs real traffic" }}
+                                            {if ru { "Сколько раз программы пытались выйти в сеть и сколько данных фаервол не выпустил наружу" } else { "How often apps tried to reach the network and how much data was stopped before leaving" }}
                                         </p>
                                     </div>
                                     <div class="flex flex-wrap items-center gap-2">

@@ -121,21 +121,22 @@ Item {
                     var dnsB = Number(item.dnsBlocked) || 0
                     var totBlk = Number(item.blockedAttempts) || 0
                     var otherBlk = Math.max(0, totBlk - (kAb + synB + udpB + insB + dnsB))
+                    var halfW = Math.max(2, Math.floor((barW - 1) / 2))
 
-                    // Subtle emerald background bar for allowed attempts.
+                    // Left bar: actually allowed external/LAN attempts.
                     if (okCnt > 0) {
                         var hOk = Math.max(2, (okCnt / maxVal) * ph)
-                        ctx.fillStyle = "rgba(29, 233, 102, 0.28)"
-                        ctx.fillRect(x, padT + ph - hOk, barW, hOk)
+                        ctx.fillStyle = "#1de966"
+                        ctx.fillRect(x, padT + ph - hOk, halfW, hOk)
                     }
 
-                    // Stacked foreground bar for blocked attempts by stage.
+                    // Right stacked bar: blocked attempts by interception stage.
                     var curY = padT + ph
                     var segs = [
-                        { v: kAb,               c: "#e01d1d" }, // Kernel pre-handshake (eBPF / WFP)
-                        { v: synB + otherBlk,   c: "#f97316" }, // TCP SYN / Flow block
-                        { v: udpB + insB,       c: "#f59e0b" }, // UDP / TLS inspect
-                        { v: dnsB,              c: "#a78bfa" }  // DNS pre-IP
+                        { v: kAb,               c: "#e01d1d" }, // Aborted in kernel before handshake
+                        { v: synB + otherBlk,   c: "#f97316" }, // Stopped on connection start (SYN)
+                        { v: udpB + insB,       c: "#f59e0b" }, // UDP / DPI inspect
+                        { v: dnsB,              c: "#a78bfa" }  // Blocked at DNS
                     ]
                     for (var s = 0; s < segs.length; s++) {
                         if (segs[s].v <= 0) continue
@@ -143,7 +144,7 @@ Item {
                         curY -= sh
                         if (curY < padT) { sh -= (padT - curY); curY = padT }
                         ctx.fillStyle = segs[s].c
-                        ctx.fillRect(x + 1, curY, Math.max(2, barW - 2), sh)
+                        ctx.fillRect(x + halfW + 1, curY, halfW, sh)
                     }
                 }
             }
@@ -200,19 +201,19 @@ Item {
                 color: "#9e9ea8"; font.pixelSize: 10; font.family: "monospace"; font.bold: true
             }
             Label {
-                text: (pm.isRu ? "Ядро (до SYN): " : "Kernel (pre-SYN): ") + (parent.parent.cur.kernelAborts || 0)
-                      + "  •  SYN: " + (parent.parent.cur.handshakeBlocked || 0)
+                text: (pm.isRu ? "Оборвано в ядре: " : "Kernel aborts: ") + (parent.parent.cur.kernelAborts || 0)
+                      + (pm.isRu ? "  •  На старте: " : "  •  Handshake: ") + (parent.parent.cur.handshakeBlocked || 0)
                       + "  •  DNS: " + (parent.parent.cur.dnsBlocked || 0)
                 color: "#ff8080"; font.pixelSize: 10
             }
             Label {
-                text: (pm.isRu ? "Сорвано байт: " : "Blocked bytes: ") + root.fmtBytes(parent.parent.cur.blockedBytes || 0)
+                text: (pm.isRu ? "Не выпущено в сеть: " : "Blocked data: ") + root.fmtBytes(parent.parent.cur.blockedBytes || 0)
                       + " (" + (parent.parent.cur.blockedPackets || 0) + (pm.isRu ? " пак.)" : " pkts)")
                 color: "#fbbf24"; font.pixelSize: 10
             }
             Label {
                 text: (pm.isRu ? "Пропущено: " : "Allowed: ") + (parent.parent.cur.allowedAttempts || 0)
-                      + "  •  RX/TX: " + root.fmtBytes((parent.parent.cur.allowedRxBytes || 0) + (parent.parent.cur.allowedTxBytes || 0))
+                      + (pm.isRu ? "  •  Трафик: " : "  •  Traffic: ") + root.fmtBytes((parent.parent.cur.allowedRxBytes || 0) + (parent.parent.cur.allowedTxBytes || 0))
                 color: "#3df57f"; font.pixelSize: 10
             }
         }

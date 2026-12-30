@@ -14,6 +14,14 @@ pub struct EbpfPidStats {
     pub egress_bytes: u64,
     pub egress_blocked_packets: u64,
     pub egress_blocked_bytes: u64,
+    pub comm: [u8; 16],
+}
+
+impl EbpfPidStats {
+    pub fn comm_str(&self) -> String {
+        let nul = self.comm.iter().position(|&b| b == 0).unwrap_or(self.comm.len());
+        String::from_utf8_lossy(&self.comm[..nul]).into_owned()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +72,7 @@ impl EbpfGuard {
     }
 
     pub fn sync_blocked_pids(&mut self, _pids: &[u32]) {}
+    pub fn sync_blocked_comms(&mut self, _comms: &[[u8; 16]]) {}
     pub fn sync_blocked_v4(&mut self, _rules: &[(u32, Ipv4Addr)]) {}
     pub fn sync_blocked_v6(&mut self, _rules: &[(u32, Ipv6Addr)]) {}
 

@@ -797,7 +797,9 @@ impl HandlerCore {
         let Some(analytics) = &self.analytics else {
             return;
         };
-        if conn.internal {
+        // Skip internal Portmaster plumbing and incomplete fast-tracked packets
+        // (local DNS 127.0.0.17:53, Portmaster API 127.0.0.1:817, DHCP, duplicate sink pkts).
+        if conn.internal || !conn.data_complete || conn.pid == self.env.own_pid() {
             return;
         }
         let is_allowed = matches!(
@@ -807,6 +809,18 @@ impl HandlerCore {
         let is_blocked = matches!(verdict, Verdict::Block | Verdict::Drop | Verdict::Failed);
         if !is_allowed && !is_blocked {
             return;
+        }
+        // Do not count local loopback IPC/resolver traffic as allowed external connections.
+        if is_allowed {
+            if let Some(dst) = pkt.info().dst.map(canonical_ip) {
+                if dst.is_loopback() {
+                    return;
+                }
+            }
+            // Count an allowed connection only on its initial verdict, not repeated non-permanent packets.
+            if conn.connection_established {
+                return;
+            }
         }
 
         let profile_key = if !conn.process_context.profile.is_empty() {

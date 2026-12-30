@@ -491,16 +491,16 @@ Item {
                             spacing: 2
                             Label {
                                 text: pm.isRu
-                                      ? "Аналитика попыток и обрывов на уровне ядра"
-                                      : "Attempted Traffic & Kernel Pre-Handshake Analytics"
+                                      ? "Скрытая активность: Попытки и заблокированный трафик"
+                                      : "Hidden Activity: Blocked Attempts & Prevented Traffic"
                                 color: "#ffffff"
                                 font.pixelSize: 13
                                 font.bold: true
                             }
                             Label {
                                 text: pm.isRu
-                                      ? "Показывает то, что обычно скрыто: попытки рукопожатий, сорванные отправки и циклы ретраев"
-                                      : "Surfaces hidden network load: aborted handshakes, blocked attempted bytes, and retry storms"
+                                      ? "Сколько раз программы пытались выйти в сеть и сколько данных фаервол не выпустил наружу"
+                                      : "How often apps tried to reach the network and how much data was stopped before leaving"
                                 color: "#8e8e98"
                                 font.pixelSize: 11
                             }
@@ -521,15 +521,12 @@ Item {
                                 Label {
                                     text: {
                                         var e = analyticsCard.ebpf || {}
-                                        var hooks = (e.hooks || []).length
                                         var aborts = (Number(e.connectBlocked) || 0) + (Number(e.sendmsgBlocked) || 0)
                                         if (e.active) {
-                                            return (pm.isRu ? "Ядро eBPF: " : "Kernel eBPF: ")
-                                                   + hooks + (pm.isRu ? " хуков • " : " hooks • ")
-                                                   + (e.rulesSynced || 0) + (pm.isRu ? " правил • " : " rules • ")
-                                                   + aborts + (pm.isRu ? " до SYN" : " pre-SYN")
+                                            return (pm.isRu ? "Обрыв в ядре (eBPF): активно" : "Kernel Pre-Handshake (eBPF): Active")
+                                                   + " • " + aborts + (pm.isRu ? " обрывов" : " aborts")
                                         }
-                                        return (e.mode || "NFQUEUE + conntrack")
+                                        return (pm.isRu ? "Фильтр: " : "Filter: ") + (e.mode || "NFQUEUE")
                                                + (e.reason ? (" (" + e.reason + ")") : "")
                                     }
                                     color: analyticsCard.ebpf.active ? "#86efac" : "#cacad2"
@@ -624,33 +621,33 @@ Item {
                             }
 
                             FunnelCard {
-                                title: pm.isRu ? "1. DNS (до IP)" : "1. DNS (pre-IP)"
+                                title: pm.isRu ? "Заблокировано по DNS" : "Blocked at DNS"
                                 val: "" + (analyticsCard.funnel.dnsBlocked || 0)
-                                sub: pm.isRu ? "Остановлено до резолва" : "Stopped before IP lookup"
+                                sub: pm.isRu ? "Остановлено до получения IP" : "Stopped before IP lookup"
                                 accent: "#a78bfa"
                             }
                             FunnelCard {
-                                title: pm.isRu ? "2. Ядро / Рукопожатие" : "2. Kernel / Handshake"
+                                title: pm.isRu ? "Оборвано при подключении" : "Aborted on Connect"
                                 val: "" + ((Number(analyticsCard.funnel.kernelPreHandshakeBlocked) || 0)
                                            + (Number(analyticsCard.funnel.handshakeSynBlocked) || 0))
-                                sub: (pm.isRu ? "До SYN: " : "Pre-SYN: ") + (analyticsCard.funnel.kernelPreHandshakeBlocked || 0)
-                                     + " • SYN: " + (analyticsCard.funnel.handshakeSynBlocked || 0)
+                                sub: (pm.isRu ? "В ядре: " : "Kernel: ") + (analyticsCard.funnel.kernelPreHandshakeBlocked || 0)
+                                     + (pm.isRu ? " • На старте: " : " • Handshake: ") + (analyticsCard.funnel.handshakeSynBlocked || 0)
                                 accent: "#f03c3c"
                             }
                             FunnelCard {
-                                title: pm.isRu ? "3. Пытались отправить (сорвано)" : "3. Blocked Attempted Load"
+                                title: pm.isRu ? "Не выпущено в сеть" : "Prevented Outbound Data"
                                 val: pm.formatBytesShort(Number(analyticsCard.totals.blockedBytes) || 0)
                                 sub: (analyticsCard.totals.blockedPackets || 0) + (pm.isRu ? " пак. • " : " pkts • ")
                                      + (analyticsCard.totals.blockedPerMin || 0) + (pm.isRu ? " поп/мин" : " att/min")
                                 accent: "#f59e0b"
                             }
                             FunnelCard {
-                                title: pm.isRu ? "4. Реально прошло / Ретрансмиты" : "4. Real Traffic / Retransmits"
+                                title: pm.isRu ? "Реальный трафик" : "Actual Network Traffic"
                                 val: pm.formatBytesShort((Number(analyticsCard.totals.allowedRxBytes) || 0)
                                                          + (Number(analyticsCard.totals.allowedTxBytes) || 0))
-                                sub: (pm.isRu ? "TCP ретрансмиты: " : "TCP retransmits: ") + (analyticsCard.totals.tcpRetransmits || 0)
+                                sub: (pm.isRu ? "Повторы TCP: " : "TCP retries: ") + (analyticsCard.totals.tcpRetransmits || 0)
                                      + ((Number(analyticsCard.totals.retryStormApps) || 0) > 0
-                                        ? (" • " + analyticsCard.totals.retryStormApps + " storm") : "")
+                                        ? (" • " + analyticsCard.totals.retryStormApps + (pm.isRu ? " шумных" : " noisy")) : "")
                                 accent: "#1de966"
                             }
                         }
@@ -675,8 +672,8 @@ Item {
 
                                 Label {
                                     text: root.analyticsBytesMode
-                                          ? (pm.isRu ? "Таймлайн объёма: Реальный трафик vs Сорванные байты" : "Volume Timeline: Real Traffic vs Blocked Attempted Bytes")
-                                          : (pm.isRu ? "Таймлайн попыток: Ядро (до SYN) / SYN / DNS / Пропущено" : "Attempt Timeline: Kernel (pre-SYN) / SYN / DNS / Allowed")
+                                          ? (pm.isRu ? "Объём данных: Синий — прошло, Красный — не выпущено" : "Data Volume: Blue = Actual, Red = Blocked")
+                                          : (pm.isRu ? "Попытки: Зелёный — пропущено, Красный/Фиолетовый — заблокировано" : "Attempts: Green = Allowed, Red/Purple = Blocked")
                                     color: "#cfd2dc"; font.pixelSize: 11; font.bold: true
                                     Layout.fillWidth: true
                                 }
@@ -794,13 +791,13 @@ Item {
                                                 visible: !!modelData.retryStorm
                                                 height: 16; radius: 3; color: "#5c1414"; border.color: "#f03c3c"
                                                 implicitWidth: stBadge.implicitWidth + 8
-                                                Label { id: stBadge; anchors.centerIn: parent; text: "RETRY STORM"; color: "#ff9999"; font.pixelSize: 8; font.bold: true }
+                                                Label { id: stBadge; anchors.centerIn: parent; text: pm.isRu ? "ЧАСТЫЕ ПОВТОРЫ" : "RETRY STORM"; color: "#ff9999"; font.pixelSize: 8; font.bold: true }
                                             }
                                             Rectangle {
                                                 visible: (Number(modelData.beaconIntervalSec) || 0) > 0
                                                 height: 16; radius: 3; color: "#2d1f4d"; border.color: "#a78bfa"
                                                 implicitWidth: bcBadge.implicitWidth + 8
-                                                Label { id: bcBadge; anchors.centerIn: parent; text: "BEACON ~" + (modelData.beaconIntervalSec || 0) + "s"; color: "#ddd6fe"; font.pixelSize: 8; font.bold: true }
+                                                Label { id: bcBadge; anchors.centerIn: parent; text: (pm.isRu ? "СТУЧИТСЯ РАЗ В " : "EVERY ~") + (modelData.beaconIntervalSec || 0) + (pm.isRu ? "с" : "s"); color: "#ddd6fe"; font.pixelSize: 8; font.bold: true }
                                             }
                                         }
                                         Label {
@@ -818,19 +815,19 @@ Item {
                                         }
                                     }
 
-                                    // Stage breakdown pills (Kernel / SYN / DNS)
+                                    // Stage breakdown pills (Kernel / Start / DNS)
                                     ColumnLayout {
-                                        Layout.preferredWidth: 165
+                                        Layout.preferredWidth: 180
                                         spacing: 1
                                         Label {
-                                            text: (pm.isRu ? "Сорвано: " : "Blocked: ") + (modelData.blockedAttempts || 0)
+                                            text: (pm.isRu ? "Заблокировано: " : "Blocked: ") + (modelData.blockedAttempts || 0)
                                                   + " (" + (modelData.blockedPerMin || 0) + (pm.isRu ? "/мин)" : "/m)")
                                             color: (Number(modelData.blockedAttempts) || 0) > 0 ? "#ff7676" : "#7e8290"
                                             font.pixelSize: 10; font.bold: true; font.family: "monospace"
                                         }
                                         Label {
                                             text: (pm.isRu ? "Ядро:" : "Kern:") + (modelData.kernelPreHandshakeBlocked || 0)
-                                                  + " SYN:" + (modelData.handshakeSynBlocked || 0)
+                                                  + (pm.isRu ? " Старт:" : " SYN:") + (modelData.handshakeSynBlocked || 0)
                                                   + " DNS:" + (modelData.dnsBlocked || 0)
                                             color: "#8a8d9b"; font.pixelSize: 9; font.family: "monospace"
                                         }
@@ -838,12 +835,12 @@ Item {
 
                                     // Attempted Blocked Bytes vs Real RX/TX
                                     ColumnLayout {
-                                        Layout.preferredWidth: 175
+                                        Layout.preferredWidth: 185
                                         spacing: 1
                                         Label {
-                                            text: (pm.isRu ? "Пыталось: " : "Attempted: ")
+                                            text: (pm.isRu ? "Не выпущено: " : "Prevented: ")
                                                   + pm.formatBytesShort(Number(modelData.blockedBytes) || 0)
-                                                  + " (" + (modelData.blockedPackets || 0) + "p)"
+                                                  + " (" + (modelData.blockedPackets || 0) + (pm.isRu ? " пак.)" : "p)")
                                             color: (Number(modelData.blockedBytes) || 0) > 0 ? "#fbbf24" : "#7e8290"
                                             font.pixelSize: 10; font.bold: true; font.family: "monospace"
                                         }
@@ -851,8 +848,6 @@ Item {
                                             text: (pm.isRu ? "Прошло: " : "Actual: ")
                                                   + pm.formatBytesShort((Number(modelData.allowedRxBytes) || 0)
                                                                         + (Number(modelData.allowedTxBytes) || 0))
-                                                  + ((Number(modelData.tcpRetransmits) || 0) > 0
-                                                     ? (" • retx:" + modelData.tcpRetransmits) : "")
                                             color: "#6ee7b7"; font.pixelSize: 9; font.family: "monospace"
                                         }
                                     }

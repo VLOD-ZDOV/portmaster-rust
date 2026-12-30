@@ -609,6 +609,89 @@ impl CoreProfiles {
             &self.global,
         )))
     }
+
+    /// Collects unambiguous 16-byte Linux task `comm` names for profiles that
+    /// block all Internet traffic without custom endpoint or VPN overrides.
+    #[cfg(target_os = "linux")]
+    pub fn collect_ebpf_blocked_comms(&self) -> Vec<[u8; 16]> {
+        const AMBIGUOUS_INTERPRETERS: &[&str] = &[
+            "sh", "bash", "zsh", "fish", "dash", "python", "python3", "perl", "ruby", "node",
+            "nodejs", "java", "javaw", "dotnet", "php", "lua", "awk", "env", "sudo", "su",
+            "systemd", "portmaster-core", "portmaster-qt", "xray-rust", "nfqws", "nfqws2",
+        ];
+        let profiles = self
+            .profiles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for p in &profiles {
+            if p.internal {
+                continue;
+            }
+            for name in extract_profile_process_names(p) {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+        let mut out = Vec::new();
+        for p in profiles {
+            if p.internal {
+                continue;
+            }
+            let layered = LayeredProfile::new(Arc::new(p.clone()), &self.config, &self.global);
+            let full_block = layered.block_scope_internet()
+                && !layered.local_endpoints().is_set()
+                && !layered.local_service_endpoints().is_set()
+                && layered.spn_override() != Some(true);
+            if !full_block {
+                continue;
+            }
+            for name in extract_profile_process_names(&p) {
+                if counts.get(&name).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                if AMBIGUOUS_INTERPRETERS.contains(&name.as_str()) {
+                    continue;
+                }
+                // Linux task->comm is truncated to 15 bytes + NUL.
+                let mut key = [0u8; 16];
+                let bytes = name.as_bytes();
+                let n = bytes.len().min(15);
+                key[..n].copy_from_slice(&bytes[..n]);
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// Resolves a Linux `comm` string back to `(profile_key, profile_name, binary_path)`.
+    #[cfg(target_os = "linux")]
+    pub fn find_profile_by_comm(&self, comm: &str) -> Option<(String, String, String)> {
+        let needle = comm.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let profiles = self.profiles.read().unwrap_or_else(|e| e.into_inner());
+        for p in profiles.iter() {
+            if p.internal {
+                continue;
+            }
+            let names = extract_profile_process_names(p);
+            if names.iter().any(|n| {
+                let trunc = &n[..n.len().min(15)];
+                trunc == needle
+            }) {
+                let key = format!("{}/{}", p.source, p.id);
+                let name = if p.name.is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name.clone()
+                };
+                return Some((key, name, p.presentation_path.clone()));
+            }
+        }
+        None
+    }
 }
 
 /// Production implementation of the firewall prompt environment.
@@ -2436,6 +2519,7 @@ impl Firewall {
                 if let Some(mut g) = guard.take() {
                     g.set_global_config(false, false, self.env.own_pid as u32, 0);
                     g.sync_blocked_pids(&[]);
+                    g.sync_blocked_comms(&[]);
                     g.sync_blocked_v4(&[]);
                     g.sync_blocked_v6(&[]);
                 }
@@ -3057,12 +3141,15 @@ fn poll_linux_bandwidth(
                         }
                     }
 
+                    let blocked_comms = profiles.collect_ebpf_blocked_comms();
                     g.sync_blocked_pids(&blocked_pids);
+                    g.sync_blocked_comms(&blocked_comms);
                     g.sync_blocked_v4(&blocked_v4);
                     g.sync_blocked_v6(&blocked_v6);
                 } else {
                     g.set_global_config(false, false, env.own_pid as u32, xray_pid);
                     g.sync_blocked_pids(&[]);
+                    g.sync_blocked_comms(&[]);
                     g.sync_blocked_v4(&[]);
                     g.sync_blocked_v6(&[]);
                 }
@@ -3089,8 +3176,9 @@ fn poll_linux_bandwidth(
                     || d_eg_blk_pkts > 0
                     || d_eg_blk_bytes > 0
                 {
+                    let comm_hint = cur.comm_str();
                     let (pkey, pname, bpath) =
-                        resolve_pid_analytics_meta(pid as i32, process_cache, profiles);
+                        resolve_pid_analytics_meta(pid as i32, &comm_hint, process_cache, profiles);
                     analytics.record_ebpf_delta(
                         now_unix,
                         &pkey,
@@ -3270,6 +3358,7 @@ fn poll_linux_bandwidth(
 #[cfg(target_os = "linux")]
 fn resolve_pid_analytics_meta(
     pid: i32,
+    comm_hint: &str,
     process_cache: &Arc<ProcessCache>,
     profiles: &CoreProfiles,
 ) -> (String, String, String) {
@@ -3290,13 +3379,20 @@ fn resolve_pid_analytics_meta(
             proc.path.clone(),
         );
     }
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| format!("PID {pid}"));
+    let comm = if !comm_hint.trim().is_empty() {
+        comm_hint.trim().to_string()
+    } else {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| format!("PID {pid}"))
+    };
+    if let Some(found) = profiles.find_profile_by_comm(&comm) {
+        return found;
+    }
     let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    (format!("local/pid-{pid}"), comm, exe)
+    (format!("local/comm-{}", comm.to_lowercase()), comm, exe)
 }
 
 #[cfg(target_os = "linux")]
