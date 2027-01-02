@@ -22,6 +22,55 @@ Item {
     property var appSettingsByKey: ({})
     property int appSettingsRev: 0
     property bool appSettingsInitDone: false
+    property string expandedConnId: ""
+
+    function verdictLabel(verdict, tunneled) {
+        var v = String(verdict || "accept").toLowerCase()
+        if (v === "block") return pm.isRu ? "БЛОК" : "BLOCKED"
+        if (v === "drop") return pm.isRu ? "СБРОС" : "DROPPED"
+        if (v === "failed") return pm.isRu ? "ОШИБКА" : "FAILED"
+        if (v === "ask") return pm.isRu ? "ЗАПРОС" : "PROMPT"
+        if (v === "undecided") return pm.isRu ? "ОЖИДАНИЕ" : "PENDING"
+        if (v === "reroute-splittun") return pm.isRu ? "ТУННЕЛЬ" : "SPLIT TUN"
+        if (tunneled || v === "tunneled" || v === "reroute-spn") return "XRAY VPN"
+        return pm.isRu ? "РАЗРЕШЕНО" : "ALLOWED"
+    }
+
+    function verdictBg(verdict, tunneled) {
+        var v = String(verdict || "accept").toLowerCase()
+        if (v === "block" || v === "drop" || v === "failed") return "#3d1414"
+        if (v === "ask") return "#3b3612"
+        if (v === "undecided") return "#282a34"
+        if (v === "reroute-splittun") return "#123842"
+        if (tunneled || v === "tunneled" || v === "reroute-spn") return "#173256"
+        return "#123821"
+    }
+
+    function verdictFg(verdict, tunneled) {
+        var v = String(verdict || "accept").toLowerCase()
+        if (v === "block" || v === "drop" || v === "failed") return "#ff6b6b"
+        if (v === "ask") return "#e9d81d"
+        if (v === "undecided") return "#9ca3af"
+        if (v === "reroute-splittun") return "#38bdf8"
+        if (tunneled || v === "tunneled" || v === "reroute-spn") return "#60a5fa"
+        return "#1de966"
+    }
+
+    function scopeLabel(scope) {
+        var s = String(scope || "").toLowerCase()
+        if (!pm.isRu) return scope || ""
+        if (s.indexOf("internet") >= 0) return "Интернет"
+        if (s.indexOf("lan") >= 0) return "Локальная сеть"
+        if (s.indexOf("local") >= 0 || s.indexOf("host") >= 0) return "Этот ПК"
+        return scope || ""
+    }
+
+    function flavorDisplay(fl) {
+        if (fl === "native") return "Rust DPI"
+        if (fl === "byedpi") return "ByeDPI"
+        if (fl === "flowseal") return "Flowseal"
+        return "Zapret v2"
+    }
 
     ListModel {
         id: appSettingsKeyModel
@@ -128,6 +177,7 @@ Item {
             var switched = (curKey !== root.lastAppKey)
             if (switched) {
                 root.lastAppKey = curKey
+                root.expandedConnId = ""
                 root.confirmDelete = false
                 root.testPathInput = ""
                 root.testPathResult = ""
@@ -718,6 +768,7 @@ Item {
                                 clip: true
                                 spacing: 2
                                 model: (pm.zapretProfiles || []).filter(function(p) {
+                                    if (p.flavor === "native") return true
                                     if (Qt.platform.os !== "linux") return p.flavor === pm.zapretStatus.flavor
                                     return p.flavor === "byedpi" ? pm.zapretStatus.byedpiInstalled : pm.zapretStatus.zapret2Installed
                                 })
@@ -734,7 +785,7 @@ Item {
                                             elide: Text.ElideRight
                                         }
                                         Label {
-                                            text: (modelData.flavor || "zapret2")
+                                            text: root.flavorDisplay(modelData.flavor)
                                             color: "#8ab8f8"; font.pixelSize: 9
                                         }
                                     }
@@ -783,10 +834,10 @@ Item {
             spacing: 12
             Repeater {
                 model: [
-                    { title: pm.isRu ? "Активные" : "Active",    val: String(app.alive !== undefined ? app.alive : 0),    accent: "#1de966" },
-                    { title: pm.isRu ? "Блокировано" : "Blocked", val: String(app.blocked !== undefined ? app.blocked : 0), accent: "#e01d1d" },
-                    { title: pm.isRu ? "Получено" : "Received",  val: app.rxStr || "0 B", accent: "#4e97fa" },
-                    { title: pm.isRu ? "Отправлено" : "Sent",    val: app.txStr || "0 B", accent: "#cacaca" }
+                    { title: pm.isRu ? "Активные сейчас" : "Active Now", val: String(app.alive !== undefined ? app.alive : 0), accent: "#1de966", tip: pm.isRu ? "Открытые соединения в данный момент" : "Currently open connections" },
+                    { title: pm.isRu ? "Блоков в журнале" : "Blocked in Log", val: String(app.blocked !== undefined ? app.blocked : 0), accent: "#e01d1d", tip: pm.isRu ? "Заблокированные соединения в таблице ниже (обрывы eBPF до старта видны в полоске «Аналитика попыток» выше)" : "Blocked connections in the table below (pre-handshake eBPF aborts are shown in Attempt Analytics above)" },
+                    { title: pm.isRu ? "Получено (↓)" : "Received (↓)", val: app.rxStr || "0 B", accent: "#4e97fa", tip: pm.isRu ? "Входящий трафик по соединениям в журнале" : "Inbound bytes across logged connections" },
+                    { title: pm.isRu ? "Отправлено (↑)" : "Sent (↑)", val: app.txStr || "0 B", accent: "#cacaca", tip: pm.isRu ? "Исходящий трафик по соединениям в журнале" : "Outbound bytes across logged connections" }
                 ]
                 delegate: Rectangle {
                     Layout.fillWidth: true
@@ -800,6 +851,10 @@ Item {
                         Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.title; color: "#76767e"; font.pixelSize: 10 }
                         Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.val; color: modelData.accent; font.pixelSize: 16; font.bold: true }
                     }
+                    MouseArea { id: statTipMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                    ToolTip.visible: statTipMa.containsMouse && (modelData.tip || "") !== ""
+                    ToolTip.text: modelData.tip || ""
+                    ToolTip.delay: 250
                 }
             }
         }
@@ -902,11 +957,12 @@ Item {
                                 anchors.fill: parent
                                 anchors.leftMargin: 12; anchors.rightMargin: 12
                                 spacing: 10
-                                Item { Layout.preferredWidth: 8; Layout.minimumWidth: 8; Layout.maximumWidth: 8 }
-                                Label { text: pm.isRu ? "Время" : "Time"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 74; Layout.minimumWidth: 74; Layout.maximumWidth: 74 }
-                                Label { text: pm.isRu ? "Домен" : "Domain"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 230 }
-                                Label { text: pm.isRu ? "IP:Порт" : "IP:Port"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 150 }
-                                Label { text: pm.isRu ? "Протокол" : "Proto"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 46 }
+                                Item { Layout.preferredWidth: 24; Layout.minimumWidth: 24; Layout.maximumWidth: 24 }
+                                Label { text: pm.isRu ? "Время" : "Time"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 68; Layout.minimumWidth: 68; Layout.maximumWidth: 68 }
+                                Label { text: pm.isRu ? "Домен" : "Domain"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 210 }
+                                Label { text: pm.isRu ? "IP:Порт" : "IP:Port"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 144 }
+                                Label { text: pm.isRu ? "Протокол" : "Proto"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 42 }
+                                Label { text: pm.isRu ? "Вердикт" : "Verdict"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.preferredWidth: 90 }
                                 Label { text: pm.isRu ? "Причина" : "Reason"; color: "#76767e"; font.pixelSize: 10; font.bold: true; Layout.fillWidth: true }
                                 Label { text: pm.isRu ? "Трафик" : "Traffic"; color: "#76767e"; font.pixelSize: 10; font.bold: true }
                                 Item { Layout.preferredWidth: 132 }
@@ -924,102 +980,192 @@ Item {
                             Component.onCompleted: root.preserveListModel(appConnsList, pm.selectedAppConnections || [], true)
 
                             delegate: Rectangle {
+                                id: appConnRow
                                 width: ListView.view.width
-                                height: 40
+                                property bool expanded: root.expandedConnId === (modelData.id || "")
+                                height: expanded ? Math.max(114, appConnCol.implicitHeight + 12) : 40
                                 radius: 4
-                                color: index % 2 === 0 ? "#1d1d20" : "#19191b"
+                                color: expanded ? "#232328" : (appRowMa.containsMouse ? "#212126" : (index % 2 === 0 ? "#1d1d20" : "#19191b"))
+                                border.color: expanded ? "#343744" : "transparent"
 
-                                RowLayout {
+                                MouseArea {
+                                    id: appRowMa
+                                    z: -1
                                     anchors.fill: parent
-                                    anchors.leftMargin: 12; anchors.rightMargin: 12
-                                    spacing: 10
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: function(m) {
+                                        if (m.modifiers & Qt.ControlModifier) {
+                                            pm.copyToClipboard(modelData.domain || modelData.ip || "")
+                                            return
+                                        }
+                                        var cid = modelData.id || ""
+                                        root.expandedConnId = (root.expandedConnId === cid) ? "" : cid
+                                    }
+                                }
 
-                                    Rectangle {
-                                        width: 8; height: 8; radius: 4
-                                        color: (modelData.verdict === "block" || modelData.verdict === "drop" || modelData.verdict === "failed") ? "#e01d1d"
-                                             : (modelData.verdict === "ask" ? "#e9d81d" : (modelData.tunneled ? "#4e97fa" : "#1de966"))
-                                    }
-                                    Item {
-                                        Layout.preferredWidth: 74; Layout.minimumWidth: 74; Layout.maximumWidth: 74
-                                        height: 20
-                                        Label {
-                                            anchors.fill: parent
-                                            verticalAlignment: Text.AlignVCenter
-                                            text: modelData.timeStr || "—"
-                                            color: "#80828c"; font.pixelSize: 11; font.family: "monospace"
-                                            elide: Text.ElideRight
+                                ColumnLayout {
+                                    id: appConnCol
+                                    anchors.left: parent.left; anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.leftMargin: 12; anchors.rightMargin: 12
+                                    anchors.topMargin: 8; anchors.bottomMargin: 8
+                                    spacing: 8
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+
+                                        Row {
+                                            Layout.preferredWidth: 24; Layout.minimumWidth: 24; Layout.maximumWidth: 24
+                                            spacing: 4
+                                            Rectangle {
+                                                width: 8; height: 8; radius: 4; anchors.verticalCenter: parent.verticalCenter
+                                                color: root.verdictFg(modelData.verdict, modelData.tunneled)
+                                            }
+                                            Label {
+                                                text: modelData.direction === "inbound" ? "↙" : "↗"
+                                                color: "#76767e"; font.pixelSize: 10
+                                            }
                                         }
-                                        MouseArea {
-                                            id: appTimeMa
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            acceptedButtons: Qt.NoButton
+                                        Item {
+                                            Layout.preferredWidth: 68; Layout.minimumWidth: 68; Layout.maximumWidth: 68
+                                            height: 20
+                                            Label {
+                                                anchors.fill: parent
+                                                verticalAlignment: Text.AlignVCenter
+                                                text: modelData.timeStr || "—"
+                                                color: "#80828c"; font.pixelSize: 11; font.family: "monospace"
+                                                elide: Text.ElideRight
+                                            }
+                                            MouseArea {
+                                                id: appTimeMa
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                acceptedButtons: Qt.NoButton
+                                            }
+                                            ToolTip.visible: appTimeMa.containsMouse && (modelData.fullTimeStr || "") !== "—"
+                                            ToolTip.text: modelData.fullTimeStr || ""
+                                            ToolTip.delay: 250
                                         }
-                                        ToolTip.visible: appTimeMa.containsMouse && (modelData.fullTimeStr || "") !== "—"
-                                        ToolTip.text: modelData.fullTimeStr || ""
-                                        ToolTip.delay: 250
-                                    }
-                                    Item {
-                                        Layout.preferredWidth: 230
-                                        height: 20
                                         Label {
-                                            anchors.fill: parent
-                                            verticalAlignment: Text.AlignVCenter
+                                            Layout.preferredWidth: 210
                                             text: modelData.domain || modelData.ip || "-"
                                             color: pm.theme.textPrimary || "#ffffff"; font.pixelSize: 12; font.bold: true
                                             elide: Text.ElideRight
                                         }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: function(m) {
-                                                if (m.modifiers & Qt.ControlModifier) {
-                                                    pm.copyToClipboard(modelData.domain || modelData.ip || "")
+                                        Label {
+                                            text: (modelData.ip || "") + (modelData.port > 0 ? (":" + modelData.port) : "")
+                                            color: "#888890"; font.pixelSize: 11; font.family: "monospace"
+                                            elide: Text.ElideRight
+                                            Layout.preferredWidth: 144
+                                        }
+                                        Label { text: modelData.proto || ""; color: "#76767e"; font.pixelSize: 11; Layout.preferredWidth: 42 }
+                                        Item {
+                                            Layout.preferredWidth: 90
+                                            height: 18
+                                            Rectangle {
+                                                height: 18; radius: 3
+                                                width: Math.min(90, appVdLbl.implicitWidth + 10)
+                                                color: root.verdictBg(modelData.verdict, modelData.tunneled)
+                                                Label {
+                                                    id: appVdLbl; anchors.centerIn: parent
+                                                    text: root.verdictLabel(modelData.verdict, modelData.tunneled)
+                                                    color: root.verdictFg(modelData.verdict, modelData.tunneled)
+                                                    font.pixelSize: 9; font.bold: true
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            visible: (modelData.country || "") !== ""
+                                            height: 18; radius: 3; color: "#28282c"
+                                            implicitWidth: ccTxt.implicitWidth + 10
+                                            Label { id: ccTxt; anchors.centerIn: parent; text: modelData.country || ""; color: "#cacaca"; font.pixelSize: 10 }
+                                        }
+                                        Label { text: modelData.reason || ""; color: "#84848c"; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                        Label { text: modelData.bytes || ""; color: "#cacaca"; font.pixelSize: 11 }
+
+                                        Rectangle {
+                                            height: 22; radius: 3; color: "#136734"
+                                            implicitWidth: pTxt.implicitWidth + 12
+                                            Label { id: pTxt; anchors.centerIn: parent; text: "+ " + pm.t("app.permit", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
+                                            ToolTip.visible: pAppMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
+                                            MouseArea {
+                                                id: pAppMa
+                                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(m) {
+                                                    if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(modelData.id, true)
+                                                    else pm.allowOrBlockConnection(modelData.id, true)
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 22; radius: 3; color: "#7a1515"
+                                            implicitWidth: bTxt.implicitWidth + 12
+                                            Label { id: bTxt; anchors.centerIn: parent; text: "- " + pm.t("app.block", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
+                                            ToolTip.visible: bAppMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
+                                            MouseArea {
+                                                id: bAppMa
+                                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(m) {
+                                                    if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(modelData.id, false)
+                                                    else pm.allowOrBlockConnection(modelData.id, false)
                                                 }
                                             }
                                         }
                                     }
-                                    Label {
-                                        text: (modelData.ip || "") + ":" + (modelData.port || "")
-                                        color: "#888890"; font.pixelSize: 11; font.family: "monospace"
-                                        elide: Text.ElideRight
-                                        Layout.preferredWidth: 150
-                                    }
-                                    Label { text: modelData.proto || ""; color: "#76767e"; font.pixelSize: 11; Layout.preferredWidth: 46 }
-                                    Rectangle {
-                                        visible: (modelData.country || "") !== ""
-                                        height: 18; radius: 3; color: "#28282c"
-                                        implicitWidth: ccTxt.implicitWidth + 10
-                                        Label { id: ccTxt; anchors.centerIn: parent; text: modelData.country || ""; color: "#cacaca"; font.pixelSize: 10 }
-                                    }
-                                    Label { text: modelData.reason || ""; color: "#84848c"; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
-                                    Label { text: modelData.bytes || ""; color: "#cacaca"; font.pixelSize: 11 }
 
+                                    // Expanded connection details
                                     Rectangle {
-                                        height: 22; radius: 3; color: "#136734"
-                                        implicitWidth: pTxt.implicitWidth + 12
-                                        Label { id: pTxt; anchors.centerIn: parent; text: "+ " + pm.t("app.permit", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
-                                        ToolTip.visible: pAppMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
-                                        MouseArea {
-                                            id: pAppMa
-                                            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                            onClicked: function(m) {
-                                                if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(modelData.id, true)
-                                                else pm.allowOrBlockConnection(modelData.id, true)
+                                        visible: appConnRow.expanded
+                                        Layout.fillWidth: true
+                                        implicitHeight: appDetCol.implicitHeight + 14
+                                        radius: 5
+                                        color: "#14151a"
+                                        border.color: "#2a2d38"
+
+                                        ColumnLayout {
+                                            id: appDetCol
+                                            anchors.fill: parent; anchors.margins: 7
+                                            spacing: 5
+                                            Label {
+                                                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                                color: "#d4d4dc"; font.pixelSize: 11
+                                                text: (modelData.reason || (pm.isRu ? "Разрешено правилом по умолчанию" : "Permitted by default policy"))
+                                                      + (modelData.reasonOptionKey ? ("  [" + modelData.reasonOptionKey + "]") : "")
+                                                      + (modelData.filterLists ? ((pm.isRu ? "  • Списки: " : "  • Lists: ") + modelData.filterLists) : "")
                                             }
-                                        }
-                                    }
-                                    Rectangle {
-                                        height: 22; radius: 3; color: "#7a1515"
-                                        implicitWidth: bTxt.implicitWidth + 12
-                                        Label { id: bTxt; anchors.centerIn: parent; text: "- " + pm.t("app.block", pm.lang); color: "#ffffff"; font.pixelSize: 10 }
-                                        ToolTip.visible: bAppMa.containsMouse; ToolTip.text: pm.isRu ? "Ctrl+Клик: глобальное правило" : "Ctrl+Click: Global rule"; ToolTip.delay: 300
-                                        MouseArea {
-                                            id: bAppMa
-                                            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                            onClicked: function(m) {
-                                                if (m.modifiers & Qt.ControlModifier) pm.allowOrBlockConnectionGlobal(modelData.id, false)
-                                                else pm.allowOrBlockConnection(modelData.id, false)
+                                            RowLayout {
+                                                Layout.fillWidth: true; spacing: 14
+                                                Label {
+                                                    color: "#9e9ea8"; font.pixelSize: 10; font.family: "monospace"
+                                                    text: (modelData.direction === "inbound" ? (pm.isRu ? "↙ Входящее" : "↙ Inbound") : (pm.isRu ? "↗ Исходящее" : "↗ Outbound"))
+                                                          + (modelData.scope ? (" • " + root.scopeLabel(modelData.scope)) : "")
+                                                          + (modelData.encrypted ? " • 🔒 TLS" : "")
+                                                }
+                                                Label {
+                                                    visible: (modelData.localIp || "") !== ""
+                                                    color: "#8a8c96"; font.pixelSize: 10; font.family: "monospace"
+                                                    text: (pm.isRu ? "Локальный: " : "Local: ") + (modelData.localIp || "") + (modelData.localPort > 0 ? (":" + modelData.localPort) : "")
+                                                }
+                                                Label {
+                                                    color: "#cfd2dc"; font.pixelSize: 10; font.family: "monospace"
+                                                    text: "↓ " + (modelData.rxStr || "0 B") + "  ↑ " + (modelData.txStr || "0 B")
+                                                }
+                                                Label {
+                                                    color: modelData.active ? "#1de966" : "#8a8c96"; font.pixelSize: 10
+                                                    text: modelData.active ? (pm.isRu ? "● Активно" : "● Active") : (pm.isRu ? "○ Завершено" : "○ Ended")
+                                                }
+                                                Item { Layout.fillWidth: true }
+                                                Rectangle {
+                                                    height: 20; radius: 3; color: "#22242c"; border.color: "#363846"
+                                                    implicitWidth: cpAppLbl.implicitWidth + 12
+                                                    Label { id: cpAppLbl; anchors.centerIn: parent; text: pm.isRu ? "Копировать" : "Copy"; color: "#cacaca"; font.pixelSize: 9 }
+                                                    MouseArea {
+                                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                        onClicked: pm.copyToClipboard(modelData.domain || modelData.ip || "")
+                                                    }
+                                                }
                                             }
                                         }
                                     }

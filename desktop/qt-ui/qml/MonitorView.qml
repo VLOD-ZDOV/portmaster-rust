@@ -14,6 +14,47 @@ Item {
     property var expandedDomains: ({})
     property var groupedDomains: []
 
+    function verdictLabel(verdict, tunneled) {
+        var v = String(verdict || "accept").toLowerCase()
+        if (v === "block") return pm.isRu ? "БЛОК" : "BLOCKED"
+        if (v === "drop") return pm.isRu ? "СБРОС" : "DROPPED"
+        if (v === "failed") return pm.isRu ? "ОШИБКА" : "FAILED"
+        if (v === "ask") return pm.isRu ? "ЗАПРОС" : "PROMPT"
+        if (v === "undecided") return pm.isRu ? "ОЖИДАНИЕ" : "PENDING"
+        if (v === "reroute-splittun") return pm.isRu ? "ТУННЕЛЬ" : "SPLIT TUN"
+        if (tunneled || v === "tunneled" || v === "reroute-spn") return "XRAY VPN"
+        return pm.isRu ? "РАЗРЕШЕНО" : "ALLOWED"
+    }
+
+    function verdictBg(verdict, tunneled) {
+        var v = String(verdict || "accept").toLowerCase()
+        if (v === "block" || v === "drop" || v === "failed") return "#3d1414"
+        if (v === "ask") return "#3b3612"
+        if (v === "undecided") return "#282a34"
+        if (v === "reroute-splittun") return "#123842"
+        if (tunneled || v === "tunneled" || v === "reroute-spn") return "#173256"
+        return "#123821"
+    }
+
+    function verdictFg(verdict, tunneled) {
+        var v = String(verdict || "accept").toLowerCase()
+        if (v === "block" || v === "drop" || v === "failed") return "#ff6b6b"
+        if (v === "ask") return "#e9d81d"
+        if (v === "undecided") return "#9ca3af"
+        if (v === "reroute-splittun") return "#38bdf8"
+        if (tunneled || v === "tunneled" || v === "reroute-spn") return "#60a5fa"
+        return "#1de966"
+    }
+
+    function scopeLabel(scope) {
+        var s = String(scope || "").toLowerCase()
+        if (!pm.isRu) return scope || ""
+        if (s.indexOf("internet") >= 0) return "Интернет"
+        if (s.indexOf("lan") >= 0) return "Локальная сеть"
+        if (s.indexOf("local") >= 0 || s.indexOf("host") >= 0) return "Этот ПК"
+        return scope || ""
+    }
+
     function rebuildDomainGroups() {
         if (!groupByDomain) {
             groupedDomains = []
@@ -87,14 +128,27 @@ Item {
                 implicitWidth: cntLbl.implicitWidth + 16
                 Label {
                     id: cntLbl; anchors.centerIn: parent
-                    text: pm.connectionsModel.count + " / " + pm.connectionsModel.totalFilteredCount + (pm.historyLoading ? " ↻" : "")
+                    text: (pm.isRu ? "На стр.: " : "Page: ") + pm.connectionsModel.count
+                          + (pm.isRu ? " из " : " of ") + pm.connectionsModel.totalFilteredCount
+                          + (pm.historyLoading ? " ↻" : "")
                     color: pm.historyLoading ? "#89b7ff" : (pm.theme.textSecondary || "#9e9ea6"); font.pixelSize: 11
                 }
+                MouseArea { id: cntMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                ToolTip.visible: cntMa.containsMouse
+                ToolTip.text: pm.isRu
+                              ? "Показано записей на текущей странице из общего числа по фильтру"
+                              : "Connections shown on this page out of total matching filter"
+                ToolTip.delay: 250
             }
 
             // History Retention Depth Selector (500 .. 50000)
             Row {
-                spacing: 3
+                spacing: 4
+                Label {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: pm.isRu ? "История:" : "History:"
+                    color: "#76767e"; font.pixelSize: 10
+                }
                 Repeater {
                     model: [ 500, 2000, 5000, 20000, 50000 ]
                     delegate: Rectangle {
@@ -109,9 +163,15 @@ Item {
                             font.pixelSize: 10; font.bold: pm.historyLimit === modelData
                         }
                         MouseArea {
-                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            id: limMa
+                            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                             onClicked: pm.setHistoryLimit(modelData)
                         }
+                        ToolTip.visible: limMa.containsMouse
+                        ToolTip.text: pm.isRu
+                                      ? ("Загружать последние " + modelData + " соединений из истории")
+                                      : ("Load last " + modelData + " connections from history")
+                        ToolTip.delay: 300
                     }
                 }
             }
@@ -391,13 +451,13 @@ Item {
                                 Rectangle {
                                     height: 18; radius: 3; color: "#134e2a"
                                     implicitWidth: gaLbl.implicitWidth + 10
-                                    Label { id: gaLbl; anchors.centerIn: parent; text: modelData.allowed + " OK"; color: "#8cf5b0"; font.pixelSize: 9; font.bold: true }
+                                    Label { id: gaLbl; anchors.centerIn: parent; text: modelData.allowed + (pm.isRu ? " разр." : " OK"); color: "#8cf5b0"; font.pixelSize: 9; font.bold: true }
                                 }
                                 Rectangle {
                                     visible: modelData.blocked > 0
                                     height: 18; radius: 3; color: "#5a1616"
                                     implicitWidth: gbLbl.implicitWidth + 10
-                                    Label { id: gbLbl; anchors.centerIn: parent; text: modelData.blocked + " BLK"; color: "#ffd0d0"; font.pixelSize: 9; font.bold: true }
+                                    Label { id: gbLbl; anchors.centerIn: parent; text: modelData.blocked + (pm.isRu ? " блок" : " BLK"); color: "#ffd0d0"; font.pixelSize: 9; font.bold: true }
                                 }
                                 MouseArea {
                                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
@@ -422,10 +482,14 @@ Item {
                                         Label { text: modelData.timeStr || "—"; color: pm.theme.textMuted || "#80828c"; font.pixelSize: 10; font.family: "monospace" }
                                         Label { text: modelData.app || "-"; color: pm.theme.textSecondary || "#cacaca"; font.pixelSize: 11; Layout.preferredWidth: 140; elide: Text.ElideRight }
                                         Label { text: (modelData.ip || "") + (modelData.port > 0 ? (":" + modelData.port) : ""); color: pm.theme.textMuted || "#80828c"; font.pixelSize: 10; font.family: "monospace"; Layout.fillWidth: true }
-                                        Label { text: (modelData.verdict || "").toUpperCase(); color: (modelData.verdict === "block" || modelData.verdict === "drop") ? "#e01d1d" : "#1de966"; font.pixelSize: 9; font.bold: true }
+                                        Label {
+                                            text: root.verdictLabel(modelData.verdict, modelData.tunneled)
+                                            color: root.verdictFg(modelData.verdict, modelData.tunneled)
+                                            font.pixelSize: 9; font.bold: true
+                                        }
                                         Rectangle {
-                                            height: 20; radius: 3; color: "#136734"; implicitWidth: 48
-                                            Label { anchors.centerIn: parent; text: "+ Allow"; color: "#ffffff"; font.pixelSize: 9 }
+                                            height: 20; radius: 3; color: "#136734"; implicitWidth: grpAlLbl.implicitWidth + 12
+                                            Label { id: grpAlLbl; anchors.centerIn: parent; text: pm.isRu ? "+ Разр." : "+ Allow"; color: "#ffffff"; font.pixelSize: 9 }
                                             MouseArea {
                                                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                                 onClicked: function(m) {
@@ -435,8 +499,8 @@ Item {
                                             }
                                         }
                                         Rectangle {
-                                            height: 20; radius: 3; color: "#7a1515"; implicitWidth: 48
-                                            Label { anchors.centerIn: parent; text: "- Block"; color: "#ffffff"; font.pixelSize: 9 }
+                                            height: 20; radius: 3; color: "#7a1515"; implicitWidth: grpBlLbl.implicitWidth + 12
+                                            Label { id: grpBlLbl; anchors.centerIn: parent; text: pm.isRu ? "- Блок" : "- Block"; color: "#ffffff"; font.pixelSize: 9 }
                                             MouseArea {
                                                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                                 onClicked: function(m) {
@@ -544,17 +608,27 @@ Item {
                                 spacing: 10
 
                                 // Fixed Col 1: Status + Direction (26px)
-                                Row {
+                                Item {
                                     Layout.preferredWidth: 26; Layout.minimumWidth: 26; Layout.maximumWidth: 26
-                                    spacing: 5
-                                    Rectangle {
-                                        width: 8; height: 8; radius: 4; anchors.verticalCenter: parent.verticalCenter
-                                        color: isBlock ? "#e01d1d" : (isAsk ? "#e9d81d" : (isXray ? "#4e97fa" : "#1de966"))
+                                    height: 20
+                                    Row {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 5
+                                        Rectangle {
+                                            width: 8; height: 8; radius: 4; anchors.verticalCenter: parent.verticalCenter
+                                            color: root.verdictFg(model.verdict, isXray)
+                                        }
+                                        Label {
+                                            text: model.direction === "inbound" ? "↙" : "↗"
+                                            color: "#76767e"; font.pixelSize: 10
+                                        }
                                     }
-                                    Label {
-                                        text: model.direction === "inbound" ? "↙" : "↗"
-                                        color: "#76767e"; font.pixelSize: 10
-                                    }
+                                    MouseArea { id: dirMa; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                                    ToolTip.visible: dirMa.containsMouse
+                                    ToolTip.text: model.direction === "inbound"
+                                                  ? (pm.isRu ? "Входящее соединение (из сети на этот ПК)" : "Inbound connection")
+                                                  : (pm.isRu ? "Исходящее соединение (с этого ПК)" : "Outbound connection")
+                                    ToolTip.delay: 250
                                 }
 
                                 // Fixed Col 2: Connection Time (74px)
@@ -648,19 +722,20 @@ Item {
                                     spacing: 4
                                     Rectangle {
                                         height: 18; radius: 3
-                                        width: isXray ? 56 : 74
-                                        color: isBlock ? "#3d1414" : (isAsk ? "#3b3612" : (isXray ? "#173256" : "#123821"))
+                                        width: Math.min(112, vBadgeLbl.implicitWidth + 12)
+                                        color: root.verdictBg(model.verdict, isXray)
                                         Label {
+                                            id: vBadgeLbl
                                             anchors.centerIn: parent
-                                            text: (isXray ? "XRAY" : (model.verdict || "accept")).toUpperCase()
-                                            color: isBlock ? "#e01d1d" : (isAsk ? "#e9d81d" : (isXray ? "#4e97fa" : "#1de966"))
+                                            text: root.verdictLabel(model.verdict, isXray)
+                                            color: root.verdictFg(model.verdict, isXray)
                                             font.pixelSize: 9; font.bold: true
                                         }
                                     }
                                     Rectangle {
                                         visible: isXray && isBlock
                                         height: 18; width: 42; radius: 3; color: "#3d1414"
-                                        Label { anchors.centerIn: parent; text: "BLK"; color: "#e01d1d"; font.pixelSize: 9; font.bold: true }
+                                        Label { anchors.centerIn: parent; text: pm.isRu ? "БЛОК" : "BLK"; color: "#ff6b6b"; font.pixelSize: 9; font.bold: true }
                                     }
                                 }
 
@@ -695,11 +770,11 @@ Item {
                                         Rectangle {
                                             height: 20; radius: 4
                                             implicitWidth: dVerdictLbl.implicitWidth + 12
-                                            color: isBlock ? "#3d1414" : (isAsk ? "#3b3612" : (isXray ? "#173256" : "#123821"))
+                                            color: root.verdictBg(model.verdict, isXray)
                                             Label {
                                                 id: dVerdictLbl; anchors.centerIn: parent
-                                                text: (isXray ? "XRAY VPN" : (model.verdict || "accept")).toUpperCase()
-                                                color: isBlock ? "#ff6b6b" : (isAsk ? "#e9d81d" : (isXray ? "#60a5fa" : "#1de966"))
+                                                text: root.verdictLabel(model.verdict, isXray)
+                                                color: root.verdictFg(model.verdict, isXray)
                                                 font.pixelSize: 10; font.bold: true
                                             }
                                         }
@@ -733,7 +808,7 @@ Item {
                                             }
                                             Label {
                                                 Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11; color: "#9e9ea8"
-                                                text: (pm.isRu ? "Протокол: " : "Protocol: ") + (model.proto || "—") + (model.connType ? (" / " + model.connType.toUpperCase()) : "") + (model.scope ? (" • " + model.scope) : "")
+                                                text: (pm.isRu ? "Протокол: " : "Protocol: ") + (model.proto || "—") + (model.connType ? (" / " + model.connType.toUpperCase()) : "") + (model.scope ? (" • " + root.scopeLabel(model.scope)) : "")
                                             }
                                             RowLayout {
                                                 Layout.fillWidth: true; spacing: 6

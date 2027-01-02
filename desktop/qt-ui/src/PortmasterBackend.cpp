@@ -1029,6 +1029,16 @@ PortmasterBackend::PortmasterBackend(bool startBackground, bool withTray, bool d
         m_xrayPingMode = (savedPing == QLatin1String("icmp") || savedPing == QLatin1String("http")) ? savedPing : QStringLiteral("tcp");
         m_historyLimit = qBound(500, qs.value(QStringLiteral("historyLimit"), 2000).toInt(), 50000);
         m_quickSetupDone = qs.value(QStringLiteral("quickSetupDone"), false).toBool();
+        if (!m_quickSetupDone) {
+            // Migrate flag written to the wrong QSettings namespace in earlier builds.
+            const bool legacyDone = QSettings(QStringLiteral("Safing"), QStringLiteral("PortmasterQt"))
+                .value(QStringLiteral("quickSetupDone"), false).toBool();
+            if (legacyDone) {
+                m_quickSetupDone = true;
+                qs.setValue(QStringLiteral("quickSetupDone"), true);
+                qs.sync();
+            }
+        }
         m_themeId = qs.value(QStringLiteral("themeId"), QStringLiteral("default-dark")).toString();
         m_themeMap = buildThemeMap(m_themeId, &m_themeId);
         m_hideGraphs = qs.value(QStringLiteral("hideGraphs"), false).toBool();
@@ -3022,7 +3032,7 @@ void PortmasterBackend::rebuildSelectedAppCache() {
             const QString& vd = c.verdict;
             const bool isBlk = (vd == QLatin1String("block") || vd == QLatin1String("drop") || vd == QLatin1String("failed"));
             const bool isAcc = !c.internal && (vd == QLatin1String("accept") || vd == QLatin1String("reroute-spn") || vd == QLatin1String("reroute-splittun"));
-            if (vd == QLatin1String("block") || vd == QLatin1String("drop")) ++blocked;
+            if (isBlk) ++blocked;
             const bool isInet = c.scope.contains(QLatin1String("internet"));
             if (isInet) { inetRx += c.rx; inetTx += c.tx; }
             if (isBlk) { ++m_selectedAppAllBlocked; if (isInet) ++m_selectedAppInetBlocked; }
@@ -3034,16 +3044,30 @@ void PortmasterBackend::rebuildSelectedAppCache() {
                 m_selectedAppConns.append(QVariantMap{
                     {QStringLiteral("id"), c.id},
                     {QStringLiteral("domain"), c.domain.isEmpty() ? c.ip : c.domain},
+                    {QStringLiteral("rawDomain"), c.domain},
                     {QStringLiteral("ip"), c.ip},
                     {QStringLiteral("port"), c.port},
+                    {QStringLiteral("localIp"), c.localIp},
+                    {QStringLiteral("localPort"), c.localPort},
                     {QStringLiteral("proto"), c.proto},
+                    {QStringLiteral("direction"), c.direction},
+                    {QStringLiteral("scope"), c.scope},
                     {QStringLiteral("country"), c.country},
+                    {QStringLiteral("asOwner"), c.asOwner},
+                    {QStringLiteral("asn"), c.asn},
                     {QStringLiteral("verdict"), vd},
                     {QStringLiteral("tunneled"), c.tunneled},
+                    {QStringLiteral("active"), c.active},
+                    {QStringLiteral("encrypted"), c.encrypted},
                     {QStringLiteral("reason"), c.reason},
+                    {QStringLiteral("reasonOptionKey"), c.reasonOptionKey},
+                    {QStringLiteral("filterLists"), c.filterLists},
                     {QStringLiteral("bytes"), c.bytesStr},
+                    {QStringLiteral("rxStr"), c.rxStr.isEmpty() ? formatBytesStatic(c.rx) : c.rxStr},
+                    {QStringLiteral("txStr"), c.txStr.isEmpty() ? formatBytesStatic(c.tx) : c.txStr},
                     {QStringLiteral("timeStr"), formatConnTime(c.startedTs)},
                     {QStringLiteral("fullTimeStr"), formatConnFullTime(c.startedTs)},
+                    {QStringLiteral("endedTimeStr"), c.endedTs > 0 ? formatConnFullTime(c.endedTs) : QString()},
                 });
             }
         }
@@ -4881,8 +4905,9 @@ void PortmasterBackend::runDpiDiagnostic() {
 void PortmasterBackend::markQuickSetupDone() {
     if (m_quickSetupDone) return;
     m_quickSetupDone = true;
-    QSettings qs(QStringLiteral("Safing"), QStringLiteral("PortmasterQt"));
+    QSettings qs(QStringLiteral("portmaster"), QStringLiteral("qt-ui"));
     qs.setValue(QStringLiteral("quickSetupDone"), true);
+    qs.sync();
     emit settingsChanged();
 }
 

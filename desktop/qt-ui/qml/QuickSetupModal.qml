@@ -32,12 +32,15 @@ Rectangle {
     function openWizard() {
         step = 0
         visible = true
+        forceActiveFocus()
     }
 
     function dismiss() {
         pm.markQuickSetupDone()
         visible = false
     }
+
+    Keys.onEscapePressed: if (visible) dismiss()
 
     function applyAll() {
         // 1. Scenario & base protection
@@ -98,7 +101,7 @@ Rectangle {
         visible = false
     }
 
-    MouseArea { anchors.fill: parent }
+    MouseArea { anchors.fill: parent; onClicked: wizard.dismiss() }
 
     Rectangle {
         anchors.centerIn: parent
